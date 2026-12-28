@@ -20,7 +20,7 @@ macro_rules! patches {
     };
 }
 
-const FILES: [(&str, &[u8]); 29] = patches![
+const FILES: [(&str, &[u8]); 34] = patches![
     "build-nouveau.sh",
     "nouveau.sed",
     "nouveau.patch",
@@ -50,6 +50,11 @@ const FILES: [(&str, &[u8]); 29] = patches![
     "nouveau-cursor-address.patch",
     "nouveau-lost-events.patch",
     "nouveau-dma-mask.patch",
+    "nouveau-fault-waits.patch",
+    "nouveau-umem-hash.patch",
+    "nouveau-wake.patch",
+    "nouveau-leaks.patch",
+    "nouveau-laptop-power.patch",
 ];
 /// Goes with `FILES` only on a computer whose small RTX 50 card needs the newer firmware.
 const NEWER_FIRMWARE: (&str, &[u8]) = patches!["gb206-r580.patch"][0];

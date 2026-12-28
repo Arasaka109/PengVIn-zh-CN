@@ -374,6 +374,7 @@ impl Executor {
     ) -> Result<Self> {
         storage::folder(&storage::cache())?;
         let hw = crate::hardware::detect(profile.gpu, profile.mesa)?;
+        ensure!(hw.nvk_rm() == profile.nvk_rm, "The selected card's kernel driver changed");
         let device = format!("{:?}:{}:{}", hw.vendor, hw.device, hw.driver);
         Ok(Self {
             device,

@@ -28,6 +28,8 @@ pub struct Profile {
     pub install_profile: InstallProfile,
     pub gpu: Option<[u32; 2]>,
     pub mesa: Option<Driver>,
+    /// The launcher picked patched NVK on the NVIDIA kernel module for this card.
+    pub nvk_rm: bool,
     /// Whether this PC has what building that driver takes, apart from Mesa's source.
     pub builds_mesa: bool,
     pub game: PathBuf,
@@ -43,6 +45,19 @@ pub struct Profile {
 }
 
 impl Profile {
+    fn device(&self, name: &OsStr) -> bool {
+        if name == "dri" {
+            return true;
+        }
+        let name = name.to_string_lossy();
+        if self.mesa.is_none() {
+            return name.starts_with("nvidia");
+        }
+        // The RM transport opens the control channel and numbered GPU channels, without UVM or modeset.
+        self.nvk_rm && (name == "nvidiactl"
+            || name.strip_prefix("nvidia").is_some_and(|n| !n.is_empty() && n.bytes().all(|b| b.is_ascii_digit())))
+    }
+
     pub fn check(&self, experiment: &crate::model::Experiment) -> Result<()> {
         let study = &experiment.settings;
         if let Some(plan) = &study.mesa {
@@ -633,8 +648,7 @@ pub fn benchmark(
         bind(&mut cmd, "--ro-bind-try", path, path);
     }
     for item in fs::read_dir("/dev")?.flatten() {
-        let name = item.file_name();
-        if name == "dri" || (profile.mesa.is_none() && name.to_string_lossy().starts_with("nvidia")) {
+        if profile.device(&item.file_name()) {
             bind(&mut cmd, "--dev-bind", item.path(), item.path());
         }
     }

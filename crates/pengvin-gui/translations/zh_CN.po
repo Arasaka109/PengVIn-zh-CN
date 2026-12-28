@@ -1442,6 +1442,14 @@ msgid "Frame generation is off in Settings."
 msgstr "设置中已关闭帧生成。"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Keep the Frame Rate Limit on; average FPS can’t go above it."
+msgstr "保持帧率上限开启，平均帧率不会超过该上限。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Frame Rate Limit is off in Settings."
+msgstr "设置中已关闭帧率上限。"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "10 frames per scene"
 msgstr "每个场景 10 帧"
 
@@ -1518,8 +1526,8 @@ msgid "Unlock"
 msgstr "解锁"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Populate Data"
-msgstr "获取数据"
+msgid "Sync from OpenXBL"
+msgstr "从 OpenXBL 同步"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Done"
@@ -5186,6 +5194,10 @@ msgid "Frame gen"
 msgstr "帧生成"
 
 #: apps/pengvin/src/gui/benchmark.rs
+msgid "{fps} FPS limit"
+msgstr "{fps} FPS 上限"
+
+#: apps/pengvin/src/gui/benchmark.rs
 msgid "Stopped early"
 msgstr "提前停止"
 
@@ -6440,10 +6452,6 @@ msgstr "正在完成…"
 #: apps/pengvin/src/gui/mod.rs
 msgid "Title files missing"
 msgstr "游戏文件缺失"
-
-#: apps/pengvin/src/gui/mod.rs
-msgid "Vulkan driver unavailable"
-msgstr "Vulkan 驱动不可用"
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Build failed"

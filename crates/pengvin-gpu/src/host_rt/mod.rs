@@ -986,15 +986,38 @@ impl HostRtEngine {
         }
     }
 
+    fn say_pool(&self) {
+        let (mut loaded, mut built) = ((0usize, 0u64), (0usize, 0u64));
+        for tree in self.blases.values() {
+            let sum = if tree.as_obj.in_ram().is_some() { &mut loaded } else { &mut built };
+            sum.0 += 1;
+            sum.1 += tree.as_obj.size;
+        }
+        tracing::info!(
+            pool_mib = self.as_pool.stats().1 >> 20,
+            pool_used_mib = self.as_pool.used_bytes() >> 20,
+            pool_spilled_mib = self.as_pool.spilled_bytes() >> 20,
+            pool_in_ram_mib = self.as_pool_ram.stats().1 >> 20,
+            loaded_trees = loaded.0,
+            loaded_mib = loaded.1 >> 20,
+            built_trees = built.0,
+            built_mib = built.1 >> 20,
+            "host_rt: structures the title loads lie in a pool of ours, those it builds in its own memory"
+        );
+    }
+
     /// Called once a present.
     fn say_pace(&mut self) {
         self.tops_said.present();
         self.pace.frames += 1;
         let since = *self.pace.since.get_or_insert_with(Instant::now);
-        if !self.records || since.elapsed() < STATS_LOG_INTERVAL {
+        if since.elapsed() < STATS_LOG_INTERVAL {
             return;
         }
         let pace = std::mem::take(&mut self.pace);
+        if !self.records {
+            return self.say_pool();
+        }
         let a_frame = |n: u32| f64::from(n) / f64::from(pace.frames);
         let s = self.stats();
         tracing::info!(

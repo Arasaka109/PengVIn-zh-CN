@@ -1457,6 +1457,14 @@ msgid "Frame generation is off in Settings."
 msgstr "La generación de fotogramas está desactivada en Ajustes."
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Keep the Frame Rate Limit on; average FPS can’t go above it."
+msgstr "Mantener el límite de FPS activado; los FPS medios no pueden superarlo."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Frame Rate Limit is off in Settings."
+msgstr "El límite de FPS está desactivado en Ajustes."
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "10 frames per scene"
 msgstr "10 fotogramas por escena"
 
@@ -1533,8 +1541,8 @@ msgid "Unlock"
 msgstr "Desbloquear"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Populate Data"
-msgstr "Cargar datos"
+msgid "Sync from OpenXBL"
+msgstr "Sincronizar desde OpenXBL"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Done"
@@ -5265,6 +5273,10 @@ msgid "Frame gen"
 msgstr "Gen. de fotogramas"
 
 #: apps/pengvin/src/gui/benchmark.rs
+msgid "{fps} FPS limit"
+msgstr "Límite de {fps} FPS"
+
+#: apps/pengvin/src/gui/benchmark.rs
 msgid "Stopped early"
 msgstr "Detenido antes de tiempo"
 
@@ -6535,10 +6547,6 @@ msgstr "Terminando…"
 #: apps/pengvin/src/gui/mod.rs
 msgid "Title files missing"
 msgstr "Faltan archivos del juego"
-
-#: apps/pengvin/src/gui/mod.rs
-msgid "Vulkan driver unavailable"
-msgstr "Driver de Vulkan no disponible"
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Build failed"
@@ -9093,8 +9101,8 @@ msgid "Recording Threads"
 msgstr "Hilos de grabación"
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Turn this off to run compute and graphics work in sequence."
-msgstr "Desactívalo para hacer cómputo y gráficos en orden."
+msgid "Turn this off to run compute and graphics work in sequence. It stays on when an RTX 30 or 40 card can use DLSS Frame Generation."
+msgstr "Desactívalo para hacer cómputo y gráficos en orden. Se mantiene activo cuando una tarjeta RTX 30 o 40 puede usar la generación de fotogramas DLSS."
 
 #: apps/pengvin/src/settings/experiments.rs
 msgid "Async Compute"

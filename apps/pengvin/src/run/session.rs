@@ -623,9 +623,6 @@ impl Session {
         reporter: &'a Reporter,
         link: Arc<BenchmarkLink>,
     ) -> Result<BenchmarkHost<'a>, Failure> {
-        if self.plan.driver.nvk_on_nvidia(&self.resolved.settings, &super::driver::gpus()) {
-            return Err(Failure::Driver(super::driver::NO_BENCHMARK_ON_NVIDIA.to_owned()));
-        }
         crate::policy::ensure_outside_repo(&link.path).map_err(cli::tool_failure)?;
         let system = provenance::collect(&self.resolved);
         let settings = provenance::snapshot(

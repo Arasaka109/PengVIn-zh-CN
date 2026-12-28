@@ -1694,6 +1694,8 @@ pengvin_core::section! {
         pub upscaler_capture_on_measured: bool = false,
         #[help = "Keep frame generation active during benchmark present sampling (diagnostic runs)."]
         pub benchmark_allow_fg: bool = false,
+        #[help = "Keep the Frame Rate Limit on during the launcher's benchmark."]
+        pub benchmark_frame_limit: bool = false,
     }
     maps {
         pub gpu: BTreeMap<String, bool>,
@@ -3115,6 +3117,10 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
         tracing::warn!("{}{name} is not in this build", pengvin_core::switch::PREFIX);
     }
     pengvin_core::switch::install(switch_host(&s, &driver), &s.dev.gpu);
+    let own_work = &pengvin_gpu::vk::tape::TURNS_ON_GRAPHICS;
+    if decided.queues_in_turns && !s.dev.gpu.contains_key(own_work.name()) {
+        own_work.flip(false);
+    }
     pengvin_gpu::settings::install(gpu);
     pengvin_gpu::vk::dlssnr::configure(
         s.paths.dlssnr(),

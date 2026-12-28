@@ -953,7 +953,16 @@ impl Plan {
         let bus = Bus::chosen(&gpus, resolved.settings.driver.gpu.map(|card| (card.vendor, card.device)));
         let (game, mut notes) = Self::inspect(&resolved.settings, &resolved.file, &driver, bus.as_ref())?;
         let scope = limited(&mut notes).map_err(|failure| vec![failure])?;
-        let settings = resolved.settings.clone();
+        let mut settings = resolved.settings.clone();
+        let flagged_off = |key, on: bool| !on && matches!(resolved.origins.of(key), Source::Flag(_));
+        let queues_in_turns = driver.queues_in_turns(&settings, &gpus)
+            && !flagged_off("experiments.recording_async_compute", settings.experiments.recording_async_compute)
+            && !flagged_off("dev.compute_lanes", settings.dev.compute_lanes);
+        if queues_in_turns {
+            // The turns only keep the card alive while the title's compute work runs on the second channel.
+            settings.experiments.recording_async_compute = true;
+            settings.dev.compute_lanes = true;
+        }
         let recording_defaulted = matches!(resolved.origins.of("experiments.recording_threads"), Source::Default)
             && matches!(resolved.origins.of("experiments.recording_async_compute"), Source::Default);
         let retail_build = if recording_defaulted
@@ -970,6 +979,7 @@ impl Plan {
             recording_defaulted,
             retail_build,
             recording_cores: recording_cores(),
+            queues_in_turns,
         });
         let exe = std::env::current_exe().at("this program's own file").map_err(|failure| vec![failure])?;
         let stamp = stamp(&game, &driver, &gpus, &settings, &decided).map_err(|failure| vec![failure])?;
@@ -1017,7 +1027,14 @@ impl Plan {
 
     pub fn title_env(&self) -> BTreeMap<String, String> {
         let mods = crate::mods_folder::has_enabled_mods(self.settings.title.mods.as_deref());
-        env(&self.settings, &self.driver, true, mods)
+        let mut env = env(&self.settings, &self.driver, true, mods);
+        if self.decided.queues_in_turns {
+            use super::driver::{NVK_DEBUG, nvk_in_turns};
+            // `driver.env` comes before what PengVIn was started with.
+            let words = env.remove(NVK_DEBUG).or_else(|| std::env::var(NVK_DEBUG).ok()).unwrap_or_default();
+            env.insert(NVK_DEBUG.to_owned(), nvk_in_turns(&words));
+        }
+        env
     }
 
     pub fn steps(&self) -> Steps {

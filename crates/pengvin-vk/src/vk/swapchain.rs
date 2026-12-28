@@ -1031,6 +1031,13 @@ impl SwapchainPresenter {
                     "Frame generation: paced presents use the dedicated present queue"
                 );
             }
+            if chain.amd.is_none() {
+                if concurrent_with_compute && dlssg.has_async_fsr() {
+                    tracing::info!("Frame generation: generated frames can use the compute queue");
+                } else {
+                    tracing::info!("Frame generation: generated frames use the graphics queue");
+                }
+            }
         }
         let waits = self.surface.wayland
             && present_mode == VK_PRESENT_MODE_FIFO_KHR
@@ -1458,7 +1465,8 @@ impl SwapchainPresenter {
                     self.needs_recreate = true;
                 }
                 dlssg.take_pacing_error()?;
-                generation = dlssg.begin(slot, title_frame, self.extent, self.format)?;
+                let picture = planes.first().and_then(|base| super::compose::picture_in(base, self.extent));
+                generation = dlssg.begin(slot, title_frame, self.extent, picture, self.format)?;
             } else {
                 if menu_open {
                     dlssg.suspend_for_menu();
@@ -1673,6 +1681,7 @@ impl SwapchainPresenter {
             let overlays = Overlays {
                 mod_overlay,
                 controls,
+                preview: self.layers.preview(),
                 perf_hud,
                 layered: self.layers.surface(),
                 banners: &banners,
@@ -1995,11 +2004,12 @@ impl SwapchainPresenter {
         } else if let Some(amd) = &chain.amd {
             // AMD's present submits to the graphics queue through `framegen`'s submit, which takes the lock.
             let q = *self.ctx.graphics_queue().lock();
+            let [exit, toast] = self.layers.banners();
             let shown = super::framegen::Shown { composer, over, hud: shown_hud,
                 mod_overlay: self.mod_overlay.plane().map(|plane| PerfHud { plane, query: None }),
                 controls: self.controls.plane().map(|plane| PerfHud { plane, query: None }),
                 layered: self.layers.surface(),
-                overlays: self.layers.banners(),
+                overlays: [self.layers.preview(), exit, toast],
             };
             super::framegen::presenting(&shown, || unsafe { amd.present(q, &present_info) })
         } else {

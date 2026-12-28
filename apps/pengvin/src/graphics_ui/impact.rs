@@ -266,7 +266,7 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Minimal cuts GPU work by skipping ray-traced lighting and shadows."),
         ),
         "display.ray_traced_reflections" => (
-            en("Shows objects outside the camera view in wet roads, windows and car paint."),
+            en("Shows objects outside the camera view in wet roads, windows and car paint. Off, floors indoors reflect the sky."),
             en("Wet streets can cost more GPU time when many surfaces reflect the scene."),
         ),
         "display.ray_traced_lighting" => (
@@ -757,8 +757,9 @@ pub fn lookup(key: &str) -> Option<Impact> {
         ),
         _ => return None,
     };
+    let unchanged = super::pictures::unchanged(key);
     Some(Impact {
-        visual,
+        visual: if unchanged { en("No visible difference in our test pictures.") } else { visual },
         performance,
     })
 }

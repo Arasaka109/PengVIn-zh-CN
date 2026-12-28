@@ -2512,6 +2512,21 @@ impl Pacer {
 
 // ---------------------------------------------------------------------------------------------- the presenter's side
 
+/// Where the title's picture is in the window, in pixels: the motion and depth cover it, not the bars beside it.
+#[derive(Clone, Copy)]
+struct Picture {
+    at: [u32; 2],
+    size: [u32; 2],
+}
+
+impl Picture {
+    fn new([left, top, right, bottom]: [f32; 4], window: [u32; 2]) -> Self {
+        let pixels = |x: f32, y: f32| [(x * window[0] as f32).round() as u32, (y * window[1] as f32).round() as u32];
+        let (at, end) = (pixels(left, top), pixels(right, bottom));
+        Self { at, size: [end[0] - at[0], end[1] - at[1]] }
+    }
+}
+
 /// What one present generates from: the title frame's prepared inputs and the images it needs.
 pub(crate) struct Generation {
     pub(crate) ready: (VkSemaphore, u64),
@@ -2521,6 +2536,7 @@ pub(crate) struct Generation {
     origin: Option<pengvin_win32::look::Origin>,
     camera: Camera,
     pq: bool,
+    picture: Picture,
 }
 
 impl Generation {
@@ -2550,9 +2566,9 @@ enum Backend {
 }
 
 impl Backend {
-    fn fits(&self, size: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32, pq: bool) -> bool {
+    fn fits(&self, size: [u32; 2], picture: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32, pq: bool) -> bool {
         match self {
-            Backend::Ngx(feature) => feature.fits(size, format, render, pq),
+            Backend::Ngx(feature) => feature.fits(picture, format, render, pq),
             Backend::Xe(xe) => xe.fits(render, flags),
             Backend::Fsr(fsr) => fsr.fits(size, format, render, pq),
         }
@@ -2630,7 +2646,6 @@ impl AsyncFsr {
             unsafe { (ctx.dev.destroy_command_pool)(ctx.device, pool, std::ptr::null()) };
             return None;
         };
-        tracing::info!(compute_family, "Frame generation: async compute overlap enabled");
         Some(Self { ctx, pool, cmds, timeline, seq: 0, last_done: 0, layout, combine_sdr, combine_hdr, combine_swap, swap })
     }
 }
@@ -2850,8 +2865,9 @@ impl Generator {
 
     /// What this present generates from: `title_frame`, the title frame it presents (current at its PresentX, as
     /// [`prepare`] keyed its inputs), when that frame was prepared, after the feature and our images were made for
-    /// the swapchain's size and format. `slot`'s last frame has finished.
-    pub(crate) fn begin(&mut self, slot: usize, title_frame: u64, extent: VkExtent2D, surface: VkSurfaceFormatKHR) -> Result<Option<Generation>, VkError> {
+    /// the swapchain's size and format. `picture` is the title's place in the window ([`super::compose::picture_in`]).
+    /// `slot`'s last frame has finished.
+    pub(crate) fn begin(&mut self, slot: usize, title_frame: u64, extent: VkExtent2D, picture: Option<[f32; 4]>, surface: VkSurfaceFormatKHR) -> Result<Option<Generation>, VkError> {
         if let Some(cap) = &mut self.capture {
             cap.collect(slot);
         }
@@ -2870,6 +2886,7 @@ impl Generator {
             return Ok(None);
         };
         let size = [extent.width, extent.height];
+        let picture = self.picture(size, picture);
         let pq = surface.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
         let format = if self.async_fsr.is_some() && self.capture.is_none() && !matches!(self.mode, Mode::Full | Mode::Lite)
             && Self::fsr_copy_format(self.ctx, surface.format, pq)
@@ -2887,7 +2904,7 @@ impl Generator {
             once!(warn, ?render, motion = ?inputs.motion.size, depth = ?inputs.depth.size, "XeFG: incompatible motion and depth dimensions");
             return Ok(None);
         }
-        let fresh = match self.ready(size, format, render, values.upscaler_flags, pq, surface.format) {
+        let fresh = match self.ready(size, picture.size, format, render, values.upscaler_flags, pq, surface.format) {
             Ok(Some(fresh)) => fresh,
             Ok(None) => return Ok(None),
             Err(VkError::Unsupported(why)) => {
@@ -2902,8 +2919,13 @@ impl Generator {
             RESETS.fetch_add(1, Ordering::Relaxed);
         }
         let values = Prepare { reset, ..values };
-        let camera = self.ngx_camera(&values, before, size);
-        Ok(Some(Generation { ready, title_frame, inputs, values, origin, camera, pq }))
+        let camera = self.ngx_camera(&values, before, picture.size);
+        Ok(Some(Generation { ready, title_frame, inputs, values, origin, camera, pq, picture }))
+    }
+
+    fn picture(&self, window: [u32; 2], picture: Option<[f32; 4]>) -> Picture {
+        let own = picture.filter(|_| matches!(self.mode, Mode::Full | Mode::Lite));
+        own.map_or(Picture { at: [0, 0], size: window }, |p| Picture::new(p, window))
     }
 
     fn ngx_camera(&self, values: &Prepare, before: Option<&Prepare>, size: [u32; 2]) -> Camera {
@@ -2936,7 +2958,7 @@ impl Generator {
         true
     }
 
-    fn ready(&mut self, size: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32, pq: bool, surface: VkFormat) -> Result<Option<bool>, VkError> {
+    fn ready(&mut self, size: [u32; 2], picture: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32, pq: bool, surface: VkFormat) -> Result<Option<bool>, VkError> {
         // Match the composer's attachment format for the two sampled XeFG inputs.
         // Generated storage images and capture files still use the library format.
         let scene = self.scene_format(surface).unwrap_or(format);
@@ -2945,7 +2967,7 @@ impl Generator {
         let images_fit = !self.unsubmitted
             && self.backbuffer.as_ref().is_some_and(|b| b.fits(size, scene))
             && self.outputs.len() == outputs && self.outputs.iter().all(|o| o.fits(size, format));
-        if images_fit && self.backend.as_ref().is_some_and(|b| b.fits(size, format, render, flags, pq)) {
+        if images_fit && self.backend.as_ref().is_some_and(|b| b.fits(size, picture, format, render, flags, pq)) {
             return Ok(Some(false));
         }
         let replacing_images = !images_fit && (self.backbuffer.is_some() || !self.outputs.is_empty());
@@ -2988,7 +3010,7 @@ impl Generator {
         }
         self.backend = Some(match (self.mode, self.library) {
             (Mode::Fsr, _) => Backend::Fsr(super::framegen::mfg::Engine::new(self.ctx, size, format, render, pq).map_err(VkError::Unsupported)?),
-            (_, Some(library)) => Backend::Ngx(Feature::create(self.ctx, library, self.mode, size, format, render, pq).map_err(VkError::Unsupported)?),
+            (_, Some(library)) => Backend::Ngx(Feature::create(self.ctx, library, self.mode, picture, format, render, pq).map_err(VkError::Unsupported)?),
             _ => Backend::Xe(xefg::Engine::new(self.ctx, size, (scene, drawn_into), format, render, flags, self.in_flight.len()).map_err(VkError::Unsupported)?),
         });
         use crate::settings::FsrMotion;
@@ -3038,6 +3060,10 @@ impl Generator {
         unsafe { (ctx.inst.get_physical_device_format_properties)(ctx.physical_device, surface, &mut props) };
         let need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
         props.optimalTilingFeatures & need == need
+    }
+
+    pub(crate) fn has_async_fsr(&self) -> bool {
+        self.async_fsr.is_some()
     }
 
     pub(crate) fn can_async_fsr(
@@ -3548,7 +3574,7 @@ impl Generator {
         p.f32(c"DLSSG.CameraNear", near);
         p.f32(c"DLSSG.CameraFar", far);
         p.f32(c"DLSSG.CameraFOV", v.fov);
-        p.f32(c"DLSSG.CameraAspectRatio", size[0] as f32 / size[1].max(1) as f32);
+        p.f32(c"DLSSG.CameraAspectRatio", g.picture.size[0] as f32 / g.picture.size[1].max(1) as f32);
         p.u32(c"DLSSG.ColorBuffersHDR", u32::from(feature.pq));
         p.u32(c"DLSSG.DepthInverted", u32::from(flags & FFX_DEPTH_INVERTED != 0));
         p.u32(c"DLSSG.CameraMotionIncluded", 1);
@@ -3561,7 +3587,8 @@ impl Generator {
         p.u32(c"DLSSG.DepthSubrectWidth", v.render[0].min(g.inputs.depth.size[0]));
         p.u32(c"DLSSG.DepthSubrectHeight", v.render[1].min(g.inputs.depth.size[1]));
         for what in ["HUDLess", "InputBackbuffer", "OutputInterpolated"] {
-            for (dim, value) in [("Width", size[0]), ("Height", size[1])] {
+            let Picture { at, size } = g.picture;
+            for (dim, value) in [("BaseX", at[0]), ("BaseY", at[1]), ("Width", size[0]), ("Height", size[1])] {
                 if let Ok(name) = CString::new(format!("DLSSG.{what}Subrect{dim}")) {
                     p.u32(&name, value);
                 }

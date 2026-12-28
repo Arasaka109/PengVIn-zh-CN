@@ -461,6 +461,29 @@ pub(crate) fn commit<'a>(base: usize, name: &str, changes: impl IntoIterator<Ite
     true
 }
 
+/// Runs a reset of the title's graphics only while the title's main thread waits for it.
+///
+/// The render thread asks for a wanted reset twice a frame (`+0x23cf537`, `+0x23cf562`). Wanted at the first, the main
+/// thread is held until the reset is over. Wanted only at the second, it already builds the next frame, which then
+/// keeps pointers to what the reset frees (`+0x5387616`). Such a reset now waits for the next frame's first question.
+///
+/// # Safety
+/// The image of `size` bytes at `base` stays mapped and no thread runs its code yet.
+pub unsafe fn apply_reset_order(base: usize, size: usize) {
+    const SECOND: Site = Site {
+        at: 0x23cf562,
+        what: "the render thread's second question for a reset",
+        bytes: &[0xff, 0x90, 0xa0, 0x00, 0x00, 0x00, 0x84, 0xc0, 0x74, 0x14],
+    };
+    // `and al, bl` for `test al, al`: bl holds the first answer
+    let code = [&SECOND.bytes[..6], &[0x20, 0xd8]].concat();
+    // SAFETY: the caller's promise.
+    let done = unsafe { write(base, size, &SECOND, &code) };
+    if done != Patched::Done {
+        tracing::warn!(site = format_args!("{:#x}", SECOND.at), what = SECOND.what, ?done, "graphics reset: left as the title has it");
+    }
+}
+
 /// # Safety
 /// The image of `size` bytes at `base` stays mapped and no thread runs its code yet.
 pub unsafe fn apply_even_render_size(base: usize, size: usize, output: Option<(u32, u32)>) -> bool {
@@ -740,8 +763,26 @@ pub(crate) const FSR_MASKS: [Site; 3] = [
     Site { at: 0x28f003c, what: "FidelityFX passes its masks", bytes: &[0x80, 0xbf, 0x98, 0x00, 0x00, 0x00, 0x01] },
 ];
 
+/// `(size + 15) / 16` groups each way for the pass that fills the masks, `FSRCreateMasks`. Its groups of 16 pixels lie only
+/// 14 apart, so the last eighth on the right and at the bottom kept whatever the memory held.
+pub(crate) const FSR_MASK_GROUPS: Site = Site {
+    at: 0x28efd4f,
+    what: "the size of FidelityFX's masks",
+    bytes: &[
+        0x8d, 0x42, 0x0f, 0x83, 0xc2, 0x1e, 0x41, 0x8d, 0x48, 0x0f, 0x85, 0xc0, 0x0f, 0x49, 0xd0, 0x41, 0x83, 0xc0,
+        0x1e, 0xc1, 0xfa, 0x04, 0x85, 0xc9, 0x44, 0x0f, 0x49, 0xc1, 0x4c, 0x89, 0xf9, 0x41, 0xc1, 0xf8, 0x04,
+    ],
+};
+
 pub(crate) fn fsr4_mask_code() -> Vec<(&'static Site, Vec<u8>)> {
-    FSR_MASKS.iter().map(|site| (site, [&site.bytes[..6], &[0x00]].concat())).collect()
+    let mut groups = vec![
+        0x8d, 0x54, 0x92, 0x3f, 0xc1, 0xfa, 0x06, // edx = (edx * 5 + 63) >> 6, at least (edx - 1) / 14
+        0x47, 0x8d, 0x44, 0x80, 0x3f, 0x41, 0xc1, 0xf8, 0x06, // r8d the same
+        0x4c, 0x89, 0xf9, // mov rcx, r15, as before
+    ];
+    groups.resize(FSR_MASK_GROUPS.bytes.len(), 0x90);
+    let on = FSR_MASKS.iter().map(|site| (site, [&site.bytes[..6], &[0x00]].concat()));
+    on.chain([(&FSR_MASK_GROUPS, groups)]).collect()
 }
 
 /// The constructor's store at +0x144 sets +0x146 (auto exposure) to 1; writing 0 there makes FidelityFX take the title's own exposure texture (flags 0x09 instead of 0x29).

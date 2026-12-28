@@ -1591,8 +1591,8 @@ msgid "Unlock"
 msgstr "Desbloquear"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Populate Data"
-msgstr "Preencher dados"
+msgid "Sync from OpenXBL"
+msgstr "Sincronizar via OpenXBL"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Done"
@@ -6840,10 +6840,6 @@ msgid "Title files missing"
 msgstr "Faltam arquivos do jogo"
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "Vulkan driver unavailable"
-msgstr "Driver Vulkan indisponível"
-
-#: apps/pengvin/src/gui/mod.rs
 msgid "Build failed"
 msgstr "A compilação falhou"
 
@@ -9543,9 +9539,10 @@ msgid "Recording Threads"
 msgstr "Threads de gravação"
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Turn this off to run compute and graphics work in sequence."
+msgid "Turn this off to run compute and graphics work in sequence. It stays on when an RTX 30 or 40 card can use DLSS Frame Generation."
 msgstr ""
-"Desligue para executar o trabalho de computação e o gráfico em sequência."
+"Desligue para executar o trabalho de computação e o gráfico em sequência. "
+"Continua ligado quando uma placa RTX 30 ou 40 pode usar o DLSS Frame Generation."
 
 #: apps/pengvin/src/settings/experiments.rs
 msgid "Async Compute"
@@ -13426,3 +13423,15 @@ msgstr "Precisa de um arquivo da NVIDIA. O jogo inicia com FSR."
 #: apps/pengvin/src/run/driver.rs
 msgid "DLSS on NVK needs a file from NVIDIA. Accept its license in Graphics Components, or choose FSR."
 msgstr "O DLSS no NVK precisa de um arquivo da NVIDIA. Aceite a licença dele em Componentes gráficos ou escolha FSR."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Keep the Frame Rate Limit on; average FPS can’t go above it."
+msgstr "Manter o limite de FPS ativado; a média de FPS não passa dele."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Frame Rate Limit is off in Settings."
+msgstr "O limite de FPS está desativado nas Configurações."
+
+#: apps/pengvin/src/gui/benchmark.rs
+msgid "{fps} FPS limit"
+msgstr "Limite de {fps} FPS"

@@ -11,7 +11,7 @@ use super::config::{self, draft};
 use super::gameplay_fov;
 use super::gpu_caps;
 use super::graphics::{self, FIRST_SID, MenuRow};
-use super::hook::{hook_inline_n, hook_vtable_slot, read32};
+use super::hook::{hook_inline_n, hook_vtable_slot, read32, read64};
 use super::menu::restart;
 use super::save_names;
 use pengvin_probe::Mutex;
@@ -36,6 +36,13 @@ const SETTINGS_APP_STATE: usize = 0x22;
 const SETTINGS_APP_ACTIVE: u8 = 2;
 const SETTINGS_VM: usize = 0x80;
 const SETTINGS_VM_FOCUSED_ROW: usize = 0x1b70;
+const SETTINGS_VM_ROWS: usize = 0x1008;
+/// In the list of rows: its place that has the focus, and its groups.
+const ROWS_SELECTED: usize = 0x124;
+const ROWS_GROUPS: usize = 0x21c;
+const GROUP: usize = 0x20;
+const GROUP_ROWS: usize = 0x4;
+const SLOT_ROWS_CHANGED: usize = 5; // +0x28
 
 /// Set in a row's second description hash, which names the same text.
 const OTHER_HASH: u32 = 0x4000;
@@ -435,6 +442,7 @@ unsafe extern "win64" fn hk_settings_on_exit(app: usize) {
         pengvin_hle::capture_settings_back(None);
         config::finish_output(false);
         accept::forget();
+        super::preview::show(None);
         ACTIVE_TAB_ID.store(0, Ordering::Release);
         PENDING_UI_REFRESH.store(false, Ordering::Release);
         PENDING_INFO_REFRESH.store(false, Ordering::Release);
@@ -632,6 +640,55 @@ unsafe extern "win64" fn hk_restore_single(vm: usize) {
     orig(vm);
 }
 
+fn focused_setting(app: usize) -> Option<u32> {
+    let focus = usize::try_from(read32(app + SETTINGS_VM + SETTINGS_VM_FOCUSED_ROW)? as i32).ok()?;
+    ACTIVE_TAB_ITEMS.lock().ok()?.get(focus).map(|item| item.0)
+}
+
+/// The place of a row in the list, which counts a heading before and a gap after each group too.
+fn place(rows: usize, row: usize) -> Option<u32> {
+    let groups = read64(rows + ROWS_GROUPS + 4)?;
+    let mut before = 0;
+    for group in 0..read32(rows + ROWS_GROUPS)? as usize {
+        before += read32(groups + GROUP * group + GROUP_ROWS)? as usize;
+        if row < before {
+            return u32::try_from(1 + row + 2 * group).ok();
+        }
+    }
+    None
+}
+
+/// Puts the focus on the row of `sid`, as the title does where it opens a page at one of its settings.
+fn focus_setting(app: usize, sid: u32) -> Option<()> {
+    let row = ACTIVE_TAB_ITEMS.lock().ok()?.iter().position(|item| item.0 == sid)?;
+    let rows = app + SETTINGS_VM + SETTINGS_VM_ROWS;
+    let place = place(rows, row)?;
+    let changed = read64(read64(rows)? + 8 * SLOT_ROWS_CHANGED)?;
+    // SAFETY: the open page's own list, which `read64` found mapped, and its own function.
+    unsafe {
+        ((rows + ROWS_SELECTED) as *mut u32).write(place);
+        let changed: extern "win64" fn(usize) = std::mem::transmute(changed);
+        changed(rows);
+    }
+    Some(())
+}
+
+/// The setting of the focused row, if it has pictures, its value as the row shows it, and its help.
+fn focused_picture(app: usize) -> Option<(&'static str, String, String)> {
+    let sid = focused_setting(app)?;
+    let setting = tabs::find(sid)?;
+    let key = *setting.keys().first().filter(|key| crate::graphics_ui::pictures::has(key))?;
+    let value = if let Some(on) = setting.on() {
+        if on { "On" } else { "Off" }.to_owned()
+    } else if let Some(row) = setting.row() {
+        let label = setting.label(usize::try_from(row).ok()?)?;
+        String::from_utf8_lossy(label.strip_suffix(b"\0").unwrap_or(label)).into_owned()
+    } else {
+        setting.amount()?.to_string()
+    };
+    Some((key, value, zh::translate(&help(setting).unwrap_or_default())))
+}
+
 /// Focus has no callback we hook, so this samples it four times a second while the page is open and logs only moves.
 fn probe_focused_row(app: usize) {
     static LAST: Mutex<(u32, i32, Option<std::time::Instant>)> = Mutex::new((0, -1, None));
@@ -667,8 +724,8 @@ fn probe_focused_row(app: usize) {
 static LIVE_STATE: AtomicU32 = AtomicU32::new(0);
 static LIVE_TEXT: AtomicU32 = AtomicU32::new(0);
 
-/// What the rows of the open tab are built from: a change rebuilds the tab, which puts the focus back on its first
-/// row, so only what adds, removes or retitles a row is here. Run Benchmark checks again when pressed.
+/// What the rows of the open tab are built from: a change rebuilds the tab, so only what adds, removes or retitles a row
+/// is here. Run Benchmark checks again when pressed.
 fn live_state() -> u32 {
     1 | ((draft::window_mode() as u32) << 1)
         | (u32::from(pengvin_gpu::light::capturing()) << 5)
@@ -714,6 +771,8 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
         if tracing::enabled!(target: "pengvin_menu", tracing::Level::DEBUG) {
             probe_focused_row(app);
         }
+        let picture = if super::menu::confirming() { None } else { focused_picture(app) };
+        super::preview::show(picture.as_ref().map(|(key, value, help)| (*key, value.as_str(), help.as_str())));
         let live = live_state();
         let previous = LIVE_STATE.swap(live, Ordering::Relaxed);
         if previous != 0 && previous != live {
@@ -738,7 +797,11 @@ unsafe extern "win64" fn hk_settings_update(app: usize) {
             let base = GAME_BASE.load(Ordering::Relaxed);
             let select_tab: extern "win64" fn(usize) =
                 unsafe { std::mem::transmute(base + FN_SELECT_TAB_RVA) };
+            let focused = focused_setting(app).filter(|&sid| sid != 0);
             select_tab(app + 0x80);
+            if let Some(sid) = focused {
+                focus_setting(app, sid);
+            }
             super::log("[PengVIn] Refreshed active PengVIn tab");
         } else if let Ok(left) = REPOLL_IN.try_update(Ordering::AcqRel, Ordering::Acquire, |n| n.checked_sub(1))
             && (left - 1).is_multiple_of(REPOLL_PASS_UPDATES)
@@ -770,9 +833,13 @@ fn swap_noted_hashes() {
 
 fn described(hash: u32) -> Option<*const u8> {
     let setting = tabs::settings().find(|setting| setting.desc.hash() == hash)?;
+    help(setting).map(|text| intern(&zh::translate(&text)).as_ptr())
+}
+
+fn help(setting: &tabs::Setting) -> Option<String> {
     let note = setting.note.and_then(|note| note());
     let pinned = setting.keys().iter().any(|key| config::pinned(key));
-    focused_help(setting, note, pinned).map(|text| intern(&zh::translate(&text)).as_ptr())
+    focused_help(setting, note, pinned)
 }
 
 fn focused_help(setting: &tabs::Setting, note: Option<String>, pinned: bool) -> Option<String> {
@@ -782,7 +849,13 @@ fn focused_help(setting: &tabs::Setting, note: Option<String>, pinned: bool) -> 
     let native = own_text(setting.desc.hash())
         .and_then(|text| std::str::from_utf8(text.strip_suffix(b"\0").unwrap_or(text)).ok())
         .unwrap_or("");
-    let impact = graphics::impact_help(key, native);
+    let mut impact = graphics::impact_help(key, native);
+    if let Some(help) = &mut impact
+        && graphics_ui::pictures::has(key)
+        && setting.blocked().is_none()
+    {
+        help.push_str("\nChange the setting to see the difference here.");
+    }
     let mut notes = Vec::new();
     if graphics_ui::next_launch(key) {
         notes.push(graphics_ui::NEXT_LAUNCH.to_owned());

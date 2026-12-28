@@ -134,7 +134,7 @@ pub struct Hardware {
 pub(crate) const NVK_RM: &str = "nvk-rm";
 
 impl Hardware {
-    fn nvk_rm(&self) -> bool {
+    pub(crate) fn nvk_rm(&self) -> bool {
         self.vendor == Vendor::Nvidia && self.driver.split_ascii_whitespace().next() == Some(NVK_RM)
     }
 }

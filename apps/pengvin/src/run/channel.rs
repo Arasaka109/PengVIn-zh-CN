@@ -712,7 +712,8 @@ fn start_run(start: &BenchmarkStart<'_>) {
         || hash
             .as_ref()
             .is_some_and(|h| h.0 == crate::benchmark::tuning::route_hash());
-    pengvin_gpu::frame::set_benchmark_uncapped(uncapped);
+    let limited = run.rush_hour && crate::settings::get().dev.benchmark_frame_limit;
+    pengvin_gpu::frame::set_benchmark_uncapped(uncapped && !limited);
     pengvin_runtime::hud::start_flight(
         benchmark_hud_now,
         if uncapped { Level::Mini } else { Level::Ultra },

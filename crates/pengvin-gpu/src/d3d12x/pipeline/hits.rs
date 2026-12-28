@@ -257,6 +257,9 @@ fn wait(member: &Arc<Member>) {
         tracing::warn!(program = format_args!("{:08x}", member.id), "the title died twice while it read or joined this program, so it shades its ray hits alone");
         return;
     }
+    if deaths::once(&member.key) {
+        tracing::warn!(program = format_args!("{:08x}", member.id), "an earlier session ended while it read or joined this program");
+    }
     let read = {
         let _open = deaths::open(std::slice::from_ref(member));
         member.read()

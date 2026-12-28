@@ -1323,7 +1323,7 @@ fn probe_view(name: binds::Name, offset: u64, cpu: usize, mark: u64) -> Option<b
     if at.is_null() {
         return None;
     }
-    let shown = show(name, offset, K64, at as usize, Access::ReadWrite)
+    let shown = show(name, offset, K64, at as usize, Access::ReadWrite).is_ok()
         && unsafe {
             ((cpu + offset as usize) as *mut u64).write_volatile(mark);
             (at as *const u64).read_volatile() == mark
@@ -1437,17 +1437,29 @@ fn lift_homes(at: usize, len: usize) -> bool {
     lifted
 }
 
-fn show(name: binds::Name, offset: u64, len: usize, at: usize, access: Access) -> bool {
+/// What a refused [`show`] left of the new pages on the host. The card is told only once every `show` has worked.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Unshown {
+    Nothing,
+    MaybeSome,
+}
+
+fn show(name: binds::Name, offset: u64, len: usize, at: usize, access: Access) -> Result<(), Unshown> {
     let Some(store) = stores().get(&name).copied() else {
-        return false;
+        host_refused("the pool has no store", at, len);
+        return Err(Unshown::Nothing);
     };
     let mut homes = homes();
     if homes.as_mut().is_some_and(|homes| !homes.lift(at, len)) {
-        return false;
+        host_refused("a page there could not go back to its spot", at, len);
+        return Err(Unshown::Nothing);
     }
     // The table's shown bit waits for the caller, which publishes once the card's part is staged.
-    if pengvin_linux::mem::map_unpublished(at, len, store, offset, access).is_err() {
-        return false;
+    if let Err(why) = pengvin_linux::mem::map_unpublished(at, len, store, offset, access) {
+        host_refused(why, at, len);
+        // Every other reason is found before a page is mapped.
+        let is_kernel = matches!(why, pengvin_linux::mem::Refused::Kernel(_));
+        return Err(if is_kernel { Unshown::MaybeSome } else { Unshown::Nothing });
     }
     // The GPU-only twin keeps the file's pages: a card page is at one title address.
     if access != Access::None && let Some(homes) = &mut homes
@@ -1455,12 +1467,19 @@ fn show(name: binds::Name, offset: u64, len: usize, at: usize, access: Access) -
         && !homes.give(spots + offset as usize, at, len)
     {
         // The store's page is under what stayed, and the card never sees it.
-        if homes.lift(at, len) {
-            let _ = pengvin_linux::mem::unmap(at, len);
-        }
-        return false;
+        let is_gone = homes.lift(at, len) && pengvin_linux::mem::unmap(at, len).is_ok();
+        host_refused("a page could not leave its spot", at, len);
+        return Err(if is_gone { Unshown::Nothing } else { Unshown::MaybeSome });
     }
-    true
+    Ok(())
+}
+
+fn host_refused(why: impl std::fmt::Display, at: usize, len: usize) {
+    static TIMES: AtomicU64 = AtomicU64::new(0);
+    let times = TIMES.fetch_add(1, Ordering::Relaxed) + 1;
+    if times.is_power_of_two() {
+        tracing::warn!(%why, at = format_args!("{at:#x}"), kb = len >> 10, times, "unified memory: the host did not show pages there");
+    }
 }
 
 fn hide(at: usize, len: usize) -> bool {
@@ -2270,7 +2289,7 @@ fn map_with(
     let shown = {
         let _showing =
             pengvin_probe::span!("unified memory: the driver shows pages at title addresses");
-        show(name, offset, len, at, access)
+        show(name, offset, len, at, access).is_ok()
     };
     if !shown {
         drop(state);
@@ -2538,7 +2557,7 @@ fn show_image_pages_batch_with(
     state_lock: &Mutex<State>,
     waiting: &binds::Pending,
     entries: &[ImagePageMap],
-    mut show: impl FnMut(binds::Name, u64, usize, usize, Access) -> bool,
+    mut show: impl FnMut(binds::Name, u64, usize, usize, Access) -> Result<(), Unshown>,
     mut hide: impl FnMut(usize, usize) -> bool,
     bind: impl FnOnce(binds::Order) -> bool,
     free_pool: impl FnMut(&Pool),
@@ -2570,13 +2589,14 @@ fn show_image_pages_batch_with(
         entries
             .iter()
             .zip(&names)
-            .position(|(e, &name)| !show(name, e.offset, e.len, e.at, if e.cpu { Access::ReadWrite } else { Access::None }))
+            .enumerate()
+            .find_map(|(i, (e, &name))| Some((i, show(name, e.offset, e.len, e.at, if e.cpu { Access::ReadWrite } else { Access::None }).err()?)))
     };
 
-    if let Some(k) = failed_at {
-        let stuck: Vec<bool> = entries[..k].iter().map(|e| !hide(e.at, e.len)).collect();
-        let mut keep: Vec<usize> = (0..k).filter(|&i| stuck[i]).collect();
-        keep.push(k);
+    if let Some((k, left)) = failed_at {
+        let mut stuck: Vec<bool> = entries[..k].iter().map(|e| !hide(e.at, e.len)).collect();
+        stuck.push(left == Unshown::MaybeSome && !hide(entries[k].at, entries[k].len));
+        let keep: Vec<usize> = (0..=k).filter(|&i| stuck[i]).collect();
         let dead_pools: Vec<Pool> = {
             let mut state = lock(state_lock);
             // Keep `pool.views` pinned for any entry whose rollback `hide` failed: `free_pool` must not destroy a BO RADV's alias table still references.
@@ -2641,8 +2661,9 @@ pub(crate) fn show_image_pages_batch(entries: &[ImagePageMap]) -> Result<(), Vec
     )
 }
 
-pub(crate) fn show_image_pages(id: u32, offset: u64, len: usize, at: usize, cpu: bool) -> bool {
-    show_image_pages_batch(&[ImagePageMap { id, offset, len, at, cpu }]).is_ok()
+/// Refused, it says whether the pages have to be kept because the host may still show them.
+pub(crate) fn show_image_pages(id: u32, offset: u64, len: usize, at: usize, cpu: bool) -> Result<(), bool> {
+    show_image_pages_batch(&[ImagePageMap { id, offset, len, at, cpu }]).map_err(|keep| !keep.is_empty())
 }
 
 fn has_view(state: &State, at: usize, len: usize) -> bool {

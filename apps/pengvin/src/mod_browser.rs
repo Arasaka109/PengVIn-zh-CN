@@ -421,6 +421,12 @@ impl CatalogMod {
         for dep in &item.requires {
             ensure!(is_safe_segment(dep), "invalid dependency id {:?} in {}", dep, item.id);
         }
+        ensure!(
+            item.abi.is_empty() || pengvin_runtime::mods::abi_version(&item.abi).is_some(),
+            "invalid mod interface {:?} for {}",
+            item.abi,
+            item.id
+        );
         if let Some(prebuilt) = &item.prebuilt {
             validate_prebuilt(&item.id, prebuilt)?;
         }
@@ -826,7 +832,9 @@ fn declared(package: &Path, key: &str) -> Option<String> {
 pub fn status_of(item: &CatalogMod, mods_root: &Path) -> ModStatus {
     let folder = mods_root.join(&item.id);
     // The library the one there came with: another version's may have another name.
-    let library = declared(&folder, "library").unwrap_or_else(|| item.library.clone());
+    let library = declared(&folder, "library")
+        .filter(|name| is_safe_segment(name))
+        .unwrap_or_else(|| item.library.clone());
     if !folder.join("mod.toml").is_file() || !folder.join(library).is_file() {
         return ModStatus::NotInstalled;
     }

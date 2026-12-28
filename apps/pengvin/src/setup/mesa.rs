@@ -98,18 +98,23 @@ const NEEDS: [Need; 22] = [
     module("wayland-server >= 1.18", "wayland", "wayland-devel", "libwayland-dev"),
 ];
 
+/// What only NVK's build needs. PengVIn's Nix flake has these in its nvk package alone.
+pub(super) const NVK_NEEDS: [Need; 5] = [
+    tool("bindgen", "rust-bindgen", "bindgen-cli", "bindgen"),
+    tool("cbindgen", "cbindgen", "cbindgen", "cbindgen"),
+    tool("llvm-config", "llvm clang", "llvm-devel clang-devel", "llvm-dev libclang-dev libclang-cpp-dev"),
+    llvm_module("LLVMSPIRVLib", "llvm spirv-llvm-translator", "llvm-devel spirv-llvm-translator-devel", "libllvmspirvlib-*-dev"),
+    module("SPIRV-Tools", "spirv-tools", "spirv-tools-devel", "spirv-tools-dev|spirv-tools"),
+];
+
 fn requirements(driver: Driver) -> Vec<Need> {
     let mut needs = Vec::from(NEEDS);
     if driver == Driver::Nvk {
         needs.extend([
             tool("rustc", "rust", "rust", "rustc"),
-            tool("bindgen", "rust-bindgen", "bindgen-cli", "bindgen"),
-            tool("cbindgen", "cbindgen", "cbindgen", "cbindgen"),
-            tool("llvm-config", "llvm clang", "llvm-devel clang-devel", "llvm-dev libclang-dev libclang-cpp-dev"),
             module("libelf", "libelf", "elfutils-libelf-devel", "libelf-dev"),
-            llvm_module("LLVMSPIRVLib", "llvm spirv-llvm-translator", "llvm-devel spirv-llvm-translator-devel", "libllvmspirvlib-*-dev"),
-            module("SPIRV-Tools", "spirv-tools", "spirv-tools-devel", "spirv-tools-dev|spirv-tools"),
         ]);
+        needs.extend(NVK_NEEDS);
     }
     needs
 }

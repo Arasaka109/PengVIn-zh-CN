@@ -7,6 +7,7 @@ fn line(s: &str) -> String {
         }
         "Requires Built-in TAAU." => "需要开启内置 TAAU。".into(),
         "Changes apply on the next launch." => "更改将在下次启动时生效。".into(),
+        "Change the setting to see the difference here." => "更改此设置即可在此查看差异。".into(),
         "Third-Person FOV on Foot" => "步行第三人称视野".into(),
         "Third-Person FOV in Vehicles" => "载具第三人称视野".into(),
         "First-Person FOV on Foot" => "步行第一人称视野".into(),

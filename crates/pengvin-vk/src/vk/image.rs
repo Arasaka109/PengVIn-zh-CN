@@ -2166,11 +2166,13 @@ impl NativeImage {
         let base = paged.space.address;
         let mut at = paged.offset(held.bytes, want);
         if let [run] = runs.as_slice() {
-            if !crate::um::show_image_pages(
+            if let Err(must_keep) = crate::um::show_image_pages(
                 run.memory as u32, run.offset, run.size as usize, (base + at) as usize, run.window == 0,
             ) {
                 noted(&PAGED[3], 1);
-                kept_after_failed_mapping(base + at, runs);
+                if must_keep {
+                    kept_after_failed_mapping(base + at, runs);
+                }
                 return None;
             }
         } else {
@@ -2383,14 +2385,16 @@ impl NativeImage {
             for mut run in iter {
                 let run_sz = run.size;
                 run.mark_dirty();
-                if !crate::um::show_image_pages(
+                if let Err(must_keep) = crate::um::show_image_pages(
                     run.memory as u32,
                     run.offset,
                     run_sz as usize,
                     (dst_base + sub_off) as usize,
                     false,
                 ) {
-                    kept_after_failed_mapping(dst_base + sub_off, std::iter::once(run));
+                    if must_keep {
+                        kept_after_failed_mapping(dst_base + sub_off, std::iter::once(run));
+                    }
                     let mapped_so_far = scratch_off + sub_off;
                     if mapped_so_far > 0 {
                         let hidden = crate::um::hide_image_pages(scratch.address as usize, mapped_so_far as usize);
@@ -2450,21 +2454,19 @@ impl NativeImage {
             let (_, old_run) = held.runs.swap_remove(idx);
             let mut sub_off = 0u64;
             let mut failed = false;
-            let mut iter = new_runs.into_iter();
-            while let Some(mut run) = iter.next() {
+            for mut run in new_runs {
                 let run_sz = run.size;
                 run.mark_dirty();
-                if !crate::um::show_image_pages(
+                if let Err(must_keep) = crate::um::show_image_pages(
                     run.memory as u32,
                     run.offset,
                     run_sz as usize,
                     (plan.base + from + sub_off) as usize,
                     run.window == 0,
                 ) {
-                    kept_after_failed_mapping(
-                        plan.base + from + sub_off,
-                        std::iter::once(run).chain(iter),
-                    );
+                    if must_keep {
+                        kept_after_failed_mapping(plan.base + from + sub_off, std::iter::once(run));
+                    }
                     failed = true;
                     break;
                 }

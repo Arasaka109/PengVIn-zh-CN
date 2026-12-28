@@ -881,6 +881,20 @@ impl Session {
     fn browsing(&self) -> bool {
         self.browser.is_some() || self.automatic.is_some()
     }
+    async fn reconnect(&mut self) -> Result<()> {
+        let browser = Client::browse(self.host).await?;
+        let participant = match &self.participant {
+            Some(_) => Some(Client::new(self.host).await?),
+            None => None,
+        };
+        let stale = [self.browser.replace(browser), std::mem::replace(&mut self.participant, participant)];
+        tokio::spawn(async move {
+            for client in stale.into_iter().flatten() {
+                client.close().await;
+            }
+        });
+        Ok(())
+    }
     fn offer(&self, id: i64) -> Option<&Offer> {
         self.ready
             .as_ref()
@@ -904,6 +918,9 @@ impl Session {
             return Ok(());
         }
         self.refresh = false;
+        if self.transient_error {
+            self.reconnect().await.context(UNREACHABLE)?;
+        }
         if self.participant.is_none() && self.history.has_pending(&self.host.to_string())? {
             self.participate().await?;
         }
@@ -1469,6 +1486,9 @@ async fn run(
             let message = e.to_string();
             let mismatch = is_version_mismatch(&e);
             session.transient_error = !mismatch && message == UNREACHABLE;
+            if session.transient_error {
+                eprintln!("Experiments server: {e:#}");
+            }
             let event = if mismatch {
                 Event::VersionMismatch { message }
             } else {

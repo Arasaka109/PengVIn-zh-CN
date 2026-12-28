@@ -63655,10 +63655,10 @@ index 40decf9..9030cae 100644
 +      nvk_slm_bytes_per_warp(slm_bytes_per_lane, crs_bytes_per_warp));
  }
 diff --git a/src/nouveau/vulkan/nvk_device.h b/src/nouveau/vulkan/nvk_device.h
-index 5359e66..0b4708a 100644
+index 5359e66..648b1fe 100644
 --- a/src/nouveau/vulkan/nvk_device.h
 +++ b/src/nouveau/vulkan/nvk_device.h
-@@ -31,34 +31,165 @@ struct nvk_layer_dispatch_tables {
+@@ -31,34 +31,166 @@ struct nvk_layer_dispatch_tables {
     struct vk_device_dispatch_table app;
  };
 
@@ -63803,7 +63803,8 @@ index 5359e66..0b4708a 100644
     struct nvkmd_dev *nvkmd;
 +   struct nvk_um *um;
 +   uint32_t um_graphics_window;
-+   const struct vk_sync *um_binds;
++   struct vk_sync *um_binds;
++   uint64_t um_shown;
 +   struct nvk_kernels *kernels;
 +   uint32_t told_lost_work;
 +   simple_mtx_t kernels_mutex;
@@ -63829,7 +63830,7 @@ index 5359e66..0b4708a 100644
     struct nvkmd_mem *vab_memory;
 
     struct u_printf_ctx printf;
-@@ -67,10 +198,45 @@ struct nvk_device {
+@@ -67,10 +199,45 @@ struct nvk_device {
 
     struct nvk_shader *copy_queries;
     struct nvk_shader *copy_indirect;
@@ -63875,7 +63876,7 @@ index 5359e66..0b4708a 100644
  VkResult nvk_device_ensure_slm(struct nvk_device *dev,
                                 uint32_t slm_bytes_per_lane,
                                 uint32_t crs_bytes_per_warp);
-@@ -87,6 +253,11 @@ nvk_device_physical_mut(struct nvk_device *dev)
+@@ -87,6 +254,11 @@ nvk_device_physical_mut(struct nvk_device *dev)
     return (struct nvk_physical_device *)dev->vk.physical;
  }
 
@@ -66347,10 +66348,10 @@ index 782a788..e1b0462 100644
 
 diff --git a/src/nouveau/vulkan/nvk_um.c b/src/nouveau/vulkan/nvk_um.c
 new file mode 100644
-index 0000000..0efe9f5
+index 0000000..a22bdde
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_um.c
-@@ -0,0 +1,2463 @@
+@@ -0,0 +1,2464 @@
 +#include "nvk_pengvin.h"
 +#include "nvk_um.h"
 +#include "nvk_buffer.h"
@@ -68049,6 +68050,7 @@ index 0000000..0efe9f5
 +      result = um_submit(dev, batch.ops, batch.count, 0, NULL, &view->last);
 +      if (result != VK_SUCCESS)
 +         goto done;
++      p_atomic_set(&dev->um_shown, view->last.value);
 +   }
 +   for (uint32_t i = 0; i < view->count; i++) {
 +      view->links[i].view = view;
@@ -81472,7 +81474,7 @@ diff --git a/src/nouveau/vulkan/nvk_cmd_clear.c b/src/nouveau/vulkan/nvk_cmd_cle
        .depthStencil = *pDepthStencil,
     };
 diff --git a/src/nouveau/vulkan/nvk_queue.c b/src/nouveau/vulkan/nvk_queue.c
-index 0b543a6..879146c 100644
+index 0b543a6..3663723 100644
 --- a/src/nouveau/vulkan/nvk_queue.c
 +++ b/src/nouveau/vulkan/nvk_queue.c
 @@ -8,7 +8,10 @@
@@ -81764,7 +81766,7 @@ index 0b543a6..879146c 100644
  }
 
  static VkResult
-@@ -293,32 +387,192 @@ static VkResult
+@@ -293,32 +387,209 @@ static VkResult
  nvk_queue_exec_cmd_buffer(struct nvk_queue *queue,
                            struct nvk_cmd_buffer *cmd)
  {
@@ -81955,13 +81957,30 @@ index 0b543a6..879146c 100644
 +         return result;
 +   }
 +
++   /* The application may use an image as soon as its memory is bound, but the
++    * kernel can still be mapping the pages. Until then the card drops writes.
++    */
++   const uint64_t shown = p_atomic_read(&dev->um_shown);
++   if (submit->command_buffer_count > 0 && shown > *um_bound) {
++      const struct vk_sync_wait wait = {
++         .sync = dev->um_binds,
++         .stage_mask = ~0,
++         .wait_value = shown,
++      };
++      VkResult result = nvkmd_ctx_wait(queue->exec_ctx, &queue->vk.base,
++                                       1, &wait);
++      if (result != VK_SUCCESS)
++         return result;
++      *um_bound = shown;
++   }
++
 +   return VK_SUCCESS;
 +}
 +
  static VkResult
  nvk_queue_submit_exec(struct nvk_queue *queue,
                        struct vk_queue_submit *submit)
-@@ -326,10 +580,29 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -326,10 +597,29 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
     struct nvk_device *dev = nvk_queue_device(queue);
     VkResult result;
 
@@ -81991,7 +82010,7 @@ index 0b543a6..879146c 100644
        assert(dev->event_heap.arena.mem_flags & NVKMD_MEM_COHERENT);
 
        result = nvk_queue_heap_state_bind_dev_heaps(queue);
-@@ -357,24 +630,47 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
+@@ -357,24 +647,47 @@ nvk_queue_submit_exec(struct nvk_queue *queue,
        }
     }
 
@@ -82041,7 +82060,7 @@ index 0b543a6..879146c 100644
     return VK_SUCCESS;
  }
 
-@@ -397,15 +693,21 @@ nvk_queue_submit(struct vk_queue *vk_queue,
+@@ -397,15 +710,21 @@ nvk_queue_submit(struct vk_queue *vk_queue,
           return vk_queue_set_lost(&queue->vk, "Bind operation failed");
     } else {
        result = nvk_queue_submit_exec(queue, submit);
@@ -82066,7 +82085,7 @@ index 0b543a6..879146c 100644
  {
     struct nvk_device *dev = nvk_queue_device(queue);
 
-@@ -416,7 +718,7 @@ nvk_queue_push(struct nvk_queue *queue, const struct nv_push *push)
+@@ -416,7 +735,7 @@ nvk_queue_push(struct nvk_queue *queue, const struct nv_push *push)
        return VK_SUCCESS;
 
     return nvk_mem_stream_push(dev, &queue->push_stream, queue->exec_ctx,
@@ -82075,7 +82094,7 @@ index 0b543a6..879146c 100644
  }
 
  static VkResult
-@@ -426,7 +728,7 @@ nvk_queue_init_context_state(struct nvk_queue *queue)
+@@ -426,7 +745,7 @@ nvk_queue_init_context_state(struct nvk_queue *queue)
     const struct nvk_physical_device *pdev = nvk_device_physical(dev);
     VkResult result;
 
@@ -82084,7 +82103,7 @@ index 0b543a6..879146c 100644
     struct nv_push push;
     nv_push_init(&push, push_data, ARRAY_SIZE(push_data),
                  nvk_queue_subchannels_from_engines(queue->engines));
-@@ -462,7 +764,31 @@ nvk_queue_init_context_state(struct nvk_queue *queue)
+@@ -462,7 +781,31 @@ nvk_queue_init_context_state(struct nvk_queue *queue)
           return result;
     }
 
@@ -82117,7 +82136,7 @@ index 0b543a6..879146c 100644
  }
 
  static VkQueueGlobalPriority
-@@ -519,23 +845,69 @@ nvk_queue_create(struct nvk_device *dev,
+@@ -519,23 +862,69 @@ nvk_queue_create(struct nvk_device *dev,
     nvk_queue_heap_state_init(&queue->heap_state);
     nvk_queue_slm_state_init(&queue->slm_state);
 
@@ -82190,7 +82209,7 @@ index 0b543a6..879146c 100644
     }
 
     if (queue_family->queue_flags & VK_QUEUE_SPARSE_BINDING_BIT) {
-@@ -554,6 +926,7 @@ nvk_queue_create(struct nvk_device *dev,
+@@ -554,6 +943,7 @@ nvk_queue_create(struct nvk_device *dev,
        goto fail_push_stream;
 
     queue->vk.driver_submit = nvk_queue_submit;
@@ -82198,7 +82217,7 @@ index 0b543a6..879146c 100644
 
     return VK_SUCCESS;
 
-@@ -564,6 +937,9 @@ fail_bind_ctx:
+@@ -564,6 +954,9 @@ fail_bind_ctx:
     if (queue->bind_ctx != NULL)
        nvkmd_ctx_destroy(queue->bind_ctx);
  fail_draw_cb0:
@@ -82208,7 +82227,7 @@ index 0b543a6..879146c 100644
     if (queue->draw_cb0 != NULL)
        nvkmd_mem_unref(queue->draw_cb0);
  fail_exec_ctx:
-@@ -584,6 +960,9 @@ nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
+@@ -584,6 +977,9 @@ nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
  {
     nvk_mem_stream_sync(dev, &queue->push_stream, queue->exec_ctx);
     nvk_mem_stream_finish(dev, &queue->push_stream);
@@ -82218,7 +82237,7 @@ index 0b543a6..879146c 100644
     if (queue->draw_cb0 != NULL) {
        nvk_upload_queue_sync(dev, &dev->upload);
        nvkmd_mem_unref(queue->draw_cb0);
-@@ -595,5 +974,7 @@ nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
+@@ -595,5 +991,7 @@ nvk_queue_destroy(struct nvk_device *dev, struct nvk_queue *queue)
     if (queue->exec_ctx != NULL)
        nvkmd_ctx_destroy(queue->exec_ctx);
     vk_queue_finish(&queue->vk);

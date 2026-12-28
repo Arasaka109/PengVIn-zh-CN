@@ -14,6 +14,7 @@ use crate::run::Reporter;
 use crate::run::child::{self, Tracked};
 use crate::run::failure::{Failure, MissingPackages};
 use crate::run::plan::on_path;
+use crate::setup::mesa::NVK_NEEDS;
 
 const TAIL: usize = 30;
 const LLVM_VERSION: char = '*';
@@ -162,9 +163,11 @@ pub(super) enum Distro {
     Fedora,
     Debian,
     Immutable,
+    Nix,
 }
 
 pub(crate) const IMMUTABLE_DISTROBOX_NOTE: &str = en("Run PengVIn in a Distrobox (install.sh sets one up).");
+const NIX_NOTE: &str = en("NVIDIA cards need PengVIn's nvk package.");
 
 fn os_release_values<'a>(text: &'a str, key: &str) -> impl Iterator<Item = &'a str> {
     text.lines()
@@ -181,6 +184,11 @@ fn os_release_values<'a>(text: &'a str, key: &str) -> impl Iterator<Item = &'a s
 
 pub(crate) fn in_container() -> bool {
     Path::new("/run/.containerenv").exists() || Path::new("/.dockerenv").exists()
+}
+
+/// Whether this build is in the Nix store.
+pub(crate) fn by_nix() -> bool {
+    std::env::current_exe().is_ok_and(|exe| exe.starts_with("/nix/store"))
 }
 
 pub(crate) fn host() -> PathBuf {
@@ -219,6 +227,9 @@ fn detect_distro(os_release: &str, ostree_booted: bool, contained: bool) -> Opti
 }
 
 fn distro() -> Option<Distro> {
+    if by_nix() {
+        return Some(Distro::Nix);
+    }
     let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let ostree_booted = Path::new("/run/ostree-booted").exists();
     detect_distro(&text, ostree_booted, in_container())
@@ -298,7 +309,7 @@ pub(crate) fn opus() -> OpusInstall {
         Some(Distro::Arch) => "sudo pacman -S --needed opus",
         Some(Distro::Fedora) => "sudo dnf install opus",
         Some(Distro::Debian) => "sudo apt install libopus0",
-        Some(Distro::Immutable) | None => return OpusInstall::Unknown,
+        Some(Distro::Immutable | Distro::Nix) | None => return OpusInstall::Unknown,
     };
     if contained { OpusInstall::Container(command) } else { OpusInstall::Host(command) }
 }
@@ -314,16 +325,21 @@ pub(super) fn missing_for(lacking: &[&Need], distro: Option<Distro>) -> Option<M
         Some(Distro::Arch) => Some(format!("sudo pacman -S --needed {arch}")),
         Some(Distro::Fedora) => Some(format!("sudo dnf install {fedora}")),
         Some(Distro::Debian) => Some(format!("sudo apt install {}", apt_packages(lacking))),
-        Some(Distro::Immutable) | None => None,
+        Some(Distro::Immutable | Distro::Nix) | None => None,
     };
-    let note = matches!(distro, Some(Distro::Immutable)).then(|| IMMUTABLE_DISTROBOX_NOTE.to_owned());
+    let note = match distro {
+        Some(Distro::Immutable) => Some(IMMUTABLE_DISTROBOX_NOTE.to_owned()),
+        Some(Distro::Nix) if lacking.iter().any(|need| NVK_NEEDS.iter().any(|nvk| nvk.what == need.what)) => Some(NIX_NOTE.to_owned()),
+        _ => None,
+    };
     let names = what.join(", ");
-    let install = note.as_deref().or(command.as_deref()).map_or_else(
-        || format!("Arch: {arch}\n  Fedora: {fedora}\n  Debian or Ubuntu: {}", apt_packages(lacking)),
-        str::to_owned,
-    );
+    let install = match note.as_deref().or(command.as_deref()) {
+        Some(install) => format!("\n  {install}"),
+        None if matches!(distro, Some(Distro::Nix)) => String::new(),
+        None => format!("\n  Arch: {arch}\n  Fedora: {fedora}\n  Debian or Ubuntu: {}", apt_packages(lacking)),
+    };
     Some(MissingPackages {
-        message: format!("install first: {names}\n  {install}"),
+        message: format!("install first: {names}{install}"),
         names,
         command,
         note,
@@ -396,7 +412,9 @@ pub(super) fn require_for_root(step: &str, needs: &[Need]) -> Result<(), Failure
     let absent = output(probe).map_err(Failure::Tool)?;
     let lacking: Vec<&Need> = needs.iter().filter(|need| absent.lines().any(|name| name == need.what)).collect();
     let text = std::fs::read_to_string(host().join("etc/os-release")).unwrap_or_default();
-    let Some(mut missing) = missing_for(&lacking, detect_distro(&text, false, true)) else {
+    // These come from the host, which may be another distribution with Nix on it.
+    let distro = detect_distro(&text, false, true).or_else(|| by_nix().then_some(Distro::Nix));
+    let Some(mut missing) = missing_for(&lacking, distro) else {
         return Ok(());
     };
     if host().join("run/ostree-booted").exists() {
