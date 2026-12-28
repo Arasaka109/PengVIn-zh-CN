@@ -12,6 +12,31 @@ fn line(s: &str) -> String {
             "需要 3x，或先在 PengVIn 启动器中开启“均匀节奏 FSR 2×”。".into()
         }
         "DLSS Ray Reconstruction already does this." => "DLSS 光线重建已包含此效果。".into(),
+        "Not used with DLSS Ray Reconstruction." => "使用 DLSS 光线重建时不生效。".into(),
+        "Requires AMD Ray Regeneration with full-resolution reflections." => "需要开启 AMD 光线再生并使用全分辨率反射。".into(),
+        "Frame generation is paused here." => "帧生成在此处暂停。".into(),
+        "NO" => "否".into(),
+        "PRESET" => "预设".into(),
+        "LIGHTING" => "光照".into(),
+        "SHADOWS" => "阴影".into(),
+        "RAY TRACING QUALITY" => "光线追踪质量".into(),
+        "TEXTURES" => "纹理".into(),
+        "WORLD" => "世界".into(),
+        "CHARACTERS AND EFFECTS" => "角色和特效".into(),
+        "WATER" => "水面".into(),
+        "IMAGE AND PERFORMANCE" => "画面与性能".into(),
+        "ACHIEVEMENTS" => "成就".into(),
+        "CAMERA AND HUD" => "视角与 HUD".into(),
+        "CONTROLLER" => "手柄".into(),
+        "CONTROLLER BUTTONS" => "手柄按键".into(),
+        "CONTROLS" => "控制".into(),
+        "DETAIL" => "细节".into(),
+        "EFFECTS" => "特效".into(),
+        "MOUSE" => "鼠标".into(),
+        "NEURAL RENDERING" => "神经渲染".into(),
+        "PICTURE" => "画面".into(),
+        "SHADERS" => "着色器".into(),
+        "WINDOW" => "窗口".into(),
         "Phone Extras" => "手机扩展功能".into(),
         "Lets you turn the phone on its side, make app folders, set a wallpaper, and look around on foot while it is out." => {
             "可以横置手机、创建应用文件夹、设置壁纸，并在步行使用手机时环顾四周。".into()
@@ -446,6 +471,15 @@ fn line(s: &str) -> String {
                 if let Some(value) = s.strip_prefix(prefix).and_then(|v| v.strip_suffix('.')) {
                     return format!("{zh}{}。", fallback(value));
                 }
+            }
+            if let Some(value) = s.strip_suffix(" *") {
+                return format!("{} *", line(value));
+            }
+            if let Some(button) = s.strip_suffix(" does nothing.") {
+                return format!("{button} 键不执行任何操作。");
+            }
+            if let Some((button, to)) = s.strip_suffix('.').and_then(|v| v.split_once(" works as ")) {
+                return format!("{button} 键用作 {to} 键。");
             }
             if let Some(value) = s.strip_suffix(" (experimental)") {
                 return format!("{}（实验性）", line(value));
