@@ -4285,6 +4285,14 @@ fn record_retile_job(
         }
     };
     let mut pending = job.runs.as_slice();
+    let flags = if copied.is_some() { 0 } else { backend::TITLE_ADDRESS };
+    if let Some((rows, vk)) = upload.rows(pending, flags).zip(backend::get()) {
+        super::list::copy_memory_image(vk, cmd, job.image.image, &rows, true);
+        #[cfg(feature = "frame-work")]
+        for &(mip, _, count) in pending { converted(mip, count); }
+        pending = &[];
+        pengvin_probe::tally!("textures: pictures in RAM filled by a copy", 1);
+    }
     while let Some(&(mip, layer, count)) = pending.first() {
         if pending.len() > 1 {
             let mut batch = upload.batch(pending.iter().map(|&(m, l, n)| {

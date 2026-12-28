@@ -812,9 +812,24 @@ close() {{
     env kill -9 $(holders) 2>/dev/null
 }}
 probe() {{ for s in $(slots); do [ -n "$(driver "$s")" ] || echo "$s" > "$root/sys/bus/pci/drivers_probe" 2>/dev/null; done; }}
+# The player's own options for Nouveau, which insmod doesn't read: modprobe -c lists those of modprobe.d and of the
+# kernel's command line. modeset=0 and 2 stay out: setups for NVIDIA's driver set them to keep Nouveau off the screen.
+nouveau_options() {{
+    modprobe -c 2>/dev/null | awk '$1 == "options" && $2 == "nouveau" {{ for (i = 3; i <= NF; i++) print $i }}' | grep -Ev '^modeset=[02]$' | tr '\n' ' '
+}}
+# A Nouveau that refuses one of those options still loads, without them.
+insmod_nouveau() {{
+    opts=$(nouveau_options)
+    opts=${{opts% }}
+    if [ -n "$opts" ]; then
+        if (set -f; insmod "$1" $opts); then log "Nouveau runs with the options $opts"; return 0; fi
+        log "Nouveau refused the options $opts, so it runs without them"
+    fi
+    insmod "$1"
+}}
 load_file() {{
     chcon -t modules_object_t "$incoming" 2>/dev/null
-    modprobe -a $(modinfo -F depends "$incoming" | tr , ' ') && insmod "$incoming" && mv -f "$incoming" "$root{ACTIVE}"
+    modprobe -a $(modinfo -F depends "$incoming" | tr , ' ') && insmod_nouveau "$incoming" && mv -f "$incoming" "$root{ACTIVE}"
 }}
 load() {{ case $1 in nvidia) modprobe nvidia_drm && modprobe nvidia_uvm ;; nouveau) modprobe nouveau ;; file) load_file ;; none) true ;; esac && probe; }}
 fenced() {{
@@ -845,6 +860,7 @@ unfenced() {{
     return 1
 }}
 released=""
+widened=""
 release() {{ [ -n "$(holders)" ] || for s in $(slots); do [ "$(driver "$s")" != nouveau ] || {{ echo "$s" > "$root/sys/bus/pci/devices/$s/driver/unbind" && released="$released $s"; }}; done; }}
 give_back() {{
     loaded nouveau || released=""
@@ -869,10 +885,61 @@ drop() {{
     done
     released=""
 }}
+turing() {{ [ "$(cat "$1/vendor")" = 0x10de ] && case $(cat "$1/device") in 0x1e??|0x1f??|0x218?|0x219?|0x21[a-f]?) true ;; *) false ;; esac; }}
+# An RTX 20 or GTX 16 card lists no window above 256 MB, but the sizes it lists come from straps in its registers,
+# which it reads again when asked. These ask for the smallest window that covers the card's memory, as its register
+# 0x100ce0 gives it; with no arguments it prints the old straps first, and nothing when that register reads nothing.
+straps='import mmap, os, struct, sys
+m = mmap.mmap(os.open(sys.argv[1], os.O_RDWR | os.O_SYNC), 1 << 21)
+a, b, r = (struct.unpack_from("<I", m, o)[0] for o in (0x101000, 0x10100C, 0x100CE0))
+mb = (r >> 4 & 0x3F) << (r & 0xF)
+if len(sys.argv) > 2:
+    x, y = map(int, sys.argv[2:4])
+elif 0 < mb <= 1 << 15:
+    sel = max(3, (mb - 1).bit_length() - 6)
+    one, two = (sel, 0) if sel < 3 else (2, sel - 2)
+    x, y = a & ~(3 << 14) | one << 14 | 1 << 31, b & ~(7 << 20) | two << 20 | 1 << 31
+    print(a, b)
+else:
+    sys.exit(1)
+struct.pack_into("<I", m, 0x101000, x)
+struct.pack_into("<I", m, 0x10100C, y)'
+# Whether a device hangs on the card's own USB controller, or a function's state can't be read: removing the
+# controller would unplug it in the middle of whatever it does. Anything unclear counts as plugged.
+plugged() {{
+    for f in "${{1%.*}}".[1-7]; do
+        [ -e "$f" ] || continue
+        class=$(cat "$f/class" 2>/dev/null) || return 0
+        case $class in 0x[0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f][0-9a-f]) ;; *) return 0 ;; esac
+        case $class in 0x0c03*) ;; *) continue ;; esac
+        ls -d "$f"/usb[0-9]*/ > /dev/null 2>&1 || return 0
+        for d in "$f"/usb[0-9]*/[0-9]*-[0-9]*; do
+            case ${{d##*/}} in *:*) ;; *) [ ! -e "$d" ] || return 0 ;; esac
+        done
+    done
+    return 1
+}}
 widen() {{
+    removed=""
     for s in $(slots); do
         card="$root/sys/bus/pci/devices/$s"
         sizes=$(cat "$card/resource1_resize" 2>/dev/null) || continue
+        old_straps=""
+        if [ $((0x$sizes >> 9)) = 0 ] && turing "$card"; then
+            if ! command -v python3 > /dev/null; then
+                log "the window of $s stays at 256 MB: widening it needs python3"
+            elif plugged "$card"; then
+                log "the window of $s stays at 256 MB: unplug what is on the card's USB-C port to widen it"
+            elif old_straps=$(python3 -I -c "$straps" "$card/resource0" 2>/dev/null); then
+                # The card's sound, USB and USB-C functions hold addresses in the same bridge window, which can't move
+                # while they do: they leave the bus and come back with the rescan below.
+                for f in "${{card%.*}}".[1-7]; do [ -e "$f" ] && echo 1 > "$f/remove" && removed=1; done
+                sizes=$(cat "$card/resource1_resize")
+            else
+                old_straps=""
+                log "the window of $s stays at 256 MB: its straps could not be written"
+            fi
+        fi
         old=$(sed -n 2p "$card/resource" | {{ read -r from to _; echo $((($to - $from + 1) >> 20)); }})
         new=$old
         for n in $(seq 31 -1 0); do
@@ -880,8 +947,48 @@ widen() {{
             [ $((0x$sizes >> n & 1)) = 1 ] || continue
             if echo $n 2>/dev/null > "$card/resource1_resize"; then new=$((1 << n)); break; fi
         done
-        [ "$new" = "$old" ] || log "the processor reaches $new MB of $s, up from $old MB"
+        if [ "$new" != "$old" ]; then
+            log "the processor reaches $new MB of $s, up from $old MB"
+            bit=0
+            while [ $((1 << bit)) -lt "$old" ]; do bit=$((bit + 1)); done
+            widened="$widened $s/$bit/$(echo $old_straps | tr ' ' ,)"
+        fi
+        if [ -n "$old_straps" ] && [ "$new" = "$old" ]; then
+            python3 -I -c "$straps" "$card/resource0" $old_straps > /dev/null 2>&1
+            log "the window of $s stays at 256 MB: turn on Above 4G Decoding in the BIOS"
+        fi
     done
+    [ -z "$removed" ] || echo 1 > "$root/sys/bus/pci/rescan"
+    return 0
+}}
+# A switch that fails after widening puts each window and its straps back, with no driver on the card, before the
+# driver it had comes back.
+unwiden() {{
+    left=""
+    removed=""
+    for w in $widened; do
+        s=${{w%%/*}}; rest=${{w#*/}}; bit=${{rest%%/*}}; old_straps=${{rest#*/}}
+        card="$root/sys/bus/pci/devices/$s"
+        if [ -n "$(driver "$s")" ]; then left="$left $w"; continue; fi
+        # Only a window widened through its straps took the other functions off the bus, and only that one needs them
+        # off again: a device plugged in since stays, and so does the wide window.
+        if [ -n "$old_straps" ]; then
+            if plugged "$card"; then
+                log "the window of $s stays wide: something is on the card's USB-C port"
+                continue
+            fi
+            for f in "${{card%.*}}".[1-7]; do [ -e "$f" ] && echo 1 > "$f/remove" && removed=1; done
+            python3 -I -c "$straps" "$card/resource0" $(echo "$old_straps" | tr , ' ') > /dev/null 2>&1 ||
+                log "the straps of $s could not be put back"
+        fi
+        if echo "$bit" 2>/dev/null > "$card/resource1_resize"; then
+            log "the window of $s is back at $((1 << bit)) MB"
+        else
+            log "the window of $s could not go back to $((1 << bit)) MB"
+        fi
+    done
+    widened=$left
+    [ -z "$removed" ] || echo 1 > "$root/sys/bus/pci/rescan"
     return 0
 }}
 reach() {{
@@ -968,7 +1075,7 @@ load_back() {{
     if [ -z "$previous" ]; then load nouveau; return; fi
     offer || return 1
     if ! loaded nouveau; then
-        modprobe -a $(modinfo -F depends "$saved" | tr , ' ') && insmod "$saved"
+        modprobe -a $(modinfo -F depends "$saved" | tr , ' ') && insmod_nouveau "$saved"
     fi
     if [ "$(cat "$root/sys/module/nouveau/version" 2>/dev/null)" = "$previous" ]; then
         probe
@@ -1004,6 +1111,7 @@ restore() {{
         else
             if had | grep -qx nvidia && loaded nouveau && unfenced; then rmmod nouveau; fi
             drop || [ $n != 5 ] || log "a driver did not unload: $(holders | tr '\n' ' ')"
+            unwiden
         fi
         wanted && load nvidia
         had | grep -qx nouveau && load_back
@@ -1040,7 +1148,7 @@ restore() {{
 move() {{
     claim "$1"
     intact=1
-    if drop && intact="" && {{ [ -z "$stuck" ] || revive; }} && {{ [ "$1" = nvidia ] || widen; }} && load "$1" && reach "$1"; then withdraw; log "the NVIDIA cards run $(driver "$(slots | head -n 1)")"; note started; return 0; fi
+    if drop && intact="" && {{ [ -z "$stuck" ] || revive; }} && {{ [ "$1" = nvidia ] || widen; }} && load "$1" && reach "$1"; then widened=""; withdraw; log "the NVIDIA cards run $(driver "$(slots | head -n 1)")"; note started; return 0; fi
     withdraw
     log "the switch failed with the cards on: $(now), so each goes back to the driver it had"
     if [ -n "$unreset" ]; then reason=restart; else note failed; fi

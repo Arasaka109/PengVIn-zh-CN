@@ -10,7 +10,8 @@ use crate::vk::host::Descriptors;
 use super::object_store;
 use super::objects::warm;
 use super::pipeline::{self, CompactCompute, Targets};
-use super::precompile::hex;
+use super::precompile::{EMBEDDED, hex};
+use super::shipped;
 
 const USES: &str = "first-use.bin";
 const MASKED: &str = "first-use-masked.bin";
@@ -52,6 +53,8 @@ pub(crate) const STREAM: u8 = 1;
 pub(crate) const DERIVED: u8 = 2;
 pub(crate) const PLAIN_GRAPHICS: u8 = 3;
 pub(crate) const PLAIN_COMPUTE: u8 = 4;
+/// Set in the kind of a shipped record that names the title's shader files instead of holding them.
+const NAMES_FILES: u8 = 0x80;
 
 pub(crate) struct Use {
     pub kind: u8,
@@ -897,14 +900,19 @@ pub(super) fn keep_stamp(
     object_store::catalog::keep(cache, name, stamp, mode == Descriptors::Indexed, &snapshot)
 }
 
+/// The console's DXGI formats of 16-bit depth with stencil.
+const D16_S8_DXGI: std::ops::RangeInclusive<u32> = 118..=120;
+
 // Console 16-bit depth+stencil (DXGI 118..=120) maps to D16_UNORM_S8_UINT where supported and falls back
-// otherwise; reverse mapping is ambiguous with true 32-bit targets, so shipped journals record where D16_S8 exists.
+// otherwise; reverse mapping is ambiguous with true 32-bit targets, so shipped journals record D16_S8.
 pub(crate) fn to_host(uses: &mut [Use]) -> usize {
-    const D16_S8: u32 = 118;
     let recorded = crate::vk::ffi::VK_FORMAT_D16_UNORM_S8_UINT;
-    let here = crate::vk::image::dxgi_to_vk_format_for(D16_S8, crate::vk::image::format_support()).map_or(recorded, |f| f as u32);
+    let here = crate::vk::image::dxgi_to_vk_format_for(*D16_S8_DXGI.start(), crate::vk::image::format_support()).map_or(recorded, |f| f as u32);
+    let rects_on_card = super::backend::get().is_some_and(|vk| !vk.rects_through_our_stage());
     let mut moved = 0;
     for u in uses {
+        // Where the card draws rect lists itself, a use through our rect stage is the plain one.
+        u.targets.rect &= !rects_on_card;
         let recorded_as = u.targets;
         for format in [&mut u.targets.depth, &mut u.targets.stencil] {
             if *format == recorded {
@@ -1034,34 +1042,39 @@ pub struct MergeCount {
 }
 
 enum Resolved {
-    Archive(Vec<[u8; 32]>),
-    TitleCode,
+    /// The records from the archive's pipeline to the use, and that pipeline.
+    Archive(Vec<[u8; 32]>, [u8; 32]),
+    /// The records from one the title made at run time to the use, and that one.
+    Made(Vec<[u8; 32]>, [u8; 32]),
     Unresolved,
 }
 
 fn resolve(
     origin: Option<[u8; 32]>,
-    graphics: &HashSet<[u8; 32]>,
+    graphics: &HashMap<[u8; 32], Option<u32>>,
     compute: &HashSet<[u8; 32]>,
     roots: &HashMap<[u8; 32], Option<u32>>,
     origins: &HashMap<[u8; 32], (u8, &[u8])>,
 ) -> Resolved {
     let Some(o) = origin else { return Resolved::Unresolved };
     if compute.contains(&o) {
-        return if roots.contains_key(&o) { Resolved::Archive(Vec::new()) } else { Resolved::Unresolved };
+        return if roots.contains_key(&o) { Resolved::Archive(Vec::new(), o) } else { Resolved::Unresolved };
     }
     let mut chain = Vec::new();
-    let walked = walk(o, origins, |at| graphics.contains(at).then_some(()), |at, _| chain.insert(0, at));
+    let walked = walk(o, origins, |at| graphics.contains_key(at).then_some(*at), |at, _| chain.insert(0, at));
     match walked {
-        Walked::Found(()) => Resolved::Archive(chain),
-        Walked::Recorded(..) => Resolved::TitleCode,
+        Walked::Found(pipeline) => Resolved::Archive(chain, pipeline),
+        Walked::Recorded(made, ..) => Resolved::Made(chain, made),
+        Walked::Lost(at) if origins.get(&at).is_some_and(|(kind, _)| kind & NAMES_FILES != 0) => Resolved::Made(chain, at),
         Walked::Lost(_) => Resolved::Unresolved,
     }
 }
 
+/// `graphics` holds the depth format each of the archive's pipelines declares.
 pub(crate) fn merge_journals(
+    game: &Path,
     inputs: &[&Path],
-    graphics: &HashSet<[u8; 32]>,
+    graphics: &HashMap<[u8; 32], Option<u32>>,
     compute: &HashSet<[u8; 32]>,
     out: &Path,
 ) -> Result<Vec<MergeCount>, String> {
@@ -1077,21 +1090,11 @@ pub(crate) fn merge_journals(
         files.push([plain, read(dir, MASKED)?, read(dir, ROOTS)?, read(dir, ORIGINS)?, read(dir, STAGES)?]);
     }
 
-    let d16_s8 = crate::vk::ffi::VK_FORMAT_D16_UNORM_S8_UINT;
+    let [d16_s8, d32_s8] = [crate::vk::ffi::VK_FORMAT_D16_UNORM_S8_UINT, crate::vk::ffi::VK_FORMAT_D32_SFLOAT_S8_UINT];
     let mut roots: HashMap<[u8; 32], Option<u32>> = HashMap::new();
     let mut root_order = Vec::new();
     let mut roots_added = vec![0; inputs.len()];
-    for (i, [plain, masked, recorded, _, _]) in files.iter().enumerate() {
-        let graphics_uses = both_uses(plain, masked)
-            .filter(|u| u.kind == GRAPHICS)
-            .map(|u| u.targets.depth)
-            .collect::<Vec<_>>();
-        if !graphics_uses.is_empty() && !graphics_uses.contains(&d16_s8) {
-            return Err(format!(
-                "{}: no graphics use names D16_UNORM_S8_UINT ({d16_s8}): recorded where the format does not exist, not a journal to merge",
-                inputs[i].display()
-            ));
-        }
+    for (i, [_, _, recorded, _, _]) in files.iter().enumerate() {
         for (source, flags) in parse_roots(use_body(recorded, ROOTS_MAGIC)) {
             match roots.get(&source) {
                 Some(&had) if had != flags => {
@@ -1132,30 +1135,47 @@ pub(crate) fn merge_journals(
         }
     }
 
+    let made = files.iter().flat_map(|[_, _, _, recorded, _]| parse_origins(use_body(recorded, ORIGINS_MAGIC)));
+    let held = made.filter(|(_, kind, _)| *kind != DERIVED).flat_map(|(_, _, payload)| pipeline::origin_files(payload)).collect();
+    let places = shipped::file_places(game, &EMBEDDED, &held)?;
     let mut seen = HashSet::new();
     let mut origin_out: HashMap<[u8; 32], (u8, Vec<u8>)> = HashMap::new();
     let (mut plain_out, mut masked_out, mut origins_bytes) =
         (USES_MAGIC.to_vec(), MASKED_MAGIC.to_vec(), ORIGINS_MAGIC.to_vec());
     let mut counts = Vec::with_capacity(inputs.len());
+    let mut origins: HashMap<[u8; 32], (u8, &[u8])> = HashMap::new();
     for (i, [plain, masked, _, recorded, _]) in files.iter().enumerate() {
-        let origins: HashMap<[u8; 32], (u8, &[u8])> = parse_origins(use_body(recorded, ORIGINS_MAGIC))
-            .map(|(id, kind, payload)| (id, (kind, payload)))
-            .collect();
+        // A journal leaves out the origins its release shipped: those are an earlier input's.
+        origins.extend(parse_origins(use_body(recorded, ORIGINS_MAGIC)).map(|(id, kind, payload)| (id, (kind, payload))));
         let mut c = MergeCount { roots_added: roots_added[i], ..MergeCount::default() };
-        for u in both_uses(plain, masked) {
+        // NVIDIA's cards have no D16_UNORM_S8_UINT, so a journal from one names D32_SFLOAT_S8_UINT for both.
+        let without_d16_s8 = both_uses(plain, masked).all(|u| u.targets.depth != d16_s8);
+        for mut u in both_uses(plain, masked) {
             c.uses += 1;
+            let mut records = Vec::new();
             let chain = match resolve(u.origin, graphics, compute, &roots, &origins) {
-                Resolved::Archive(chain) => chain,
-                Resolved::TitleCode => {
-                    c.title_code += 1;
-                    continue;
+                Resolved::Archive(chain, pipeline) => {
+                    let declared = graphics.get(&pipeline).copied().flatten();
+                    if without_d16_s8 && u.targets.depth == d32_s8 && declared.is_some_and(|dxgi| D16_S8_DXGI.contains(&dxgi)) {
+                        u.targets.depth = d16_s8;
+                        u.targets.stencil = d16_s8;
+                    }
+                    chain
+                }
+                Resolved::Made(chain, id) => {
+                    let (kind, payload) = origins[&id];
+                    let Some(named) = pipeline::origin_naming_files(payload, &places) else {
+                        c.title_code += 1;
+                        continue;
+                    };
+                    records.push((id, kind | NAMES_FILES, named));
+                    chain
                 }
                 Resolved::Unresolved => {
                     c.unresolved += 1;
                     continue;
                 }
             };
-            let mut records = Vec::with_capacity(chain.len());
             let mut base: Option<[u8; 32]> = None;
             for id in &chain {
                 let (kind, payload) = origins[id];
@@ -1241,11 +1261,31 @@ fn roots_stamp_with(local: &[u8], shipped: &[u8]) -> Option<blake3::Hash> {
     Some(blake3::hash(local))
 }
 
-pub(crate) fn origins() -> HashMap<[u8; 32], (u8, Vec<u8>)> {
+/// The recorded origins. Those that name shader files and that `uses` need hold them.
+pub(crate) fn origins(game: &Path, uses: &[Use]) -> HashMap<[u8; 32], (u8, Vec<u8>)> {
     let kept = read_only(ORIGINS, ORIGINS_MAGIC);
     let shipped = parse_origins(use_body(shipped_origins(), ORIGINS_MAGIC));
-    shipped
+    let mut origins: HashMap<_, _> = shipped
         .chain(parse_origins(&kept))
         .map(|(id, kind, payload)| (id, (kind, payload.to_vec())))
-        .collect()
+        .collect();
+    let ends = uses.iter().filter_map(|u| match walk(u.origin?, &origins, |_| None::<()>, |_, _| {}) {
+        Walked::Lost(at) => origins.get_key_value(&at),
+        _ => None,
+    });
+    let named: HashMap<_, _> = ends.map(|(id, (kind, payload))| (*id, (kind & !NAMES_FILES, payload.clone()))).collect();
+    let files = named.values().flat_map(|(_, payload)| pipeline::origin_named_files(payload)).collect();
+    let files = shipped::files_at(game, &EMBEDDED, &files);
+    let recorded = named.len();
+    let mut whole = 0;
+    for (id, (kind, payload)) in named {
+        if let Some(payload) = pipeline::origin_with_files(&payload, &files).filter(|payload| origin_id(kind, payload) == id) {
+            origins.insert(id, (kind, payload));
+            whole += 1;
+        }
+    }
+    if whole != recorded {
+        tracing::warn!(whole, recorded, "the title's files don't have every shader file the recorded pipelines name");
+    }
+    origins
 }

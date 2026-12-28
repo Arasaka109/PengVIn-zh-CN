@@ -1,9 +1,9 @@
 //! Apps on the title's phone: tiles on its home grid after the title's own, a name in its pill
 //! while one has the focus, the tap that opens one, and the phone's screen and presses while it is
-//! open. The player's folders hold apps of both, and what is past the grid's room is on further
-//! rows. The title 1.0.2.1 only. The phone is left alone until an app is added or the player's
-//! changes are kept from an earlier run; any fault ends all of it for the session and the title goes
-//! on.
+//! open. What is past the grid's room is on further rows. With the [`extras`] the phone also turns on
+//! its side and has the player's folders, which hold apps of both, and their wallpaper; without them
+//! and without mods it is left alone. The title 1.0.2.1 only; any fault ends all of it for the session
+//! and the title goes on.
 
 mod apps;
 mod backgrounds;
@@ -182,6 +182,20 @@ pub fn walks_in_apps() -> bool {
 
 pub fn set_walks_in_apps(on: bool) {
     WALKS_IN_APPS.store(on, Ordering::Relaxed);
+}
+
+/// Whether the phone has what PengVIn adds to it for the player: it turns on the home screen and in
+/// the title's apps, has their folders and wallpaper and the hints for those, and they look around on
+/// foot with it out. Without, it is the title's own but for the apps of mods.
+static EXTRAS: AtomicBool = AtomicBool::new(false);
+
+pub(crate) fn extras() -> bool {
+    EXTRAS.load(Ordering::Relaxed)
+}
+
+/// Gives the phone the extras, or not; before the title starts.
+pub fn set_extras(on: bool) {
+    EXTRAS.store(on, Ordering::Relaxed);
 }
 
 const MODIFIERS: [u8; 9] = [
@@ -613,23 +627,23 @@ fn hints() -> Hints {
     }
 }
 
-/// Whether the player can turn the phone: on the home screen, in the title's apps, and in an app
-/// that lets them.
+/// Whether the player can turn the phone: with the extras on the home screen and in the title's apps,
+/// and in an app that lets them.
 fn rotates() -> bool {
     let app = open_now().or_else(over);
-    app.map_or_else(|| home_up() || title_s_up(), apps::rotates)
+    app.map_or_else(|| extras() && (home_up() || title_s_up()), apps::rotates)
 }
 
 /// Whether [`WALK`] and a pad's left stick are the title's now: on the home, on its side too, they
-/// always are, unless the player leans or sits.
+/// always are, unless the player leans or sits with the extras on.
 fn walks() -> bool {
-    (walks_in_apps() || open_now().is_none_or(|id| id == SIDE_ID)) && !turn::stays()
+    (walks_in_apps() || open_now().is_none_or(|id| id == SIDE_ID)) && !(extras() && turn::stays())
 }
 
-/// Whether the title has the phone and the player cannot walk: it gets arrows for what they would walk
-/// with.
+/// Whether the title has the phone and the player cannot walk: with the extras it gets arrows for what
+/// they would walk with.
 fn steers() -> bool {
-    turn::stays() && (home_up() || title_s_up())
+    extras() && turn::stays() && (home_up() || title_s_up())
 }
 
 /// Whether the title is to see a press of down on the pad, or else on the keyboard: the one the player
@@ -936,8 +950,8 @@ pub(crate) fn deliver() {
             }
             News::Rotate => {
                 if let Some(landscape) = apps::rotate(id) {
-                    // It stays so once the app is closed.
-                    open_apps(|o| o.hold(landscape));
+                    // It stays so once the app is closed, if the home can be turned too.
+                    open_apps(|o| o.hold(landscape && extras()));
                     app.rotated(landscape);
                 }
             }
@@ -961,7 +975,7 @@ fn name_of(id: u32) -> String {
     String::from_utf8_lossy(text.strip_suffix(b"\0").unwrap_or(text)).into_owned()
 }
 
-/// Makes the phone ready to be turned, and for apps, in the title mapped at `base`, whose folder is
+/// Makes the phone ready for apps, and for the extras, in the title mapped at `base`, whose folder is
 /// `title`; what the phone keeps is in the mods folder `mods`. Before the title starts.
 pub(crate) fn start(base: usize, title: &Path, mods: &Path) {
     backgrounds::start(title);
@@ -971,7 +985,7 @@ pub(crate) fn start(base: usize, title: &Path, mods: &Path) {
         desk.keep_in(mods);
         desk.places().phone.clone()
     };
-    wall::choose(picture);
+    wall::choose(picture.filter(|_| extras()));
     BASE.store(base, Ordering::Release);
     match (Title { base }).text_lock() {
         Some(lock) => TEXTS.store(lock, Ordering::Release),
@@ -1626,13 +1640,14 @@ fn upright(t: Title, home: Home, inputs: bool, free: bool, covered: bool) -> Res
         || open_now().is_some_and(|id| !is_window(id))
         || STAYS_ON.load(Ordering::Acquire) != 0;
     if inputs && !over {
-        scroll::show(rows, hints());
+        scroll::show(rows, extras().then(hints));
     } else {
         scroll::hide();
     }
     let slot = with(|p| p.slot()).flatten().map(|slot| slot as usize);
     let past = slot.map_or(0, |slot| scroll::past(slot, rows));
-    HOME_TAKES.store(SECOND | past, Ordering::Release);
+    let edits = if extras() { SECOND } else { 0 };
+    HOME_TAKES.store(edits | past, Ordering::Release);
     let lands = with(|p| p.lands()) == Some(true);
     open_apps(|o| o.lands(lands));
     set_home_up(free);

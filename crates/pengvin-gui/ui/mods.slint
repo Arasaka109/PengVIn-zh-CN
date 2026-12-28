@@ -24,6 +24,9 @@ export struct ModSetting {
 
 export enum StylePack { unavailable, missing, outdated, current, other, external }
 
+// One of the optional downloads the catalog has for a mod, and what its link does.
+export struct ModPack { at: int, name: string, action: string, size: string }
+
 export enum BrowserStatus { available, installed, update }
 
 export struct BrowserDep {
@@ -64,6 +67,8 @@ export struct BrowserMod {
     managed: bool,
     // Installed by Browse from another source than the one listing it now: Browse may only remove it.
     other-source: bool,
+    // This PengVIn cannot run it, so it is not installed.
+    refused: bool,
     // Its tile, as an installed mod's.
     icon: image, wordmark: bool, initial: string, tint: int,
     favorite: bool,
@@ -102,6 +107,7 @@ export struct ModEntry {
     folder: string,
     // Optional downloadable asset pack (e.g. Villain Wear styles & fursuit mesh patches).
     styles: StylePack,
+    packs: [ModPack],
     kerosene: bool, settings: KeroseneSettings,
     // Its own settings, for the title's next start, and the name the title keeps them under.
     options: [ModSetting], id: string,
@@ -218,6 +224,11 @@ export global Mods {
     callback choose-folder();
     callback browse(string);
     callback download-assets(string);
+    // One of the row's optional downloads, by its place among them.
+    callback download-pack(string, int);
+    // The one on its way: its row and its place there.
+    in property <string> pack-file;
+    in property <int> pack-at;
     // Stop using folder asks first, unless the list would stay as it is: whether it is asking, and what the list
     // shows once it is answered.
     in-out property <bool> drop-open;
@@ -287,7 +298,7 @@ export global Mods {
         return entry.caption == entry.author ? entry.caption : Locale.fill(Locale.t(entry.caption), "to", entry.update-to);
     }
     public pure function update-of(entry: ModEntry) -> string {
-        return Locale.fill(Locale.fill(Locale.t(entry.update), "from", entry.update-from), "to", entry.update-to);
+        return Locale.fill(Locale.fill(Locale.fill(Locale.t(entry.update), "from", entry.update-from), "to", entry.update-to), "mod", entry.title);
     }
     public pure function last-load-of(entry: ModEntry) -> string {
         return Locale.fill(Locale.t(entry.last-load), "when", Locale.fill(Locale.t(entry.last-load-when), "count", entry.last-load-count));
@@ -751,7 +762,23 @@ component Detail inherits Card {
                         Caption { text: Mods.chosen.folder; vertical-alignment: center; horizontal-stretch: 1; wrap: no-wrap; overflow: elide; }
                         VerticalLayout { alignment: center; TextLink { label: Locale.t("Open folder"); activate => { Mods.browse(Mods.chosen.file); } } }
                     }
-                    if Mods.chosen.styles != StylePack.unavailable: HorizontalLayout { spacing: Ink.space-3;
+                    for pack in Mods.chosen.packs: HorizontalLayout { spacing: Ink.space-3;
+                        property <bool> coming: Mods.pack-file == Mods.chosen.file && Mods.pack-at == pack.at;
+                        VerticalLayout { alignment: center; Glyph { name: "download"; colour: Ink.muted; } }
+                        Caption { text: pack.name; vertical-alignment: center; horizontal-stretch: 1; wrap: no-wrap; overflow: elide; }
+                        VerticalLayout { alignment: center;
+                            if !coming: TextLink {
+                                label: pack.size == "" ? Locale.t(pack.action) : Locale.t(pack.action) + " (" + pack.size + ")";
+                                enabled: root.editable && !Mods.build-busy;
+                                activate => { Mods.download-pack(Mods.chosen.file, pack.at); }
+                            }
+                            if coming: TextLink {
+                                label: Mods.browser-cancelling ? Locale.t("Cancelling…") : Locale.t("Cancel"); enabled: !Mods.browser-cancelling;
+                                activate => { Mods.browser-cancel(); }
+                            }
+                        }
+                    }
+                    if Mods.chosen.styles != StylePack.unavailable && Mods.chosen.packs.length == 0: HorizontalLayout { spacing: Ink.space-3;
                         VerticalLayout { alignment: center; Glyph { name: "download"; colour: Ink.muted; } }
                         Caption {
                             text: Mods.assets-busy ? Locale.t("Downloading optional assets...")
@@ -1009,7 +1036,7 @@ component BrowserDetail inherits Card {
     property <BrowserMod> item: Mods.browser-chosen;
     property <bool> can-act: root.editable && !Mods.build-busy && Mods.folder != "";
     // An install waits for the sources being fetched, so it starts once they are in.
-    property <bool> can-install: root.can-act && !Mods.browser-loading;
+    property <bool> can-install: root.can-act && !Mods.browser-loading && !root.item.refused;
     property <bool> asking: root.item.id != "" && Mods.browser-removing == root.item.id;
     VerticalLayout { padding: 24px; spacing: 14px;
         HorizontalLayout { spacing: 12px; height: 44px;
@@ -1024,7 +1051,7 @@ component BrowserDetail inherits Card {
                 activate => { Mods.browser-remove(root.item.id); }
             }
             if root.asking: Action { label: Locale.t("Cancel"); activate => { Mods.browser-removing = ""; } }
-            if !root.asking: VerticalLayout { alignment: center;
+            if !root.asking && (!root.item.refused || root.item.status != BrowserStatus.available): VerticalLayout { alignment: center;
                 Pill {
                     label: root.item.status == BrowserStatus.installed ? Locale.t("Installed")
                         : root.item.status == BrowserStatus.update ? Locale.t("Update available")
@@ -1123,6 +1150,7 @@ component BrowserDetail inherits Card {
                         }
                     }
                 }
+                if root.item.refused: BodyText { text: Locale.fill(Locale.t("{mod} needs a newer PengVIn."), "mod", root.item.name); color: Ink.warn-text; }
                 if root.item.other-source: BodyText {
                     text: Locale.t("It was installed from another source. Remove it to install this one.");
                     color: Ink.muted;

@@ -22,6 +22,9 @@ pub fn english(text: &str, values: &[(&str, &str)]) -> String {
     values.iter().fold(text.to_owned(), |text, (name, value)| text.replace(&format!("{{{name}}}"), value))
 }
 
+/// Shown with a setting that falls outside the built-in presets.
+pub const EXPERIMENTAL: &str = en("Experimental. This setting may cause visual glitches.");
+
 /// Follows the name of a value a row takes from elsewhere because the open layer does not set it.
 pub const INHERITED_MARK: &str = " *";
 
@@ -193,6 +196,19 @@ pub fn preset_fill(preset: Preset) -> Vec<(&'static str, toml::Value)> {
 }
 
 impl Row {
+    /// Whether `value` falls outside the built-in presets. What the row's own preset gives is never that.
+    pub fn experimental(&self, value: &toml::Value) -> bool {
+        self.optional()
+            && !same(value, find(under(self.preset), &self.entry.key).value.as_ref().expect("a preset value"))
+            && past_consoles(&self.entry, value)
+    }
+
+    /// What the value in effect is known to break, else whether it is experimental.
+    pub fn problem(&self) -> Option<&'static str> {
+        let value = self.entry.value.as_ref()?;
+        warning(&self.entry.key, Some(value)).or_else(|| self.experimental(value).then_some(EXPERIMENTAL))
+    }
+
     // The preset always has a value: its list offers no removal.
     fn optional(&self) -> bool {
         self.entry.key != "graphics.preset"
@@ -278,6 +294,11 @@ impl Row {
             Some(&self.inherited()),
             optional.then(|| self.unset_label_in(say)),
         );
+        for pick in &mut picks {
+            if pick.value.as_ref().is_some_and(|value| self.experimental(value)) {
+                pick.label = say(en("{value} (experimental)"), &[("value", &say(&pick.label, &[]))]);
+            }
+        }
         if self.custom {
             picks[chosen].label = say(en("Custom {preset}"), &[("preset", &say(&picks[chosen].label, &[]))]);
         }
@@ -369,6 +390,27 @@ pub fn label(entry: &Entry, value: &toml::Value) -> String {
         toml::Value::Float(number) => (*number as f32).to_string(),
         other => other.to_string(),
     }
+}
+
+// These pick a look: they draw neither more nor less than the consoles.
+const LOOK: [&str; 4] =
+    ["graphics.motion_blur", "graphics.motion_blur_limit", "graphics.motion_blur_scale", "graphics.sharpen_enabled"];
+
+/// Whether `value` is outside the range of all built-in presets, including Handheld.
+fn past_consoles(entry: &Entry, value: &toml::Value) -> bool {
+    // At f32, the width the settings hold: see `same`.
+    let place = |value: &toml::Value| match &entry.shape {
+        Shape::Choice { options, .. } => options.iter().position(|option| option.value == *value).map(|at| at as f32),
+        _ => (value.as_float().map(|number| number as f32))
+            .or_else(|| value.as_integer().map(|number| number as f32))
+            .or_else(|| value.as_bool().map(f32::from)),
+    };
+    let consoles = [Preset::Handheld, Preset::SeriesS, Preset::SeriesX, Preset::Ps5, Preset::Ps5Pro]
+        .map(|preset| find(under(preset), &entry.key).value.as_ref().and_then(place));
+    !LOOK.contains(&entry.key.as_str())
+        && place(value).is_some_and(|at| {
+            consoles.iter().flatten().all(|&console| at < console) || consoles.iter().flatten().all(|&console| at > console)
+        })
 }
 
 /// The warning for a value that aborted in a 4K test; `value` is the one in effect.

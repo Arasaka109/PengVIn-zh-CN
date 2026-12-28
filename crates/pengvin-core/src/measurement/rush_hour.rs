@@ -1,4 +1,5 @@
 use crate::bench_stats::{FrameSample, Segment, SegmentWindow, summarize_intervals};
+use crate::config::en;
 use serde::{Deserialize, Serialize};
 
 pub const WARMUP: f32 = 8.;
@@ -43,6 +44,57 @@ pub struct Slice {
     pub gpu_busy_mean_ms: Option<f64>,
     pub urgent_compiles: Option<u64>,
     pub urgent_links: Option<u64>,
+}
+
+/// The step of the route that went wrong.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Failure {
+    Loading,
+    Boarding,
+    Strayed,
+    Crash,
+    Charges,
+    Pistol,
+    Explosion,
+    Police,
+    Speed,
+    Lost,
+}
+
+impl Failure {
+    /// What the player reads. `newest_first` are the frame times before the stop, the last one first.
+    pub fn text(self, newest_first: impl Iterator<Item = u64>) -> &'static str {
+        let slow = too_slow(newest_first);
+        match self {
+            // These steps follow the clock, not the frames, so a slow run gets behind.
+            Self::Strayed | Self::Charges | Self::Pistol if slow => {
+                en("The frame rate was probably too low for the route")
+            }
+            Self::Loading => en("The car or the weapons did not load"),
+            Self::Boarding => en("The player did not get into the car"),
+            Self::Strayed => en("The player strayed from the route"),
+            Self::Crash => en("The car crashed"),
+            Self::Charges => en("Not all the C4 charges were placed"),
+            Self::Pistol => en("The pistol did not fire or reload in time"),
+            Self::Explosion => en("The C4 did not go off as planned"),
+            Self::Police => en("The police search did not start"),
+            Self::Speed => en("The getaway car was too slow"),
+            Self::Lost => en("The player, the car or the camera disappeared"),
+        }
+    }
+}
+
+/// By the last five seconds. The slowest run known to finish had 24 FPS, and one at 21 FPS stopped.
+fn too_slow(newest_first: impl Iterator<Item = u64>) -> bool {
+    let (mut frames, mut ns) = (0u64, 0u64);
+    for frame_ns in newest_first {
+        (frames, ns) = (frames + 1, ns.saturating_add(frame_ns));
+        if ns >= 5_000_000_000 {
+            break;
+        }
+    }
+    frames * 1_000_000_000 < ns.saturating_mul(24)
 }
 
 pub fn breakdown(

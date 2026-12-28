@@ -132,7 +132,6 @@ static FG_MODE: AtomicI32 = AtomicI32::new(0);
 static FG_BACKEND: AtomicI32 = AtomicI32::new(0);
 static FRAME_START: AtomicI32 = AtomicI32::new(1);
 static DEPTH_OF_FIELD: AtomicBool = AtomicBool::new(true);
-static ADVANCED_GRAPHICS: AtomicBool = AtomicBool::new(false);
 
 /// The title's anti-aliasing, 0 Off, 1 TAA, 2 TAA 2: `display.anti_aliasing`'s, or the title's own once read.
 static TAA_MODE: AtomicI32 = AtomicI32::new(2);
@@ -302,7 +301,6 @@ pub(super) fn seed() {
         RAY_REGENERATION.store(of.ray_regeneration(), Ordering::SeqCst);
         FULL_REFLECTIONS.store(display.full_reflections, Ordering::SeqCst);
         DEPTH_OF_FIELD.store(of.depth_of_field(), Ordering::SeqCst);
-        ADVANCED_GRAPHICS.store(of.advanced_graphics(), Ordering::SeqCst);
         let boot = Applied {
             window: window_mode(),
             interval: display.frame_interval,
@@ -1105,8 +1103,6 @@ live! {
         bool, pengvin_gpu::vk::dlssg::frame_catch_up(), Some, pengvin_gpu::vk::dlssg::set_frame_catch_up;
     DEPTH_OF_FIELD: depth_of_field, set_depth_of_field,
         bool, DEPTH_OF_FIELD.load(Ordering::Relaxed), Some, |v| DEPTH_OF_FIELD.store(v, Ordering::SeqCst);
-    ADVANCED_GRAPHICS: advanced_graphics, set_advanced_graphics,
-        bool, ADVANCED_GRAPHICS.load(Ordering::Relaxed), Some, |v| ADVANCED_GRAPHICS.store(v, Ordering::SeqCst);
     PHONE_WALK: phone_walk, set_phone_walk,
         bool, pengvin_runtime::phone::walks_in_apps(), Some, pengvin_runtime::phone::set_walks_in_apps;
     ADAPTIVE_TRIGGERS: adaptive_triggers, set_adaptive_triggers,

@@ -49,6 +49,13 @@ fn list_shard(cmd: VkCommandBuffer) -> pengvin_probe::MutexGuard<'static, Lists>
 #[derive(Default)]
 struct RecentCloses {
     recent: [VecDeque<RecentClose>; LANES],
+    /// Lists pushed out of `recent` before the card had finished them, so that a lost card's report still knows their queue.
+    forgotten: [VecDeque<RecentClose>; LANES],
+    /// Lists pushed out of `forgotten` as well, not known to be finished: a lost card's report can only count them. `completed`
+    /// can lag behind the card, so some of them may have finished. A lane's count ends once the card passes `dropped_until`,
+    /// the last point dropped on it.
+    dropped: [u64; LANES],
+    dropped_until: [u64; LANES],
 }
 
 #[derive(Clone, Copy)]
@@ -64,23 +71,44 @@ impl RecentCloses {
             return;
         }
         let recent = &mut self.recent[lane];
-        if recent.len() == crate::vk::trail::TAKES {
-            recent.pop_front();
+        if recent.len() == crate::vk::trail::TAKES
+            && let Some(old) = recent.pop_front()
+        {
+            let done = active_lanes().get(lane).map_or(u64::MAX, |l| l.completed.load(Ordering::Acquire));
+            if done >= self.dropped_until[lane] {
+                self.dropped[lane] = 0;
+            }
+            let forgotten = &mut self.forgotten[lane];
+            while forgotten.front().is_some_and(|close| close.value <= done) {
+                forgotten.pop_front();
+            }
+            if old.value > done {
+                if forgotten.len() == crate::vk::trail::TAKES
+                    && let Some(lost) = forgotten.pop_front()
+                {
+                    self.dropped[lane] += 1;
+                    self.dropped_until[lane] = self.dropped_until[lane].max(lost.value);
+                }
+                forgotten.push_back(old);
+            }
         }
-        recent.push_back(RecentClose { closed, value, cmd: crate::vk::tape::handle(cmd) });
+        self.recent[lane].push_back(RecentClose { closed, value, cmd: crate::vk::tape::handle(cmd) });
+    }
+
+    fn known(&self) -> impl Iterator<Item = (usize, &RecentClose)> {
+        let lanes = self.recent.iter().zip(&self.forgotten).enumerate();
+        lanes.flat_map(|(lane, (recent, forgotten))| forgotten.iter().chain(recent).map(move |close| (lane, close)))
     }
 
     fn sent(&self, completed: Points, told: [bool; LANES]) -> HashMap<u64, Sent> {
         const { assert!(LANES < u16::BITS as usize) }
         let mut found = HashMap::<u64, Sent>::new();
-        for (lane, sent) in self.recent.iter().enumerate() {
-            for &RecentClose { closed, value, .. } in sent {
-                let lanes = found.entry(closed).or_default();
-                lanes.on |= 1 << lane;
-                lanes.told |= told[lane];
-                if value > completed[lane] {
-                    lanes.unconfirmed |= 1 << lane;
-                }
+        for (lane, &RecentClose { closed, value, .. }) in self.known() {
+            let lanes = found.entry(closed).or_default();
+            lanes.on |= 1 << lane;
+            lanes.told |= told[lane];
+            if value > completed[lane] {
+                lanes.unconfirmed |= 1 << lane;
             }
         }
         found
@@ -803,7 +831,15 @@ pub(super) fn sent_closes() -> HashMap<u64, Sent> {
 
 pub(super) fn close_of(cmd: VkCommandBuffer) -> Option<u64> {
     let recent = RECENT.try_lock().ok()?;
-    recent.recent.iter().flatten().filter(|close| close.cmd == cmd).map(|close| close.closed).max()
+    recent.known().filter(|(_, close)| close.cmd == cmd).map(|(_, close)| close.closed).max()
+}
+
+/// How many lists the card had not finished when they had to be forgotten: a lost card's report can't name them.
+pub(super) fn dropped_lists() -> u64 {
+    let lanes = active_lanes();
+    let Ok(recent) = RECENT.try_lock() else { return 0 };
+    let ended = |lane: usize| lanes.get(lane).map_or(u64::MAX, |l| l.ended().0);
+    (0..LANES).filter(|&lane| recent.dropped_until[lane] > ended(lane)).map(|lane| recent.dropped[lane]).sum()
 }
 
 pub(super) fn unconfirmed_closes() -> HashMap<u64, u16> {

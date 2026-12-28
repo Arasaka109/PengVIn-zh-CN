@@ -211,6 +211,7 @@ fn to_browser_mod(
             .map(|origin| origin.label.as_str())
             .unwrap_or_default()),
         managed,
+        refused: item.refusal().is_some(),
         other_source: matches!(statuses.get(&key), Some(ModStatus::OtherSource { .. })),
         key: s(key),
         ..tile(installed, &item.id, &item.name, icon)

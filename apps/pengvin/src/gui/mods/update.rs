@@ -1,7 +1,7 @@
 //! Updates on the Mods page: PengVIn's build of one of its own mods whose source declares a later
-//! version than the build carries, and a mod from the catalog that the catalog has a later build
-//! of. Updating builds or installs it again where it is: its switch and its data stay, and one
-//! that fails leaves the one there as it was.
+//! version than the build carries, a mod from the catalog that the catalog has a later build of,
+//! and PengVIn's build of a mod that has moved to the catalog since. Updating builds or installs it
+//! again where it is: its switch and its data stay, and one that fails leaves the one there as it was.
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
@@ -35,6 +35,8 @@ pub(super) struct Update {
     pub from: String,
     pub to: String,
     pub via: Via,
+    /// It replaces PengVIn's own build of a mod that moved to the catalog.
+    pub moved: bool,
 }
 
 /// The updates of every mod that has one, while they run in turn.
@@ -165,14 +167,16 @@ pub(super) fn built(root: &Path, entries: &[Entry], checkout: &Path, refusals: &
                 from: entry.meta.version.clone(),
                 to,
                 via: Via::Build(spec),
+                moved: false,
             })
         })
         .collect()
 }
 
-/// The updates the catalog has, by `statuses` (keyed by catalog entry), to the packages it
-/// installed among `rows`. Only the entry from the source a package was installed from offers one.
-fn catalogued(rows: &[ModEntry], statuses: &HashMap<String, ModStatus>) -> Vec<Update> {
+/// The updates the catalog has, by `statuses` (keyed by catalog entry), to the packages among
+/// `rows`, the mods folder `root`'s, that it installed or that PengVIn built before they moved to
+/// it. Only the entry from the source a package was installed from offers one.
+fn catalogued(rows: &[ModEntry], statuses: &HashMap<String, ModStatus>, root: &Path) -> Vec<Update> {
     rows.iter()
         .filter_map(|row| {
             // An offer's row, `/<id>`, names no package.
@@ -188,6 +192,7 @@ fn catalogued(rows: &[ModEntry], statuses: &HashMap<String, ModStatus>) -> Vec<U
                 from: installed_version.clone(),
                 to: latest_version.clone(),
                 via: Via::Catalog(key.clone()),
+                moved: mod_browser::left_behind(root, id),
             })
         })
         .collect()
@@ -207,6 +212,7 @@ fn kerosene_moved(rows: &[ModEntry], snapshot: Option<&mod_browser::CatalogSnaps
         from: String::new(),
         to: item.version.clone(),
         via: Via::Kerosene(mod_browser::KEROSENE.to_owned()),
+        moved: true,
     })
 }
 
@@ -219,8 +225,8 @@ impl Update {
         if row.problem.is_empty() {
             row.caption = s(if to.is_some() { en("Update to {to}") } else { en("Update available") });
         }
-        if let Via::Kerosene(_) = self.via {
-            row.update = s(en("Switch to the community version of Kerosene and keep your settings."));
+        if self.moved {
+            row.update = s(en("Switch to the community version of {mod} and keep your settings."));
             return;
         }
         row.update = s(match to {
@@ -233,13 +239,16 @@ impl Update {
 
 impl App {
     /// Marks the listed rows that have an update: the builds the last read found, and the
-    /// catalog's, once it is loaded.
+    /// catalog's, once it is loaded, with the downloads it has for them.
     pub(super) fn mark_updates(&self) {
         let mut shelf = self.mods.borrow_mut();
         let shelf = &mut *shelf;
         shelf.updates.retain(|update| matches!(update.via, Via::Build(_)));
-        shelf.updates.extend(catalogued(&shelf.all, &shelf.browser.statuses));
+        if let Some(root) = &shelf.root {
+            shelf.updates.extend(catalogued(&shelf.all, &shelf.browser.statuses, root));
+        }
         shelf.updates.extend(kerosene_moved(&shelf.all, shelf.browser.snapshot.as_ref(), &shelf.browser.statuses));
+        shelf.mark_packs();
     }
 
     /// Updates the row `file`, when it has an update and nothing else is running.

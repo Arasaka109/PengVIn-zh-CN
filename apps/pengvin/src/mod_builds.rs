@@ -575,6 +575,16 @@ fn prune(store: &Path, spec: &Spec, key: &str) {
     }
 }
 
+/// Removes the builds kept in `store` of mods that are no longer in [`SPECS`].
+fn prune_gone(store: &Path) {
+    for entry in fs::read_dir(store).into_iter().flatten().flatten() {
+        let kept = entry.file_name().to_str().is_some_and(|id| spec(id).is_some());
+        if !kept && entry.file_type().is_ok_and(|kind| kind.is_dir()) {
+            let _ = fs::remove_dir_all(entry.path());
+        }
+    }
+}
+
 /// Replaces `to` with a copy of `from` by renaming a finished copy over it, so the loader never
 /// reads half a file.
 fn copy_over(from: &Path, to: &Path) -> Result<()> {
@@ -596,10 +606,12 @@ fn copy_over(from: &Path, to: &Path) -> Result<()> {
 /// switched off and none is kept, its build from other source leaves the folder (its data and
 /// switch stay), and the Mods page offers it again. `adopt` is the folder where an installer from
 /// before on-demand builds left every mod built at this source: those are kept as they are instead
-/// of built again. A package folder PengVIn did not build is left alone. A mod that does not
+/// of built again. A package folder PengVIn did not build is left alone, and so is its build of a
+/// mod that is no longer in [`SPECS`], whose updates come from the mod catalog. A mod that does not
 /// build is reported and left out, and the install stands.
 pub fn install(source: &Source, folders: &[PathBuf], adopt: Option<&Path>) {
     let Some(store) = &source.store else { return };
+    prune_gone(store);
     for mods in folders {
         follow_channel(mods, source.nightly);
     }

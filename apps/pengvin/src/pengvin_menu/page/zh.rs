@@ -2,8 +2,8 @@ fn line(s: &str) -> String {
     match s {
         "Water Filter" => "水面滤波".into(),
         "Fog Smoothing" => "雾效平滑".into(),
-        "Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card." => {
-            "减少雾和烟雾的块状感。“完整”效果最好，会增加 GPU 耗时，且需要 AMD 显卡。".into()
+        "Less blocky fog and smoke. Full looks best, uses more GPU time and needs an AMD card, or an RTX 20 to 40 with NVK." => {
+            "减少雾和烟雾的块状感。“完整”效果最好，会增加 GPU 耗时，且需要 AMD 显卡，或使用 NVK 的 RTX 20 至 40 系列显卡。".into()
         }
         "Requires Built-in TAAU." => "需要开启内置 TAAU。".into(),
         "Changes apply on the next launch." => "更改将在下次启动时生效。".into(),
@@ -135,6 +135,8 @@ fn line(s: &str) -> String {
             "GPU 等待可降低输入延迟，但可能略微影响帧率。".into()
         }
         "GRAPHICS" => "画质".into(),
+        "ADVANCED GRAPHICS" => "高级画质".into(),
+        "CUSTOM GRAPHICS" => "自定义画质".into(),
         "Gamma" => "伽马值".into(),
         "Graphics Device" => "显卡".into(),
         "Grass Detail Distance" => "草地细节距离".into(),
@@ -294,10 +296,11 @@ fn line(s: &str) -> String {
         "Removes the warm yellow-green tint." => "移除画面偏黄绿的暖色调滤镜。".into(),
         "Rename Playthrough" => "重命名周目".into(),
         "Renames this playthrough." => "修改当前周目的名称。".into(),
-        "Replace all graphics settings? Distance and motion blur change when you close this menu. The rest apply on next launch." => {
-            "要替换所有画质设置吗？距离和动态模糊会在关闭菜单后生效，其余设置将在下次启动时生效。"
+        "Apply this preset across all three graphics pages? Distance and motion blur change when you close this menu. The rest apply on next launch." => {
+            "要将此预设应用于全部三个画质页面吗？距离和动态模糊会在关闭菜单后生效，其余设置将在下次启动时生效。"
                 .into()
         }
+        "Not used with AMD Ray Regeneration." => "开启 AMD 光线再生时不生效。".into(),
         "Requires AMD FSR 4." => "需要开启 AMD FSR 4。".into(),
         "Requires AMD FSR." => "需要开启 AMD FSR。".into(),
         "Requires Frame Generation." => "需要开启帧生成。".into(),
@@ -333,12 +336,8 @@ fn line(s: &str) -> String {
             "设为 0 释放 DualSense 自适应扳机阻力。".into()
         }
         "Set to 0 to turn off rumble." => "设为 0 关闭震动。".into(),
-        "Show Advanced" => "显示高级选项".into(),
         "Shown frames per rendered frame. FSR: 2x only." => {
             "每个渲染帧对应的显示帧数。FSR 仅支持 2 倍。".into()
-        }
-        "Shows all graphics settings, grouped by category." => {
-            "按分类显示全部高级画质设置。".into()
         }
         "Shows late generated frames sooner, which can make motion less even." => {
             "更早显示迟到的生成帧，可能让画面运动不够平滑。".into()
@@ -363,6 +362,11 @@ fn line(s: &str) -> String {
         "Style" => "风格".into(),
         "Style Grading" => "风格调色".into(),
         "Title" => "游戏本体".into(),
+        "Experimental. This setting may cause visual glitches." => "实验性设置，可能导致画面异常。".into(),
+        "Crashed the title in a 4K test on its own." => "在 4K 测试中，单独启用此设置就导致游戏崩溃。".into(),
+        "Crashed the title in a 4K test with the PS5 Pro preset and the other settings on Ultra." => {
+            "在 4K 测试中，使用 PS5 Pro 预设且其他设置为极高时导致游戏崩溃。".into()
+        }
         "Texture Detail" => "纹理细节".into(),
         "The panel behind the figures. Not applied with frame generation." => {
             "性能数据背板的不透明度。开启帧生成后无效。".into()
@@ -433,9 +437,15 @@ fn line(s: &str) -> String {
                     return format!("{zh}{}。", fallback(value));
                 }
             }
+            if let Some(value) = s.strip_suffix(" (experimental)") {
+                return format!("{}（实验性）", line(value));
+            }
             if let Some(name) = s.strip_prefix("Requires ").and_then(|v| v.strip_suffix('.')) {
                 if let Some(name) = name.strip_suffix(" set to Custom") {
                     return format!("请将{}设为“自定义”。", line(name));
+                }
+                if let Some(name) = name.strip_suffix(" above Low") {
+                    return format!("请将{}设为高于“低”。", line(name));
                 }
                 let zh = line(name);
                 if zh != name {

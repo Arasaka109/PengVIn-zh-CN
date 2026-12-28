@@ -6,7 +6,7 @@ use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 use pengvin_core::bench_stats::ShaderObjectCache;
-use pengvin_core::measurement::rush_hour::{COOLDOWN, DURATION, WARMUP};
+use pengvin_core::measurement::rush_hour::{COOLDOWN, DURATION, Failure, WARMUP};
 use pengvin_game::pad_effects::BenchmarkControl;
 use pengvin_vk::hud::{BenchmarkLayer, Labels, Report, ResultsExport};
 use pengvin_probe::Mutex;
@@ -769,7 +769,8 @@ pub enum BenchmarkFlightEvent {
     SegmentStarted { segment: BenchmarkSegment },
     SegmentEnded { segment: BenchmarkSegment },
     CameraRetaken,
-    RouteAborted,
+    /// `failure` when Rush hour went wrong by itself, not when the player opened the menu.
+    RouteAborted { failure: Option<Failure> },
     RunEnded { outcome: BenchmarkRunOutcome },
 }
 
@@ -832,6 +833,8 @@ pub struct BenchmarkResults {
     pub shown_fps: Option<f64>,
     /// The route stopped before its end: what was measured until then is shown, and compared with nothing.
     pub stopped: bool,
+    /// It stopped because this step of Rush hour went wrong.
+    pub failure: Option<Failure>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -1326,7 +1329,7 @@ impl Benchmark {
     fn emit(&self, at_ns: u64, event: BenchmarkFlightEvent) {
         match event {
             BenchmarkFlightEvent::SegmentStarted { segment } => pengvin_core::cuts::lap::flying(Some(segment)),
-            BenchmarkFlightEvent::RouteAborted | BenchmarkFlightEvent::RunEnded { .. } => pengvin_core::cuts::lap::flying(None),
+            BenchmarkFlightEvent::RouteAborted { .. } | BenchmarkFlightEvent::RunEnded { .. } => pengvin_core::cuts::lap::flying(None),
             BenchmarkFlightEvent::SegmentEnded { .. } | BenchmarkFlightEvent::CameraRetaken => {}
         }
         (self.hooks.event)(at_ns, event);
@@ -1711,7 +1714,7 @@ pub(crate) fn asked() -> Option<Flight> {
 
 pub(crate) fn abort_setup() {
     if let Some(&hooks) = BENCHMARK_HOOKS.get() {
-        hooks.emit(BenchmarkFlightEvent::RouteAborted);
+        hooks.emit(BenchmarkFlightEvent::RouteAborted { failure: None });
         BenchmarkExit { hooks, end: BenchmarkEnd::Interrupted, run_id: String::new() }.request();
     } else {
         pengvin_win32::psm::end_title("Benchmark flight setup failed");
@@ -1988,6 +1991,10 @@ impl Flight {
     }
 
     fn abort(&mut self) -> Option<BenchmarkExit> {
+        self.abort_for(None)
+    }
+
+    fn abort_for(&mut self, failure: Option<Failure>) -> Option<BenchmarkExit> {
         if self.benchmark.is_none() && matches!(self.course, Course::RushHour) {
             super::lost("Rush hour could not reach the starting point");
         }
@@ -1998,7 +2005,7 @@ impl Flight {
                 b.emit(now, BenchmarkFlightEvent::SegmentEnded { segment: BenchmarkSegment::Measured });
                 b.record(now, BenchmarkSessionEvent::MeasureClosed);
             }
-            b.emit_now(BenchmarkFlightEvent::RouteAborted);
+            b.emit_now(BenchmarkFlightEvent::RouteAborted { failure });
         }
         self.finish(BenchmarkEnd::Interrupted)
     }
@@ -2303,13 +2310,13 @@ impl Flight {
                     self.phase = Phase::Done;
                     super::ended(super::End::Done);
                 }
-                Err(why) => {
+                Err((failure, why)) => {
                     run.release(n);
                     tracing::error!(%why, "Rush hour interrupted");
                     if self.benchmark.is_none() {
                         super::lost(why);
                     }
-                    return self.abort();
+                    return self.abort_for((!in_menu).then_some(failure));
                 }
             },
             Phase::Fly(f) => {

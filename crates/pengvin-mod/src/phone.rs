@@ -97,8 +97,8 @@ impl PhoneApp {
     /// is closed it is as the player held it before.
     pub const LANDSCAPE: u32 = 8;
     /// The player can turn the phone while the app is open, with the key they set for it or a pad's
-    /// right stick pressed, and it stays so once the app is closed. The app opens the way they hold the
-    /// phone, or on its side with [`PhoneApp::LANDSCAPE`].
+    /// right stick pressed, and it stays so once the app is closed, if they have Phone Extras on. The app
+    /// opens the way they hold the phone, or on its side with [`PhoneApp::LANDSCAPE`].
     pub const ROTATES: u32 = 16;
 }
 

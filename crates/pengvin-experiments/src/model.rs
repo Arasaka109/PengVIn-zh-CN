@@ -14,7 +14,8 @@ pub const FULL_RUSH_HOUR: u16 = 8;
 pub const UDEV_SOURCES: u16 = 9;
 pub const NVK_BUILDS: u16 = 10;
 pub const BRIDGE_BUILDS: u16 = 11;
-pub const PROTOCOL: u16 = BRIDGE_BUILDS;
+pub const MAX_RAM: u16 = 12;
+pub const PROTOCOL: u16 = MAX_RAM;
 pub const PROTOCOLS: std::ops::RangeInclusive<u16> = 1..=PROTOCOL;
 pub const DELTA_LIMIT: usize = 1 << 20;
 pub const FAILURE_LIMIT: u32 = 2;
@@ -86,6 +87,9 @@ pub struct Target {
     pub devices: Vec<u32>,
     pub min_vram_gb: u64,
     pub min_ram_gb: u64,
+    /// A PC sold with 16 GB reports a little less than 16 GiB, which can be over 16 GB.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_ram_gib: Option<u64>,
     pub min_threads: u32,
     pub min_cores: u32,
     pub min_pcie_lanes: u32,
@@ -147,6 +151,11 @@ impl Target {
     pub fn proprietary(&self) -> bool {
         self.driver.to_ascii_lowercase().contains("nvidia")
     }
+    /// The bytes of RAM a PC may have.
+    fn ram(&self) -> std::ops::RangeInclusive<u64> {
+        let most = self.max_ram_gib.map_or(u64::MAX, |n| n.saturating_mul(1 << 30));
+        self.min_ram_gb.saturating_mul(1_000_000_000)..=most
+    }
     pub fn matches(&self, hw: &Hardware) -> bool {
         self.driver.eq_ignore_ascii_case(NVK_RM) == hw.nvk_rm()
             && self.vendor.is_none_or(|v| v == hw.vendor)
@@ -156,7 +165,7 @@ impl Target {
                     .is_some_and(|a| self.architectures.contains(&a)))
             && (self.devices.is_empty() || self.devices.contains(&hw.device))
             && hw.vram >= self.min_vram_gb.saturating_mul(1_000_000_000)
-            && hw.ram >= self.min_ram_gb.saturating_mul(1_000_000_000)
+            && self.ram().contains(&hw.ram)
             && hw.threads >= self.min_threads
             && hw.cores >= self.min_cores
             && hw.pcie_lanes >= self.min_pcie_lanes
@@ -735,6 +744,14 @@ impl Experiment {
                     .chain([&t.gpu_model, &t.cpu, &t.driver])
                     .all(|s| printable(s, 128)),
             "invalid hardware filter"
+        );
+        ensure!(
+            t.max_ram_gib != Some(0) && !t.ram().is_empty(),
+            "the RAM maximum is below the minimum"
+        );
+        ensure!(
+            t.max_ram_gib.is_none() || self.min_protocol >= MAX_RAM,
+            "a RAM maximum requires protocol {MAX_RAM}"
         );
         ensure!(
             t.distribution.is_empty()

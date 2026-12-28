@@ -24,7 +24,7 @@ const DRM_DISPLAY_MODE_LEN: usize = 32;
 
 /// Whether `fd` is a file of the Nouveau module. Mesa's NVK also runs on NVIDIA's own kernel driver, whose
 /// files give the numbers of Nouveau's requests another meaning.
-fn on_nouveau(fd: RawFd) -> bool {
+pub fn on_nouveau(fd: RawFd) -> bool {
     #[repr(C)]
     struct Version {
         numbers: [libc::c_int; 3],

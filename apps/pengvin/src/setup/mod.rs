@@ -191,6 +191,19 @@ pub fn dlss_files(settings: &Settings) -> dlss::Files {
     Driver::choose(settings, &gpus).dlss_files(settings, &gpus)
 }
 
+pub fn ngx_license(settings: &Settings) -> firmware::License {
+    firmware::License(settings.paths.dlss())
+}
+
+/// Whether NVIDIA's library that loads the others is on this PC, or setup may download it, as it does for NVK.
+pub fn ngx_allowed(settings: &Settings, nvk: bool) -> bool {
+    pengvin_gpu::vk::ngx::core_available() || nvk && ngx_license(settings).accepted()
+}
+
+pub fn dlss_asks(settings: &Settings) -> bool {
+    Driver::choose(settings, &driver::gpus()).dlss_asks(settings)
+}
+
 pub fn dlss_refusal(settings: &Settings) -> Option<&'static str> {
     let gpus = driver::gpus();
     let driver = Driver::choose(settings, &gpus);
@@ -275,7 +288,7 @@ fn downloads(settings: &Settings, step: Step) -> Result<Vec<sdk::Download>, &'st
         Step::Dlss => {
             let files = dlss_files(settings);
             if files.native_only() {
-                Ok(nvidia::native_downloads(&files))
+                Ok(nvidia::native_downloads(&files, ngx_license(settings).accepted()))
             } else {
                 Err("its installer downloads the NVIDIA driver")
             }

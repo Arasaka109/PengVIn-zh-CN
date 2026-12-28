@@ -1,4 +1,4 @@
-use pengvin_core::measurement::rush_hour::{COMBAT, ESCAPE, EXIT};
+use pengvin_core::measurement::rush_hour::{COMBAT, ESCAPE, EXIT, Failure};
 use pengvin_mod::input::{PAD_DPAD_RIGHT, PAD_X, PAD_Y, Pad};
 
 use super::{
@@ -249,12 +249,15 @@ impl Pursuit {
         self.police.engaged
     }
 
-    pub(super) fn finish(&self) -> Result<(), String> {
+    pub(super) fn finish(&self) -> Result<(), (Failure, String)> {
         if !self.exploded || !self.crossing_fire {
-            return Err("The two C4 detonations were not confirmed".into());
+            return Err((
+                Failure::Explosion,
+                "The two C4 detonations were not confirmed".into(),
+            ));
         }
         if !self.police.wanted {
-            return Err("The police search did not start".into());
+            return Err((Failure::Police, "The police search did not start".into()));
         }
         Ok(())
     }
@@ -266,7 +269,7 @@ impl Pursuit {
         at: [f32; 3],
         last: f32,
         t: f32,
-    ) -> Result<(), String> {
+    ) -> Result<(), (Failure, String)> {
         let crossed = |s| last < s && t >= s;
         if crossed(50.) {
             n.invincible(car, false);
@@ -287,7 +290,10 @@ impl Pursuit {
             if crossed(end) {
                 let shots = self.burst.take().map_or(0, |burst| burst.shots);
                 if shots == 0 {
-                    return Err(format!("No pistol shots after the explosion at {aim:.1} s"));
+                    return Err((
+                        Failure::Pistol,
+                        format!("No pistol shots after the explosion at {aim:.1} s"),
+                    ));
                 }
                 tracing::info!(
                     t,
@@ -298,20 +304,24 @@ impl Pursuit {
             }
         }
         let crossing_stock = CROSSING.len() as u64 + self.c4.reserve();
+        let charges = |why| (Failure::Charges, why);
         if crossed(51.65) || crossed(FLEE) {
             let needed = if t < FLEE {
                 CHARGES[0] as u64
             } else {
                 crossing_stock
             };
-            self.charges = self.c4.refill(n, self.ped, needed)?;
+            self.charges = self.c4.refill(n, self.ped, needed).map_err(charges)?;
             select(n, self.ped, C4);
             self.used = 0;
             tracing::info!(t, stock = self.charges, "Rush hour: armed");
         }
         if (51.65..63.).contains(&t) || (FLEE..84.).contains(&t) {
             self.c4.remember(n, self.ped);
-            let stock = self.c4.count(n, self.ped).ok_or("Missing C4 ammunition")?;
+            let stock = self
+                .c4
+                .count(n, self.ped)
+                .ok_or_else(|| (Failure::Charges, "Missing C4 ammunition".into()))?;
             let spent = self.charges.saturating_sub(stock);
             if self.used != spent {
                 self.used = spent;
@@ -319,7 +329,11 @@ impl Pursuit {
             }
         }
         if crossed(60.) {
-            self.charges = self.used + self.c4.refill(n, self.ped, crossing_stock + 1)?;
+            self.charges = self.used
+                + self
+                    .c4
+                    .refill(n, self.ped, crossing_stock + 1)
+                    .map_err(charges)?;
         }
         if [57.3, VOLLEY, DETONATE, FLEE, SECOND]
             .into_iter()
@@ -343,10 +357,14 @@ impl Pursuit {
         if crossed(DRAW) || crossed(83.5) {
             let expected = CHARGES[usize::from(t >= FLEE)];
             if self.used != expected as u64 {
-                return Err(format!("Placed {} of {expected} C4 charges", self.used));
+                return Err((
+                    Failure::Charges,
+                    format!("Placed {} of {expected} C4 charges", self.used),
+                ));
             }
             self.pistol
-                .refill(n, self.ped, if t < FLEE { 60 } else { 8 })?;
+                .refill(n, self.ped, if t < FLEE { 60 } else { 8 })
+                .map_err(|why| (Failure::Pistol, why))?;
             select(n, self.ped, self.pistol.hash);
         }
         if (DRAW..VOLLEY).contains(&t) {
@@ -375,14 +393,17 @@ impl Pursuit {
             tracing::info!(t, ?clip, "Rush hour: waiting for the pistol to reload");
         }
         if crossed(DETONATE) && !self.reloaded {
-            return Err("The pistol did not reload before detonation".into());
+            return Err((
+                Failure::Pistol,
+                "The pistol did not reload before detonation".into(),
+            ));
         }
         if t >= DETONATE && !self.exploded {
             if flag(n, Native::DoesEntityExist, &car) && flag(n, Native::OnFire, &car) {
                 self.exploded = true;
                 tracing::info!(t, "Rush hour: car on fire");
             } else if t > 72.65 {
-                return Err("The C4 did not ignite the car".into());
+                return Err((Failure::Explosion, "The C4 did not ignite the car".into()));
             }
         }
         Ok(())
@@ -395,9 +416,10 @@ impl Pursuit {
         at: [f32; 3],
         last: f32,
         t: f32,
-    ) -> Result<(), String> {
+    ) -> Result<(), (Failure, String)> {
         self.actions(n, car, at, last, t)?;
-        let [camera, _, _, forward] = rendered_camera(n).ok_or("Missing gameplay camera")?;
+        let [camera, _, _, forward] =
+            rendered_camera(n).ok_or_else(|| (Failure::Lost, "Missing gameplay camera".into()))?;
         let yaw = (-forward[0]).atan2(forward[1]);
         let pitch = forward[2].clamp(-1., 1.).asin();
         let mut pad = Pad::default();

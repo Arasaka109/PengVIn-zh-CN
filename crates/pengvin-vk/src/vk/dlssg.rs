@@ -5,8 +5,8 @@
 //! `EvaluateFeature` per generated frame, recorded into the presenter's command buffer. Its CUDA kernels reach the
 //! card through NVIDIA's driver or, on RADV, dlssg-amd's nvxrt layer. The layer implements `VK_NVX_binary_import` and
 //! `VK_NVX_image_view_handle` with SPIR-V translated ahead of time into its kernel cache. The library asks NVML for
-//! the GPU: the `pengvin-nvml` stand-in answers, loaded by path before the library so its `dlopen` finds it by
-//! soname. All three are in the `dlssg` folder of `paths.deps`; on RADV, `pengvin run` puts the layer's folder on
+//! the GPU: the `pengvin-nvml` stand-in answers, which [`nvml`] puts in the way of the library's own `dlopen`. All
+//! three are in the `dlssg` folder of `paths.deps`; on RADV, `pengvin run` puts the layer's folder on
 //! `VK_ADD_LAYER_PATH`.
 //!
 //! Per title frame: the upscaler's depth and motion vectors are copied into images of ours when the title
@@ -19,7 +19,7 @@ pub mod apex;
 pub mod capture;
 mod cut;
 mod edge_guard;
-mod nvml;
+pub(super) mod nvml;
 mod rain;
 pub mod replay;
 pub mod xefg;
@@ -697,7 +697,7 @@ fn dl_error() -> String {
     }
 }
 
-pub(super) fn open(path: &Path) -> Result<*mut c_void, String> {
+pub(crate) fn open(path: &Path) -> Result<*mut c_void, String> {
     let c = CString::new(path.as_os_str().as_encoded_bytes()).map_err(|why| format!("{}: {why}", path.display()))?;
     // SAFETY: a NUL-terminated path; the library stays loaded for the process.
     let h = unsafe { libc::dlopen(c.as_ptr(), libc::RTLD_NOW | libc::RTLD_LOCAL) };
@@ -706,7 +706,7 @@ pub(super) fn open(path: &Path) -> Result<*mut c_void, String> {
 
 /// # Safety
 /// `T` is the C function pointer type of `name` in the library `h`.
-pub(super) unsafe fn symbol<T: Copy>(h: *mut c_void, name: &CStr) -> Result<T, String> {
+pub(crate) unsafe fn symbol<T: Copy>(h: *mut c_void, name: &CStr) -> Result<T, String> {
     debug_assert_eq!(size_of::<T>(), size_of::<usize>());
     // SAFETY: a loaded library and a NUL-terminated name.
     let f = unsafe { libc::dlsym(h, name.as_ptr()) };
@@ -733,6 +733,10 @@ fn load(ctx: &'static VkContext, folder: &Path) -> Result<Library, String> {
         return Err(format!("DLSS-G needs scalar kernels for {}; run pengvin setup dlssg", ctx.device_name));
     }
     let nvml_path = folder.join(NVML);
+    let separate_nvml = ctx.properties.vendor_id == pengvin_core::gpu::NVIDIA && STAND_IN.on();
+    if separate_nvml {
+        crate::nvml::library();
+    }
     let nvml = open(&nvml_path).map_err(|e| format!("the NVML stand-in ({e}); cargo build -r -p pengvin-nvml makes it"))?;
     // SAFETY: the stand-in's setter, by its C signature.
     let set_uuid: SetUuid = unsafe { symbol(nvml, c"pengvin_nvml_stub_set_uuid") }
@@ -742,8 +746,8 @@ fn load(ctx: &'static VkContext, folder: &Path) -> Result<Library, String> {
     unsafe { set_uuid(uuid.as_ptr()) };
     let path = library_in(folder).ok_or_else(|| format!("no {LIBRARY_NAME} in {}", folder.display()))?;
     let lib = open(&path)?;
-    if ctx.properties.vendor_id == pengvin_core::gpu::NVIDIA && STAND_IN.on() {
-        nvml::answer(lib, &nvml_path)?;
+    if separate_nvml {
+        nvml::answer::<{ nvml::FRAME_GENERATION }>(lib, &nvml_path)?;
     }
     // SAFETY: the library's exports, by their C signatures (`nvsdk_ngx_vk.h`).
     let (init, populate, mut library) = unsafe {
@@ -805,8 +809,14 @@ impl OwnImage {
         Self::layers(ctx, size, format, usage, aspect, what, 1)
     }
 
+    /// One that can have views of other formats too.
+    pub fn recast(ctx: &'static VkContext, size: [u32; 2], format: VkFormat, usage: VkFlags, what: &str) -> Result<Self, String> {
+        Self::make(ctx, size, format, super::image::RenderUse::Sampled { usage, aspect: VK_IMAGE_ASPECT_COLOR_BIT, layers: 1, recast: true })
+            .map_err(|why| format!("{what}: {why}"))
+    }
+
     fn layers(ctx: &'static VkContext, size: [u32; 2], format: VkFormat, usage: VkFlags, aspect: VkFlags, what: &str, layers: u32) -> Result<Self, String> {
-        Self::make(ctx, size, format, super::image::RenderUse::Sampled { usage, aspect, layers })
+        Self::make(ctx, size, format, super::image::RenderUse::Sampled { usage, aspect, layers, recast: false })
             .map_err(|why| format!("{what}: {why}"))
     }
 
@@ -1453,8 +1463,15 @@ impl Feature {
         let mut code = NGX_FAIL;
         let started = Instant::now();
         let submitted = ctx.submit_one_shot(ctx.graphics_queue(), |cmd| {
+            let nvk = ctx.driver_id == VK_DRIVER_ID_MESA_NVK;
+            if nvk {
+                eprintln!("NVK: creating DLSS-G {mode:?} {size:?} from {render:?}, free_before_mib={free_before_mib:?}");
+            }
             // SAFETY: NGX's create on PengVIn's device, recording into a command buffer of ours.
             code = unsafe { (library.create)(ctx.device, super::tape::driver(cmd), NGX_FEATURE_FRAME_GENERATION, params.as_ptr(), &mut handle) };
+            if nvk {
+                eprintln!("NVK: DLSS-G creation returned {code:#x}");
+            }
             if let Some(cut) = &cut {
                 cut.clear(cmd);
             }

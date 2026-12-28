@@ -892,10 +892,27 @@ pub(super) fn priorities(base: &Path) -> HashMap<Key, (u64, u64, u64)> {
     read().unwrap_or_default()
 }
 
+/// The driver build that compiled a store's shaders.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(super) struct Driver {
+    pub(super) device: (u32, u32),
+    pub(super) uuid: [u8; 16],
+    pub(super) version: u32,
+}
+
+impl Driver {
+    /// Whether `self` is another build of `old`'s driver for the same card. Two drivers for one
+    /// card, such as NVK and NVIDIA's own, report different binary versions.
+    pub(super) fn replaces(&self, old: &Self) -> bool {
+        self.device == old.device && self.version == old.version && self.uuid != old.uuid
+    }
+}
+
 #[derive(Default)]
 pub(super) struct StoreInfo {
     pub(super) used: HashMap<String, u64>,
     pub(super) spirv_of: HashMap<String, String>,
+    pub(super) driver_of: HashMap<String, Driver>,
 }
 
 pub(super) fn store_info(base: &Path) -> StoreInfo {
@@ -917,6 +934,7 @@ pub(super) fn store_info(base: &Path) -> StoreInfo {
             ) {
                 let spirv = ObjectStoreIdentity::spirv_dir_name_for(vendor, device, &uuid, version, &layout);
                 out.used.entry(spirv.clone()).and_modify(|v| *v = (*v).max(used)).or_insert(used);
+                out.driver_of.insert(root.clone(), Driver { device: (vendor, device), uuid, version });
                 out.spirv_of.insert(root, spirv);
             }
         }

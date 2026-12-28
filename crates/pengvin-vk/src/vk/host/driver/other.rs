@@ -28,6 +28,7 @@ pub(in crate::vk::host) const RULES: DriverRules = DriverRules {
     compute_queues: [MAX_FAMILY_QUEUES; 2],
     probes_f32_flush: false,
     neural_reconstruction: false,
+    copies_into_ram: false,
     shader: ShaderRules {
         pack_half_not_rtz: true,
         uniform_mesh_outputs: false,

@@ -143,17 +143,21 @@ fn named(programs: [u32; 4]) -> String {
 fn summary(seen: &[Seen]) -> String {
     let mut text = String::from("programs the card did not finish:");
     for s in seen {
+        let queue = if s.lanes == 0 { "queue not known".to_owned() } else { format!("lane mask {:#x}", s.lanes) };
         text.push_str(&format!(
-            "\n  {} in list {} ({} on lane mask {:#x}), {} of {}, after {} of its calls: programs {}",
+            "\n  {} in list {} ({} on {queue}), {} of {}, after {} of its calls: programs {}",
             if s.step.graphics { "graphics" } else { "compute " },
             s.number,
             if s.here { "the card stood here" } else { "submitted, not reached" },
-            s.lanes,
             s.step.at + 1,
             s.count,
             s.step.calls,
             named(s.step.programs)
         ));
+    }
+    let dropped = sync::dropped_lists();
+    if dropped != 0 {
+        text.push_str(&format!("\n  and up to {dropped} more lists sent before these, too many to keep"));
     }
     text
 }

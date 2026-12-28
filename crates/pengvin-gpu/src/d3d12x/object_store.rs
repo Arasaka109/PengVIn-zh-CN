@@ -325,7 +325,9 @@ impl ObjectStore {
     }
 
     /// Removes, on a thread of its own, the directories other identities left beside this store's.
-    pub(crate) fn prune_other_identities(&self) {
+    /// `nvk` is whether the card runs on NVK: of NVIDIA's drivers, it alone never loads what
+    /// another build of it compiled.
+    pub(crate) fn prune_other_identities(&self, nvk: bool) {
         if self.leases.iter().any(Option::is_none) {
             return;
         }
@@ -334,11 +336,19 @@ impl ObjectStore {
         };
         let open = self.dir_names();
         let peers = self.peer_dir_names();
-        let budget = crate::settings::settings().shader_cache_bytes;
+        let settings = crate::settings::settings();
+        let budget = settings.shader_cache_bytes;
         let active = budget::Active::of(self);
+        let id = self.identity;
+        let other_builds_invalid = id.device.0 != 0x10de || nvk;
+        let driver = (other_builds_invalid && !settings.keep_invalid_cache).then_some(catalog::Driver {
+            device: id.device,
+            uuid: id.shader_binary_uuid,
+            version: id.shader_binary_version,
+        });
         let pruned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Background, "shader-objects-prune", 0, move || {
             let _ = pengvin_linux::thread::fall_behind();
-            budget::maintain(&base, &open, &peers, budget, active)
+            budget::maintain(&base, &open, &peers, driver, budget, active)
         });
         if let Err(err) = pruned {
             tracing::warn!(%err, "shader objects of other identities left on disk");

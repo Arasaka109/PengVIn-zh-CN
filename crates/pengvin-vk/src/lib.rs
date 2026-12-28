@@ -12,6 +12,7 @@ pub mod hud;
 pub mod light;
 pub mod menu_overlay;
 pub mod layers;
+mod nvml;
 pub mod object;
 pub mod pacing;
 pub mod residency;

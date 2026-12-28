@@ -1973,19 +1973,20 @@ impl Programs {
         }
     }
 
-    fn open(db: Shipped, uses: Vec<Use>) -> Result<(Self, Vec<(usize, [u8; 32])>), String> {
+    fn open(game: &Path, db: Shipped, uses: Vec<Use>) -> Result<(Self, Vec<(usize, [u8; 32])>), String> {
         let ids = sources(&db)?;
-        Ok(Self::identified(db, uses, ids))
+        Ok(Self::identified(game, db, uses, ids))
     }
 
-    fn identified(db: Shipped, uses: Vec<Use>, (graphics, compute): (Sources, Sources)) -> (Self, Vec<(usize, [u8; 32])>) {
+    fn identified(game: &Path, db: Shipped, uses: Vec<Use>, (graphics, compute): (Sources, Sources)) -> (Self, Vec<(usize, [u8; 32])>) {
         let roots = first_use::roots();
         let (by_source, unrooted) = jobs_by_source(graphics, compute, &roots, None);
-        (Self::new(db, roots, by_source, uses, first_use::origins()), unrooted)
+        let origins = first_use::origins(game, &uses);
+        (Self::new(db, roots, by_source, uses, origins), unrooted)
     }
 
     fn prediction(game: &Path, uses: Vec<Use>, only_requested: bool) -> Result<Self, String> {
-        let origins = first_use::origins();
+        let origins = first_use::origins(game, &uses);
         let wanted = only_requested.then(|| {
             let mut native = HashSet::new();
             for id in uses.iter().filter_map(|u| u.origin) {
@@ -2801,8 +2802,11 @@ pub fn outside_programs(game: &Path, journal: &Path) -> Result<OutsidePrograms, 
 pub use super::first_use::MergeCount;
 
 pub fn first_use_merge(game: &Path, out: &Path, inputs: &[&Path]) -> Result<Vec<MergeCount>, String> {
-    let [graphics, compute] = source_sets(&Shipped::open(game)?)?;
-    first_use::merge_journals(inputs, &graphics, &compute, out)
+    let db = Shipped::open(game)?;
+    let [_, compute] = source_sets(&db)?;
+    let graphics = (0..db.graphics_count()).filter_map(|k| db.graphics(k).ok());
+    let graphics = graphics.map(|g| (g.source(), pipeline::declared_depth(g.targets))).collect();
+    first_use::merge_journals(game, inputs, &graphics, &compute, out)
 }
 
 fn prediction_sources(db: &Shipped) -> Result<(Sources, Sources, Vec<ShaderSize>), String> {
@@ -4639,8 +4643,8 @@ pub fn run(
     }
     let retargeted = first_use::to_host(&mut uses);
     let (mut programs, unrooted) = match known {
-        Some(ids) => Programs::identified(db, uses, ids),
-        None => Programs::open(db, uses)?,
+        Some(ids) => Programs::identified(game, db, uses, ids),
+        None => Programs::open(game, db, uses)?,
     };
 
     let mut report = Report {
@@ -5350,7 +5354,7 @@ pub fn translation_requests_named(
 ) -> Result<usize, String> {
     let db = Shipped::open(game)?;
     let (uses, _, _) = first_use::uses();
-    let (mut programs, _) = Programs::open(db, uses)?;
+    let (mut programs, _) = Programs::open(game, db, uses)?;
     if translation_target().nvidia_shapes {
         programs.bvh = bvh_programs(&read_bvh(game));
     }

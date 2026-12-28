@@ -140,7 +140,7 @@ pub(super) fn frame(t: Title, side: bool) -> Result<(), Fault> {
     STAYS.store(stays, Ordering::Release);
     let body = ped.map(|ped| t.object(OBJECT, ped)).transpose()?;
     super::grip::hold(t, body)?;
-    if body.is_some() && !stays {
+    if super::extras() && body.is_some() && !stays {
         pengvin_game::first_person::phone_in_hand();
         if pengvin_game::first_person::with_phone() {
             rico::turn::free_pitch();

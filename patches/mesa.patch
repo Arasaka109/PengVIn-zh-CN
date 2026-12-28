@@ -47312,7 +47312,7 @@ index 3dacb0a..0cabfd0 100644
     const uint32_t atom_size_B = mem->dev->pdev->dev_info.nc_atom_size_B;
     assert(util_is_aligned(offset_B, atom_size_B));
 diff --git a/src/nouveau/vulkan/nvkmd/nvkmd.h b/src/nouveau/vulkan/nvkmd/nvkmd.h
-index 06f602f..548fb62 100644
+index 06f602f..779d7f5 100644
 --- a/src/nouveau/vulkan/nvkmd/nvkmd.h
 +++ b/src/nouveau/vulkan/nvkmd/nvkmd.h
 @@ -6,6 +6,7 @@
@@ -47323,7 +47323,15 @@ index 06f602f..548fb62 100644
  #include "util/list.h"
  #include "util/simple_mtx.h"
  #include "util/u_atomic.h"
-@@ -55,6 +56,11 @@ enum nvkmd_mem_flags {
+@@ -24,6 +25,7 @@ struct nvkmd_pdev;
+ struct nvkmd_va;
+ 
+ struct _drmDevice;
++struct vk_device;
+ struct vk_object_base;
+ struct vk_sync_wait;
+ struct vk_sync_signal;
+@@ -55,6 +57,11 @@ enum nvkmd_mem_flags {
  
     /** This memory object has coherent CPU maps */
     NVKMD_MEM_COHERENT   = 1 << 5,
@@ -47335,7 +47343,7 @@ index 06f602f..548fb62 100644
  };
  
  #define NVKMD_MEM_PLACEMENT_FLAGS \
-@@ -103,6 +109,8 @@ enum nvkmd_engines {
+@@ -103,6 +110,8 @@ enum nvkmd_engines {
     NVKMD_ENGINE_COMPUTE = 1 << 4,
     NVKMD_ENGINE_BIND    = 1 << 5,
     NVKMD_ENGINE_VDEC    = 1 << 6,
@@ -47344,7 +47352,7 @@ index 06f602f..548fb62 100644
  };
  
  enum nvkmd_bind_op {
-@@ -117,10 +125,31 @@ enum nvkmd_bind_op {
+@@ -117,10 +126,31 @@ enum nvkmd_bind_op {
  struct nvkmd_info {
     bool has_dma_buf;
     bool has_get_vram_used;
@@ -47376,7 +47384,7 @@ index 06f602f..548fb62 100644
  };
  
  struct nvkmd_pdev_ops {
-@@ -150,6 +179,19 @@ struct nvkmd_pdev {
+@@ -150,6 +180,19 @@ struct nvkmd_pdev {
      */
     uint32_t bind_align_B;
  
@@ -47396,7 +47404,7 @@ index 06f602f..548fb62 100644
     struct {
        dev_t render_dev;
        dev_t primary_dev;
-@@ -194,6 +236,22 @@ struct nvkmd_dev_ops {
+@@ -194,6 +237,22 @@ struct nvkmd_dev_ops {
                            struct nvkmd_ctx **ctx_out);
  };
  
@@ -47419,7 +47427,7 @@ index 06f602f..548fb62 100644
  struct nvkmd_dev {
     const struct nvkmd_dev_ops *ops;
     struct nvkmd_pdev *pdev;
-@@ -203,6 +261,21 @@ struct nvkmd_dev {
+@@ -203,6 +262,28 @@ struct nvkmd_dev {
      */
     uint64_t va_start, va_end;
  
@@ -47438,10 +47446,17 @@ index 06f602f..548fb62 100644
 +   bool late_binds;
 +   struct nvkmd_bind_waits bind_waits;
 +
++   /* vk_device::copy_sync_payloads, for backends without DRM syncobjs */
++   VkResult (*copy_sync_payloads)(struct vk_device *device,
++                                  uint32_t wait_count,
++                                  const struct vk_sync_wait *waits,
++                                  uint32_t signal_count,
++                                  const struct vk_sync_signal *signals);
++
     struct list_head mems;
     simple_mtx_t mems_mutex;
  };
-@@ -294,6 +367,14 @@ struct nvkmd_va {
+@@ -294,6 +375,14 @@ struct nvkmd_va {
     uint64_t size_B;
  };
  
@@ -47456,7 +47471,7 @@ index 06f602f..548fb62 100644
  struct nvkmd_ctx_exec {
     uint64_t addr;
     uint32_t size_B;
-@@ -384,6 +465,22 @@ nvkmd_try_create_pdev_for_drm(struct _drmDevice *drm_device,
+@@ -384,6 +473,22 @@ nvkmd_try_create_pdev_for_drm(struct _drmDevice *drm_device,
                                enum nvk_debug debug_flags,
                                struct nvkmd_pdev **pdev_out);
  
@@ -47479,7 +47494,7 @@ index 06f602f..548fb62 100644
  static inline void
  nvkmd_pdev_destroy(struct nvkmd_pdev *pdev)
  {
-@@ -624,4 +721,24 @@ nvkmd_ctx_sync(struct nvkmd_ctx *ctx,
+@@ -624,4 +729,24 @@ nvkmd_ctx_sync(struct nvkmd_ctx *ctx,
     return ctx->ops->sync(ctx, log_obj);
  }
  
@@ -47518,34 +47533,43 @@ index acd9305..159b172 100644
 
  mod ffi {
 diff --git a/src/nouveau/winsys/nouveau_context.c b/src/nouveau/winsys/nouveau_context.c
+index 00551d9..8ca879e 100644
 --- a/src/nouveau/winsys/nouveau_context.c
 +++ b/src/nouveau/winsys/nouveau_context.c
-@@ -33,6 +33,9 @@ nouveau_ws_subchan_dealloc(int fd, struct nouveau_ws_object *obj)
- 
+@@ -6,6 +6,7 @@
+ #include "nvif/ioctl.h"
+
+ #include <errno.h>
++#include <stdio.h>
+ #include <xf86drm.h>
+
+ static void
+@@ -33,6 +34,9 @@ nouveau_ws_subchan_dealloc(int fd, struct nouveau_ws_object *obj)
+
  #define NOUVEAU_WS_CONTEXT_MAX_CLASSES 16
- 
+
 +#define NOUVEAU_FIFO_ENGINE_GR_GROUP  0x1001
 +#define NOUVEAU_FIFO_ENGINE_GR_BESIDE 0x1002
 +
  static int
  nouveau_ws_context_query_classes(int fd, int channel, uint32_t classes[NOUVEAU_WS_CONTEXT_MAX_CLASSES])
  {
-@@ -109,7 +112,10 @@ nouveau_ws_subchan_alloc(int fd, int channel, uint32_t handle, uint16_t oclass,
- 
+@@ -109,7 +113,10 @@ nouveau_ws_subchan_alloc(int fd, int channel, uint32_t handle, uint16_t oclass,
+
     obj->cls = oclass;
- 
+
 -   return drmCommandWrite(fd, DRM_NOUVEAU_NVIF, &args, sizeof(args));
 +   int ret = drmCommandWrite(fd, DRM_NOUVEAU_NVIF, &args, sizeof(args));
 +   if (ret)
 +      obj->cls = 0;
 +   return ret;
  }
- 
+
  static void
-@@ -123,10 +129,24 @@ nouveau_ws_channel_dealloc(int fd, int channel)
+@@ -123,10 +130,24 @@ nouveau_ws_channel_dealloc(int fd, int channel)
     assert(!ret);
  }
- 
+
 +static void
 +nouveau_ws_context_release(int fd, struct nouveau_ws_context *ctx, int channel)
 +{
@@ -47568,7 +47592,7 @@ diff --git a/src/nouveau/winsys/nouveau_context.c b/src/nouveau/winsys/nouveau_c
  {
     struct drm_nouveau_channel_alloc req = { };
     uint32_t classes[NOUVEAU_WS_CONTEXT_MAX_CLASSES];
-@@ -137,29 +157,43 @@ nouveau_ws_3d_context_init(struct nouveau_ws_device *dev,
+@@ -137,29 +158,43 @@ nouveau_ws_3d_context_init(struct nouveau_ws_device *dev,
     req.fb_ctxdma_handle = 0xffffffff;
     if (engines == NOUVEAU_WS_ENGINE_COPY && dev->info.has_transfer_queue) {
        req.tt_ctxdma_handle = NOUVEAU_FIFO_ENGINE_CE;
@@ -47580,20 +47604,20 @@ diff --git a/src/nouveau/winsys/nouveau_context.c b/src/nouveau/winsys/nouveau_c
     } else {
        req.tt_ctxdma_handle = NOUVEAU_FIFO_ENGINE_GR;
     }
- 
+
 +   *refused = "the channel";
     int ret = drmCommandWriteRead(dev->fd, DRM_NOUVEAU_CHANNEL_ALLOC, &req, sizeof(req));
     if (ret)
        return ret;
- 
+
 +   *refused = "the list of classes";
     ret = nouveau_ws_context_query_classes(dev->fd, req.channel, classes);
     if (ret)
 -      return ret;
 +      goto fail_subchan;
- 
+
     base = (uint32_t)(0xbeef + req.channel) << 16;
- 
+
     if (engines & NOUVEAU_WS_ENGINE_COPY) {
 +      *refused = "the copy class";
        uint32_t obj_class = nouveau_ws_context_find_class(classes, 0xb5);
@@ -47609,39 +47633,39 @@ diff --git a/src/nouveau/winsys/nouveau_context.c b/src/nouveau/winsys/nouveau_c
        if (ret)
           goto fail_subchan;
     }
- 
+
     if (engines & NOUVEAU_WS_ENGINE_2D) {
 +      *refused = "the 2D class";
        uint32_t obj_class = nouveau_ws_context_find_class(classes, 0x2d);
        ret = nouveau_ws_subchan_alloc(dev->fd, req.channel, base | 0x902d,
                                       obj_class, &ctx->eng2d);
-@@ -168,6 +202,7 @@ nouveau_ws_3d_context_init(struct nouveau_ws_device *dev,
+@@ -168,6 +203,7 @@ nouveau_ws_3d_context_init(struct nouveau_ws_device *dev,
     }
- 
+
     if (engines & NOUVEAU_WS_ENGINE_3D) {
 +      *refused = "the 3D class";
        uint32_t obj_class = nouveau_ws_context_find_class(classes, 0x97);
        ret = nouveau_ws_subchan_alloc(dev->fd, req.channel, base | 0x003d,
                                       obj_class, &ctx->eng3d);
-@@ -176,6 +211,7 @@ nouveau_ws_3d_context_init(struct nouveau_ws_device *dev,
+@@ -176,6 +212,7 @@ nouveau_ws_3d_context_init(struct nouveau_ws_device *dev,
     }
- 
+
     if (engines & NOUVEAU_WS_ENGINE_M2MF) {
 +      *refused = "the inline class";
        uint32_t obj_class = nouveau_ws_context_find_class(classes, 0x40);
        if (!obj_class)
           obj_class = nouveau_ws_context_find_class(classes, 0x39);
-@@ -186,6 +222,7 @@ nouveau_ws_3d_context_init(struct nouveau_ws_device *dev,
+@@ -186,6 +223,7 @@ nouveau_ws_3d_context_init(struct nouveau_ws_device *dev,
     }
- 
+
     if (engines & NOUVEAU_WS_ENGINE_COMPUTE) {
 +      *refused = "the compute class";
        uint32_t obj_class = nouveau_ws_context_find_class(classes, 0xc0);
        ret = nouveau_ws_subchan_alloc(dev->fd, req.channel, base | 0x00c0,
                                       obj_class, &ctx->compute);
-@@ -198,12 +235,7 @@ nouveau_ws_3d_context_init(struct nouveau_ws_device *dev,
+@@ -198,12 +236,7 @@ nouveau_ws_3d_context_init(struct nouveau_ws_device *dev,
     return 0;
- 
+
  fail_subchan:
 -   nouveau_ws_subchan_dealloc(dev->fd, &ctx->compute);
 -   nouveau_ws_subchan_dealloc(dev->fd, &ctx->eng3d);
@@ -47650,29 +47674,29 @@ diff --git a/src/nouveau/winsys/nouveau_context.c b/src/nouveau/winsys/nouveau_c
 -   nouveau_ws_subchan_dealloc(dev->fd, &ctx->eng2d);
 -   nouveau_ws_channel_dealloc(dev->fd, req.channel);
 +   nouveau_ws_context_release(dev->fd, ctx, req.channel);
- 
+
     return ret;
  }
-@@ -228,7 +260,7 @@ nouveau_ws_video_context_init(struct nouveau_ws_device *dev,
- 
+@@ -228,7 +261,7 @@ nouveau_ws_video_context_init(struct nouveau_ws_device *dev,
+
     ret = nouveau_ws_context_query_classes(dev->fd, req.channel, classes);
     if (ret)
 -      return ret;
 +      goto fail_subchan;
- 
+
     const uint32_t base = (0xbeef + req.channel) << 16;
- 
-@@ -253,16 +285,17 @@ nouveau_ws_video_context_init(struct nouveau_ws_device *dev,
+
+@@ -253,17 +286,19 @@ nouveau_ws_video_context_init(struct nouveau_ws_device *dev,
     return 0;
- 
+
  fail_subchan:
 -   nouveau_ws_subchan_dealloc(dev->fd, &ctx->vdec);
 -   nouveau_ws_channel_dealloc(dev->fd, req.channel);
 +   nouveau_ws_context_release(dev->fd, ctx, req.channel);
- 
+
     return ret;
  }
- 
+
 -int
 -nouveau_ws_context_create(struct nouveau_ws_device *dev,
 -                          enum nouveau_ws_engines engines,
@@ -47684,21 +47708,29 @@ diff --git a/src/nouveau/winsys/nouveau_context.c b/src/nouveau/winsys/nouveau_c
 +                        struct nouveau_ws_context **out,
 +                        const char **refused)
  {
++   *refused = "host allocation";
     struct nouveau_ws_context *ctx = CALLOC_STRUCT(nouveau_ws_context);
     if (ctx == NULL)
-@@ -274,7 +307,7 @@ nouveau_ws_context_create(struct nouveau_ws_device *dev,
+       return -ENOMEM;
+@@ -274,10 +309,13 @@ nouveau_ws_context_create(struct nouveau_ws_device *dev,
     if (engines & NOUVEAU_WS_ENGINE_VDEC) {
        ret = nouveau_ws_video_context_init(dev, ctx, engines);
     } else {
 -      ret = nouveau_ws_3d_context_init(dev, ctx, engines);
 +      ret = nouveau_ws_3d_context_init(dev, ctx, engines, lead, refused);
     }
- 
+
     if (ret != 0) {
-@@ -287,16 +320,29 @@ nouveau_ws_context_create(struct nouveau_ws_device *dev,
++      if (!(engines & NOUVEAU_WS_ENGINE_VDEC) && (!lead || *lead >= 0))
++         fprintf(stderr, "NVK: probe failed: nouveau %04x, engines 0x%x, %s: %d\n",
++                 dev->info.device_id, engines, *refused, ret);
+       FREE(ctx);
+       return ret;
+    }
+@@ -287,16 +325,29 @@ nouveau_ws_context_create(struct nouveau_ws_device *dev,
     return 0;
  }
- 
+
 +int
 +nouveau_ws_context_create(struct nouveau_ws_device *dev,
 +                          enum nouveau_ws_engines engines,
@@ -47731,7 +47763,7 @@ diff --git a/src/nouveau/winsys/nouveau_context.c b/src/nouveau/winsys/nouveau_c
 +   nouveau_ws_context_release(context->dev->fd, context, context->channel);
     FREE(context);
  }
- 
+
 diff --git a/src/nouveau/winsys/nouveau_context.h b/src/nouveau/winsys/nouveau_context.h
 --- a/src/nouveau/winsys/nouveau_context.h
 +++ b/src/nouveau/winsys/nouveau_context.h
@@ -49819,7 +49851,7 @@ diff --git a/src/vulkan/runtime/vk_sync.h b/src/vulkan/runtime/vk_sync.h
  
  /* See VkSemaphoreSubmitInfo */
 diff --git a/src/vulkan/wsi/wsi_common.c b/src/vulkan/wsi/wsi_common.c
-index f40f078..2dd750c 100644
+index f40f078..c87fb77 100644
 --- a/src/vulkan/wsi/wsi_common.c
 +++ b/src/vulkan/wsi/wsi_common.c
 @@ -500,10 +500,13 @@ wsi_swapchain_init(const struct wsi_device *wsi,
@@ -50014,7 +50046,23 @@ index f40f078..2dd750c 100644
        wsi->set_memory_ownership(swapchain->device, image->memory, true);
  
     return result;
-@@ -2449,6 +2577,15 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+@@ -2372,7 +2500,14 @@ wsi_queue_submit2_unordered(const struct wsi_device *wsi,
+                             uint32_t fence_count,
+                             const VkFence *fences)
+ {
+-   if (!wsi->disable_unordered_submits &&
++   /* An application that gives no semaphore to wait for relies on the order
++    * of its queue.  Where nothing but wait_before_present keeps a compositor
++    * from an unfinished image, that order has to stay.
++    */
++   const bool ordered =
++      wsi->wait_before_present && info->waitSemaphoreInfoCount == 0;
++
++   if (!wsi->disable_unordered_submits && !ordered &&
+        info->commandBufferInfoCount == 0 &&
+        queue->base.device->copy_sync_payloads != NULL) {
+       /* This helper is unordered so if there are no command buffers, we can
+@@ -2449,6 +2584,15 @@ wsi_common_queue_present(const struct wsi_device *wsi,
     for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++)
        results[i] = VK_SUCCESS;
  
@@ -50030,7 +50078,7 @@ index f40f078..2dd750c 100644
     /* First, do the throttle waits, creating the throttle fences if needed */
     for (uint32_t i = 0; i < pPresentInfo->swapchainCount; i++) {
        VK_FROM_HANDLE(wsi_swapchain, swapchain, pPresentInfo->pSwapchains[i]);
-@@ -2886,22 +3023,35 @@ wsi_common_queue_present(const struct wsi_device *wsi,
+@@ -2886,22 +3030,35 @@ wsi_common_queue_present(const struct wsi_device *wsi,
  #endif
        }
  
@@ -50072,7 +50120,7 @@ index f40f078..2dd750c 100644
           VkDeviceMemory mem = swapchain->get_wsi_image(swapchain, image_index)->memory;
           wsi->set_memory_ownership(swapchain->device, mem, false);
        }
-@@ -3654,6 +3804,9 @@ wsi_WaitForPresentKHR(VkDevice device, VkSwapchainKHR _swapchain,
+@@ -3654,6 +3811,9 @@ wsi_WaitForPresentKHR(VkDevice device, VkSwapchainKHR _swapchain,
  {
     VK_FROM_HANDLE(wsi_swapchain, swapchain, _swapchain);
     assert(swapchain->wait_for_present);
@@ -50082,7 +50130,7 @@ index f40f078..2dd750c 100644
     return swapchain->wait_for_present(swapchain, presentId, timeout);
  }
  
-@@ -3663,7 +3816,12 @@ wsi_WaitForPresent2KHR(VkDevice device, VkSwapchainKHR _swapchain,
+@@ -3663,7 +3823,12 @@ wsi_WaitForPresent2KHR(VkDevice device, VkSwapchainKHR _swapchain,
  {
     VK_FROM_HANDLE(wsi_swapchain, swapchain, _swapchain);
     assert(swapchain->wait_for_present2);
@@ -50096,7 +50144,7 @@ index f40f078..2dd750c 100644
  }
  
  VkImageUsageFlags
-@@ -3740,7 +3898,9 @@ wsi_SetHdrMetadataEXT(VkDevice device, uint32_t swapchainCount,
+@@ -3740,7 +3905,9 @@ wsi_SetHdrMetadataEXT(VkDevice device, uint32_t swapchainCount,
  {
     for (uint32_t i = 0; i < swapchainCount; i++) {
        VK_FROM_HANDLE(wsi_swapchain, swapchain, pSwapchains[i]);
@@ -62750,7 +62798,7 @@ index 3fbd54f..102968c 100644
     if (nvk_cmd_buffer_last_subchannel(cmd) == SUBC_NV9097) {
        /* The GLOBAL variant sets render enable across both 3d and compute */
 diff --git a/src/nouveau/vulkan/nvk_device.c b/src/nouveau/vulkan/nvk_device.c
-index 40decf9..18b78b6 100644
+index 40decf9..9030cae 100644
 --- a/src/nouveau/vulkan/nvk_device.c
 +++ b/src/nouveau/vulkan/nvk_device.c
 @@ -8,8 +8,11 @@
@@ -63337,7 +63385,7 @@ index 40decf9..18b78b6 100644
  
     dev->vk.shader_ops = &nvk_device_shader_ops;
     dev->vk.check_status = &nvk_device_check_status;
-@@ -257,11 +642,19 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -257,11 +642,21 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
        if (result != VK_SUCCESS)
           goto fail_init;
  
@@ -63356,10 +63404,12 @@ index 40decf9..18b78b6 100644
 +      /* Only DRM syncobjs can copy payloads this way */
 +      if (drm_fd >= 0)
 +         dev->vk.copy_sync_payloads = vk_drm_syncobj_copy_payloads;
++      else
++         dev->vk.copy_sync_payloads = dev->nvkmd->copy_sync_payloads;
  
        result = nvk_upload_queue_init(dev, &dev->upload);
        if (result != VK_SUCCESS)
-@@ -276,10 +669,14 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -276,10 +671,14 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
        memset(dev->zero_page->map, 0, 0x1000);
        nvkmd_mem_sync_map_to_gpu(dev->zero_page, 0, 0x1000);
        nvkmd_mem_unmap(dev->zero_page, 0);
@@ -63378,7 +63428,7 @@ index 40decf9..18b78b6 100644
        if (result != VK_SUCCESS)
           goto fail_zero_page;
  
-@@ -294,9 +691,10 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -294,9 +693,10 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
        assert(result == VK_SUCCESS);
        assert(null_image_index == 0);
  
@@ -63392,7 +63442,7 @@ index 40decf9..18b78b6 100644
        if (result != VK_SUCCESS)
           goto fail_images;
  
-@@ -305,7 +703,7 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -305,7 +705,7 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
         * we do so now then it will always have sampler index 0 so we can rely
         * on that in the compiler lowering code (similar to null descriptors).
         */
@@ -63401,7 +63451,7 @@ index 40decf9..18b78b6 100644
           const struct nvk_sampler_header txf_sampler =
              nvk_txf_sampler_header(pdev);
  
-@@ -334,7 +732,7 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -334,7 +734,7 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
        if (pdev->info.bar_size_B >= pdev->info.vram_size_B)
           shader_map_flags = NVKMD_MEM_MAP_WR;
        result = nvk_heap_init(dev, &dev->shader_heap,
@@ -63410,7 +63460,7 @@ index 40decf9..18b78b6 100644
                               2048 /* overalloc */,
                               pdev->info.cls_eng3d < VOLTA_A);
        if (result != VK_SUCCESS)
-@@ -347,15 +745,20 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -347,15 +747,20 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
        if (result != VK_SUCCESS)
           goto fail_shader_heap;
  
@@ -63438,7 +63488,7 @@ index 40decf9..18b78b6 100644
  
        if (pdev->info.cls_eng3d >= FERMI_A &&
            pdev->info.cls_eng3d < MAXWELL_A) {
-@@ -367,13 +770,57 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -367,13 +772,57 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
              goto fail_slm;
        }
  
@@ -63500,7 +63550,7 @@ index 40decf9..18b78b6 100644
     }
  
     struct vk_pipeline_cache_create_info cache_info = {
-@@ -385,6 +832,12 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -385,6 +834,12 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
        goto fail_queues;
     }
  
@@ -63513,7 +63563,7 @@ index 40decf9..18b78b6 100644
     if (queue_count > 0) {
        result = nvk_device_init_meta(dev);
        if (result != VK_SUCCESS)
-@@ -397,23 +850,29 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
+@@ -397,23 +852,29 @@ nvk_CreateDevice(VkPhysicalDevice physicalDevice,
           goto fail_mem_cache;
     }
  
@@ -63546,7 +63596,7 @@ index 40decf9..18b78b6 100644
  fail_event_heap:
     nvk_heap_finish(dev, &dev->event_heap);
  fail_shader_heap:
-@@ -445,11 +904,6 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+@@ -445,11 +906,6 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
     if (!dev)
        return;
  
@@ -63558,7 +63608,7 @@ index 40decf9..18b78b6 100644
     if (dev->copy_queries)
        vk_shader_destroy(&dev->vk, &dev->copy_queries->vk, &dev->vk.alloc);
  
-@@ -462,22 +916,32 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
+@@ -462,22 +918,32 @@ nvk_DestroyDevice(VkDevice _device, const VkAllocationCallbacks *pAllocator)
        struct nvk_queue *queue = container_of(iter, struct nvk_queue, vk);
        nvk_queue_destroy(dev, queue);
     }
@@ -63594,7 +63644,7 @@ index 40decf9..18b78b6 100644
        nvkmd_mem_unref(dev->zero_page);
        nvk_upload_queue_finish(dev, &dev->upload);
        nvkmd_dev_destroy(dev->nvkmd);
-@@ -492,7 +956,6 @@ nvk_device_ensure_slm(struct nvk_device *dev,
+@@ -492,7 +958,6 @@ nvk_device_ensure_slm(struct nvk_device *dev,
                        uint32_t slm_bytes_per_lane,
                        uint32_t crs_bytes_per_warp)
  {
@@ -88938,10 +88988,10 @@ index ae36a88..7977955 100644
     return result;
 diff --git a/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm.h b/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm.h
 new file mode 100644
-index 0000000..2fc2cb2
+index 0000000..0057f6d
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm.h
-@@ -0,0 +1,498 @@
+@@ -0,0 +1,507 @@
 +/*
 + * Copyright © 2026 Conduit contributors
 + * SPDX-License-Identifier: MIT
@@ -89182,6 +89232,12 @@ index 0000000..2fc2cb2
 +   } gate;
 +
 +   struct nvkmd_rm_sema_pool sema_pool;
++
++   /* Waits outside the queues (nvkmd_rm_copy_sync_payloads) */
++   struct {
++      simple_mtx_t mutex;
++      struct nvkmd_ctx *ctx; /* made at the first wait that needs it */
++   } payloads;
 +
 +   /* Host-visible VRAM (the BAR heap): bytes of CPU-mapped VRAM currently
 +    * allocated, against the pdev's bar_limit_B.  Every such allocation keeps
@@ -89438,6 +89494,9 @@ index 0000000..2fc2cb2
 +                                  uint64_t *gpu_va_out);
 +void nvkmd_rm_sema_pool_free(struct nvkmd_rm_dev *dev, uint32_t slot);
 +void nvkmd_rm_sema_pool_finish(struct nvkmd_rm_dev *dev);
++
++void nvkmd_rm_payloads_init(struct nvkmd_rm_dev *dev);
++void nvkmd_rm_payloads_finish(struct nvkmd_rm_dev *dev);
 +
 +#endif /* NVKMD_RM_H */
 diff --git a/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_ctx.c b/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_ctx.c
@@ -90718,10 +90777,10 @@ index 0000000..9aba2c8
 +}
 diff --git a/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_dev.c b/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_dev.c
 new file mode 100644
-index 0000000..ce0adda
+index 0000000..89aa734
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_dev.c
-@@ -0,0 +1,404 @@
+@@ -0,0 +1,416 @@
 +/*
 + * Copyright © 2026 Conduit contributors
 + * SPDX-License-Identifier: MIT
@@ -90946,6 +91005,7 @@ index 0000000..ce0adda
 +   simple_mtx_init(&dev->sema_pool.mutex, mtx_plain);
 +   dev->sema_pool.chunks = UTIL_DYNARRAY_INIT;
 +   dev->sema_pool.free_slots = UTIL_DYNARRAY_INIT;
++   nvkmd_rm_payloads_init(dev);
 +
 +   /* For dma-buf export/import (nvkmd_rm_mem.c).  Our own open, so the GEM
 +    * handles we make are ours alone, as nouveau's are per device fd.
@@ -90994,6 +91054,8 @@ index 0000000..ce0adda
 +{
 +   struct nvkmd_rm_dev *dev = nvkmd_rm_dev(_dev);
 +   const struct nvkmd_rm_lib *lib = dev->lib;
++
++   nvkmd_rm_payloads_finish(dev);
 +
 +   /* Frees memory, so it needs the heaps and the client */
 +   nvkmd_rm_sema_pool_finish(dev);
@@ -91057,6 +91119,12 @@ index 0000000..ce0adda
 +#define NVKMD_RM_WAIT_SPIN_ITERS 64
 +#define NVKMD_RM_WAIT_POLL_MS    10
 +
++/* A signal from the CPU or from a copy engine raises no event.  Look every
++ * millisecond for as long as a frame may take, so that whoever waits for one
++ * hears of it soon.
++ */
++#define NVKMD_RM_WAIT_SHORT_POLLS 50
++
 +VkResult
 +nvkmd_rm_wait_step(struct nvkmd_rm_dev *dev, uint32_t *iter,
 +                   uint64_t abs_timeout_ns)
@@ -91071,7 +91139,10 @@ index 0000000..ce0adda
 +      sched_yield();
 +   } else if (dev != NULL && dev->nonstall_fd >= 0 &&
 +              !p_atomic_read(&dev->nonstall_undrainable)) {
-+      const int ms = MIN2(remaining_ns / 1000000 + 1, NVKMD_RM_WAIT_POLL_MS);
++      const uint64_t most_ms =
++         *iter < NVKMD_RM_WAIT_SPIN_ITERS + NVKMD_RM_WAIT_SHORT_POLLS ?
++         1 : NVKMD_RM_WAIT_POLL_MS;
++      const int ms = MIN2(remaining_ns / 1000000 + 1, most_ms);
 +      struct pollfd pfd = {
 +         .fd = dev->nonstall_fd,
 +         .events = POLLIN,
@@ -91128,10 +91199,10 @@ index 0000000..ce0adda
 +};
 diff --git a/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_lib.c b/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_lib.c
 new file mode 100644
-index 0000000..ae2bfeb
+index 0000000..742ec5f
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_lib.c
-@@ -0,0 +1,68 @@
+@@ -0,0 +1,72 @@
 +/*
 + * Copyright © 2026 Conduit contributors
 + * SPDX-License-Identifier: MIT
@@ -91140,6 +91211,7 @@ index 0000000..ae2bfeb
 +#include "nvkmd_rm.h"
 +
 +#include "vk_log.h"
++#include "util/log.h"
 +
 +#include <errno.h>
 +#include <string.h>
@@ -91184,6 +91256,9 @@ index 0000000..ae2bfeb
 +   if (ret == 0)
 +      return VK_SUCCESS;
 +
++   if (log_obj && log_obj->type == VK_OBJECT_TYPE_INSTANCE)
++      mesa_logw("NVK: probe failed: RM %s: %d", what, ret);
++
 +   VkResult result = default_error;
 +   if (ret == NV_ERR_NO_MEMORY || ret == NV_ERR_INSUFFICIENT_RESOURCES)
 +      result = VK_ERROR_OUT_OF_DEVICE_MEMORY;
@@ -91202,10 +91277,10 @@ index 0000000..ae2bfeb
 +}
 diff --git a/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_mem.c b/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_mem.c
 new file mode 100644
-index 0000000..2a0a2a2
+index 0000000..60a9f40
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_mem.c
-@@ -0,0 +1,961 @@
+@@ -0,0 +1,965 @@
 +/*
 + * Copyright © 2026 Conduit contributors
 + * SPDX-License-Identifier: MIT
@@ -91422,10 +91497,14 @@ index 0000000..2a0a2a2
 +   }
 +
 +   uint32_t h_memory = 0;
++   int ret = lib->alloc(dev->client, dev->h_device, &h_memory,
++                        hclass, &params, sizeof(params));
++   if (ret == NV_ERR_NO_MEMORY || ret == NV_ERR_INSUFFICIENT_RESOURCES)
++      mesa_logw("NVK: RM allocation refused: %s, size_B=%" PRIu64
++                ", align_B=%" PRIu64 ", status=0x%x",
++                vram ? "VRAM" : "system", size_B, align_B, ret);
 +   VkResult result =
-+      NVKMD_RM_CHECK(lib, log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-+                     lib->alloc(dev->client, dev->h_device, &h_memory,
-+                                hclass, &params, sizeof(params)),
++      NVKMD_RM_CHECK(lib, log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, ret,
 +                     vram ? "alloc NV01_MEMORY_LOCAL_USER"
 +                          : "alloc NV01_MEMORY_SYSTEM");
 +   if (result != VK_SUCCESS)
@@ -92169,10 +92248,10 @@ index 0000000..2a0a2a2
 +};
 diff --git a/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_pdev.c b/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_pdev.c
 new file mode 100644
-index 0000000..274eb62
+index 0000000..f4e4ae1
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_pdev.c
-@@ -0,0 +1,662 @@
+@@ -0,0 +1,666 @@
 +/*
 + * Copyright © 2026 Conduit contributors
 + * SPDX-License-Identifier: MIT
@@ -92296,7 +92375,7 @@ index 0000000..274eb62
 +
 +   const char *prefix = chipset_prefix(arch.architecture);
 +   if (prefix == NULL) {
-+      mesa_logd("NVK: RM GPU architecture 0x%x is not supported",
++      mesa_logw("NVK: probe failed: RM GPU architecture 0x%x is not supported",
 +                arch.architecture);
 +      return VK_ERROR_INCOMPATIBLE_DRIVER;
 +   }
@@ -92354,7 +92433,7 @@ index 0000000..274eb62
 +   if (info->cls_eng3d == 0 || info->cls_compute == 0 ||
 +       info->cls_copy == 0 || info->cls_gpfifo == 0 ||
 +       pdev->cls_usermode == 0) {
-+      mesa_logd("NVK: RM GPU lacks a class NVK needs "
++      mesa_logw("NVK: probe failed: RM GPU lacks a class NVK needs "
 +                "(3d %04x compute %04x copy %04x gpfifo %04x usermode %04x)",
 +                info->cls_eng3d, info->cls_compute, info->cls_copy,
 +                info->cls_gpfifo, pdev->cls_usermode);
@@ -92612,6 +92691,7 @@ index 0000000..274eb62
 +
 +   ret = lib->open(&pdev->client, NULL);
 +   if (ret != 0) {
++      mesa_logw("NVK: probe failed: RM device open: %d", ret);
 +      FREE(pdev);
 +      return VK_ERROR_INCOMPATIBLE_DRIVER;
 +   }
@@ -92620,6 +92700,7 @@ index 0000000..274eb62
 +   ret = lib->gpu_info(pdev->client, gpu_index, &pdev->gpu_id,
 +                       &minor, &pci_device_id);
 +   if (ret != 0) {
++      mesa_logw("NVK: probe failed: RM GPU info: %d", ret);
 +      result = VK_ERROR_INCOMPATIBLE_DRIVER;
 +      goto fail_client;
 +   }
@@ -92753,9 +92834,11 @@ index 0000000..274eb62
 +   crm_client *client;
 +   int ret = lib->open(&client, NULL);
 +   if (ret != 0) {
++      if (ret != -ENOENT && ret != -ENODEV)
++         mesa_logw("NVK: probe failed: RM open: %d", ret);
 +      if (ret == -EPROTO) {
-+         mesa_logw("NVK runs on NVIDIA's kernel driver of the %s releases only",
-+                   CRM_RM_BRANCH);
++         mesa_logw("NVK runs on NVIDIA's kernel driver of the 620 and 621 "
++                   "releases only");
 +      }
 +      return VK_ERROR_INCOMPATIBLE_DRIVER;
 +   }
@@ -92837,10 +92920,10 @@ index 0000000..274eb62
 +};
 diff --git a/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_sync.c b/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_sync.c
 new file mode 100644
-index 0000000..8183391
+index 0000000..da8ef0b
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_sync.c
-@@ -0,0 +1,329 @@
+@@ -0,0 +1,389 @@
 +/*
 + * Copyright © 2026 Conduit contributors
 + * SPDX-License-Identifier: MIT
@@ -93084,6 +93167,66 @@ index 0000000..8183391
 +      if (vk_device_is_lost(device))
 +         return VK_ERROR_DEVICE_LOST;
 +   }
++}
++
++/* vk_device::copy_sync_payloads: signals once the waits are reached, outside
++ * all queues.  A present waits like this, for its own image only.  Sent
++ * through the graphics queue, as without this, it is done no sooner than all
++ * that was submitted there before it.  With frame generation, which presents
++ * twice a frame, that is most of the title's next frame.
++ */
++static VkResult
++nvkmd_rm_copy_sync_payloads(struct vk_device *device,
++                            uint32_t wait_count,
++                            const struct vk_sync_wait *waits,
++                            uint32_t signal_count,
++                            const struct vk_sync_signal *signals)
++{
++   struct nvkmd_rm_dev *dev = vk_device_to_rm_dev(device);
++
++   if (dev == NULL)
++      return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
++
++   bool reached = true;
++   for (uint32_t i = 0; i < wait_count; i++)
++      reached &= wait_satisfied(&waits[i], 0);
++   if (reached)
++      return vk_sync_signal_many(device, signal_count, signals);
++
++   /* A channel of its own waits, on a copy engine */
++   simple_mtx_lock(&dev->payloads.mutex);
++   VkResult result = VK_SUCCESS;
++   if (dev->payloads.ctx == NULL) {
++      result = nvkmd_dev_create_ctx(&dev->base, &device->base,
++                                    NVKMD_ENGINE_COPY, &dev->payloads.ctx);
++      /* It never touches the title's memory */
++      if (result == VK_SUCCESS)
++         nvkmd_rm_ctx_pass_gate(dev->payloads.ctx);
++   }
++   if (result == VK_SUCCESS)
++      result = nvkmd_ctx_wait(dev->payloads.ctx, &device->base,
++                              wait_count, waits);
++   if (result == VK_SUCCESS)
++      result = nvkmd_ctx_signal(dev->payloads.ctx, &device->base,
++                                signal_count, signals);
++   simple_mtx_unlock(&dev->payloads.mutex);
++
++   return result;
++}
++
++void
++nvkmd_rm_payloads_init(struct nvkmd_rm_dev *dev)
++{
++   simple_mtx_init(&dev->payloads.mutex, mtx_plain);
++   dev->base.copy_sync_payloads = nvkmd_rm_copy_sync_payloads;
++}
++
++void
++nvkmd_rm_payloads_finish(struct nvkmd_rm_dev *dev)
++{
++   if (dev->payloads.ctx != NULL)
++      nvkmd_ctx_destroy(dev->payloads.ctx);
++   simple_mtx_destroy(&dev->payloads.mutex);
 +}
 +
 +struct vk_sync_type
@@ -95773,7 +95916,7 @@ index 0000000..32d5c66
 +        return 0;
 +
 +    const char *want =
-+        strncmp(c->rm_version, CRM_RM_BRANCH, strlen(CRM_RM_BRANCH)) == 0 ?
++        CRM_RM_KNOWN(c->rm_version) ?
 +        c->rm_version : CRM_RM_BUILD_VERSION;
 +
 +    memset(&v, 0, sizeof(v));
@@ -96825,8 +96968,8 @@ index 0000000..4a05bd2
 + * or against what the kernel reports if that is of the same branch. A mismatch
 + * makes crm_open fail with -EPROTO. */
 +#define CRM_RM_BUILD_VERSION "620.85.02"
-+/* Releases of the same branch keep the structures. */
-+#define CRM_RM_BRANCH "620."
++/* The releases of these branches have the same structures. */
++#define CRM_RM_KNOWN(v) (strncmp(v, "620.", 4) == 0 || strncmp(v, "621.", 4) == 0)
 +
 +/* crm_map_dma with NVOS46's flags2 and kindOverride (PTE kind, applied when
 + * NVOS46_FLAGS_PAGE_KIND_OVERRIDE is set in flags). */
@@ -97517,13 +97660,13 @@ index 0000000..51d5fdc
 +
 +#endif
 diff --git a/src/nouveau/winsys/nouveau_device.c b/src/nouveau/winsys/nouveau_device.c
-index 6e430b7..43d39d8 100644
+index 6e430b7..cf365eb 100644
 --- a/src/nouveau/winsys/nouveau_device.c
 +++ b/src/nouveau/winsys/nouveau_device.c
 @@ -354,6 +354,16 @@ init_shared_mem_sizes(struct nv_device_info *info)
     }
  }
- 
+
 +void
 +nouveau_ws_device_info_init_limits(struct nv_device_info *info)
 +{
@@ -97537,34 +97680,105 @@ index 6e430b7..43d39d8 100644
  static int
  nouveau_ws_param(int fd, uint64_t param, uint64_t *value)
  {
-@@ -571,7 +581,6 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
+@@ -479,9 +489,15 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
+    uint64_t value = 0;
+    drmVersionPtr ver = NULL;
+
++   if (!device)
++      return NULL;
++
+    int fd = open(path, O_RDWR | O_CLOEXEC);
+-   if (fd < 0)
+-      goto out_open;
++   if (fd < 0) {
++      fprintf(stderr, "NVK: probe failed: nouveau render node: %d\n", -errno);
++      FREE(device);
++      return NULL;
++   }
+
+    ver = drmGetVersion(fd);
+    if (!ver)
+@@ -512,17 +528,28 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
+    int ret = drmCommandWrite(fd, DRM_NOUVEAU_VM_INIT, &vminit, sizeof(vminit));
+    if (ret == 0)
+       device->has_vm_bind = true;
++   else
++      fprintf(stderr, "NVK: probe failed: nouveau VM_INIT: %d\n", ret);
+
+-   if (nouveau_ws_device_alloc(fd, device))
++   ret = nouveau_ws_device_alloc(fd, device);
++   if (ret) {
++      fprintf(stderr, "NVK: probe failed: nouveau device allocation: %d\n", ret);
+       goto out_err;
++   }
+
+-   if (nouveau_ws_param(fd, NOUVEAU_GETPARAM_PCI_DEVICE, &value))
++   ret = nouveau_ws_param(fd, NOUVEAU_GETPARAM_PCI_DEVICE, &value);
++   if (ret) {
++      fprintf(stderr, "NVK: probe failed: nouveau PCI_DEVICE: %d\n", ret);
+       goto out_err;
++   }
+
+    device->info.device_id = value;
+
+-   if (nouveau_ws_device_info(fd, device))
++   ret = nouveau_ws_device_info(fd, device);
++   if (ret) {
++      fprintf(stderr, "NVK: probe failed: nouveau device info: %d\n", ret);
+       goto out_err;
++   }
+
+    nouveau_ws_device_zcull_info(fd, device);  /* This is allowed to fail */
+
+@@ -561,8 +588,11 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
+        !nouveau_ws_param(fd, NOUVEAU_GETPARAM_VRAM_BAR_SIZE, &value))
+       device->info.bar_size_B = value;
+
+-   if (nouveau_ws_param(fd, NOUVEAU_GETPARAM_GRAPH_UNITS, &value))
++   ret = nouveau_ws_param(fd, NOUVEAU_GETPARAM_GRAPH_UNITS, &value);
++   if (ret) {
++      fprintf(stderr, "NVK: probe failed: nouveau GRAPH_UNITS: %d\n", ret);
+       goto out_err;
++   }
+
+    device->info.gpc_count = (value >> 0) & 0x000000ff;
+    device->info.tpc_count = (value >> 8) & 0x0000ffff;
+@@ -571,7 +601,6 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
     if (nouveau_ws_context_create(device, NOUVEAU_WS_ALL_3D_ENGINES, &tmp_ctx))
        goto out_err;
- 
+
 -   device->info.sm = sm_for_chipset(device->info.chipset);
     device->info.cls_copy = tmp_ctx->copy.cls;
     device->info.cls_eng2d = tmp_ctx->eng2d.cls;
     device->info.cls_eng3d = tmp_ctx->eng3d.cls;
-@@ -587,9 +596,7 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
- 
+@@ -587,9 +616,7 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
+
     // for now we hardcode those values, but in the future Nouveau could provide that information to
     // us instead.
 -   device->info.max_warps_per_mp = max_warps_per_mp_for_sm(device->info.sm);
 -   device->info.max_blocks_per_mp = max_blocks_per_mp_for_sm(device->info.sm);
 -   device->info.mp_per_tpc = mp_per_tpc_for_chipset(device->info.chipset);
 +   nouveau_ws_device_info_init_limits(&device->info);
- 
+
     /* Transfer queues require two kernel fixes:
      *   0ef5c4e4db ("nouveau: fix disabling the nonstall irq due to storm code")
-@@ -611,8 +618,6 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
+@@ -611,8 +638,6 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
     device->info.has_video = device->nouveau_version >= 0x01000403 &&
                              device->info.cls_vdec != 0;
- 
+
 -   init_shared_mem_sizes(&device->info);
 -
     simple_mtx_init(&device->bos_lock, mtx_plain);
     device->bos = _mesa_pointer_hash_table_create(NULL);
- 
+
+@@ -621,7 +646,6 @@ nouveau_ws_device_new(drmDevicePtr drm_device)
+ out_err:
+    if (ver)
+       drmFreeVersion(ver);
+-out_open:
+    FREE(device);
+    close(fd);
+    return NULL;
 diff --git a/src/nouveau/winsys/nouveau_device.h b/src/nouveau/winsys/nouveau_device.h
 index 53cb00c..6aedc92 100644
 --- a/src/nouveau/winsys/nouveau_device.h
@@ -97582,6 +97796,64 @@ index 53cb00c..6aedc92 100644
  #ifdef __cplusplus
  }
  #endif
+diff --git a/src/vulkan/runtime/vk_device.c b/src/vulkan/runtime/vk_device.c
+index 5f1bd5e..f3ac15a 100644
+--- a/src/vulkan/runtime/vk_device.c
++++ b/src/vulkan/runtime/vk_device.c
+@@ -699,6 +699,7 @@ vk_device_copy_semaphore_payloads(struct vk_device *device,
+       return VK_ERROR_FEATURE_NOT_PRESENT;
+ 
+    STACK_ARRAY(struct vk_sync_wait, waits, wait_semaphore_count);
++   STACK_ARRAY(struct vk_sync *, wait_syncs, wait_semaphore_count);
+    STACK_ARRAY(struct vk_sync_timeline_point *, wait_points,
+                wait_semaphore_count);
+    STACK_ARRAY(struct vk_sync *, resets, wait_semaphore_count);
+@@ -718,6 +719,7 @@ vk_device_copy_semaphore_payloads(struct vk_device *device,
+          .wait_value = semaphore->type == VK_SEMAPHORE_TYPE_TIMELINE ?
+                        wait_semaphores[i].value : 0,
+       };
++      struct vk_sync *wait_sync = wait.sync;
+       struct vk_sync_timeline_point *wait_point = NULL;
+       VkResult result = vk_sync_wait_unwrap(device, &wait, &wait_point);
+       if (unlikely(result != VK_SUCCESS))
+@@ -726,6 +728,7 @@ vk_device_copy_semaphore_payloads(struct vk_device *device,
+       if (wait.sync == NULL)
+          continue;
+ 
++      wait_syncs[wait_count] = wait_sync;
+       wait_points[wait_count] = wait_point;
+       waits[wait_count] = wait;
+       wait_count++;
+@@ -796,7 +799,9 @@ vk_device_copy_semaphore_payloads(struct vk_device *device,
+          goto fail;
+    }
+ 
+-   /* Reset any syncs which were waited on but not signaled */
++   /* Reset any syncs which were waited on but not signaled.  Of a
++    * vk_sync_binary that is the binary itself, not the timeline below it.
++    */
+    for (uint32_t i = 0; i < wait_count; i++) {
+       bool was_signaled = false;
+       for (uint32_t j = 0; j < signal_count; j++) {
+@@ -806,8 +811,8 @@ vk_device_copy_semaphore_payloads(struct vk_device *device,
+          }
+       }
+ 
+-      if (!was_signaled)
+-         resets[reset_count++] = waits[i].sync;
++      if (!was_signaled && !(wait_syncs[i]->flags & VK_SYNC_IS_TIMELINE))
++         resets[reset_count++] = wait_syncs[i];
+    }
+ 
+    if (reset_count > 0) {
+@@ -843,6 +848,7 @@ fail:
+ 
+    STACK_ARRAY_FINISH(waits);
+    STACK_ARRAY_FINISH(wait_points);
++   STACK_ARRAY_FINISH(wait_syncs);
+    STACK_ARRAY_FINISH(resets);
+    STACK_ARRAY_FINISH(signals);
+    STACK_ARRAY_FINISH(signal_points);
 diff --git a/src/vulkan/wsi/wsi_common.h b/src/vulkan/wsi/wsi_common.h
 index cfb921d..1fe9212 100644
 --- a/src/vulkan/wsi/wsi_common.h

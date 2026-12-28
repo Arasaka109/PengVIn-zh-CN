@@ -4413,7 +4413,6 @@ impl CommandList {
             let mut ran = false;
             if matches!(step, super::light_cache::Step::Reflected { .. })
                 && self.compute_user[6] == 0
-                && crate::host_rt::ray_tracing()
                 && crate::planar_mirror::reset_worklist(vk, self.cmd)
             {
                 ran = true;

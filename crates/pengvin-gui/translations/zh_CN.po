@@ -4418,14 +4418,6 @@ msgid "Changing the color balance has little effect on FPS."
 msgstr "更改色彩平衡对 FPS 影响很小。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Reveals individual controls for lighting, textures and other effects."
-msgstr "显示光照、纹理和其他效果的单独控制项。"
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Showing or hiding these controls leaves rendering speed unchanged."
-msgstr "显示或隐藏这些控制项不影响渲染速度。"
-
-#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Replaces individual graphics choices with a console's detail, or less on Handheld."
 msgstr "用主机预设替换各项画质设置，掌机模式的细节更少。"
 
@@ -5150,6 +5142,10 @@ msgid "Image and Performance"
 msgstr "画面与性能"
 
 #: apps/pengvin/src/graphics_ui.rs
+msgid "Experimental. This setting may cause visual glitches."
+msgstr "实验性设置，可能导致画面异常。"
+
+#: apps/pengvin/src/graphics_ui.rs
 msgid "* From the base config."
 msgstr "* 来自基础配置。"
 
@@ -5160,6 +5156,10 @@ msgstr "来自基础配置。"
 #: apps/pengvin/src/graphics_ui.rs
 msgid "* From the {preset} preset."
 msgstr "* 来自 {preset} 预设。"
+
+#: apps/pengvin/src/graphics_ui.rs
+msgid "{value} (experimental)"
+msgstr "{value}（实验性）"
 
 #: apps/pengvin/src/graphics_ui.rs
 msgid "Custom {preset}"
@@ -6478,8 +6478,8 @@ msgid "An unexpected error occurred."
 msgstr "发生意外错误。"
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "Replace all {count} graphics settings with the {preset} preset?"
-msgstr "用 {preset} 预设替换全部 {count} 项图形设置？"
+msgid "Apply {preset} to {count} settings across all three graphics pages?"
+msgstr "将 {preset} 应用于三个画质页面中的 {count} 项设置？"
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Close without saving"
@@ -6818,8 +6818,16 @@ msgid "Update to {to}"
 msgstr "更新到 {to}"
 
 #: apps/pengvin/src/gui/mods/update.rs
-msgid "Switch to the community version of Kerosene and keep your settings."
-msgstr "切换到 Kerosene 社区版本并保留你的设置。"
+msgid "Switch to the community version of {mod} and keep your settings."
+msgstr "切换到 {mod} 社区版本并保留你的设置。"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "{mod} needs a newer PengVIn."
+msgstr "{mod} 需要更新版本的 PengVIn。"
+
+#: apps/pengvin/src/gui/mods/packs.rs
+msgid "Downloading {mod}…"
+msgstr "正在下载 {mod}…"
 
 #: apps/pengvin/src/gui/mods/update.rs
 msgid "Updates {from} to {to} and keeps your settings."
@@ -8506,6 +8514,18 @@ msgid "Logs"
 msgstr "日志"
 
 #: apps/pengvin/src/gui/view.rs
+msgid "Needs {setting}"
+msgstr "需要{setting}"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Not with {setting}"
+msgstr "不能与{setting}同时使用"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Needs higher {setting}"
+msgstr "需要提高{setting}"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Adjust it in Quality of Life settings."
 msgstr "请在体验优化设置中调整。"
 
@@ -9030,10 +9050,6 @@ msgid "Effects"
 msgstr "特效"
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Advanced"
-msgstr "高级"
-
-#: apps/pengvin/src/settings/layout.rs
 msgid "Quality of Life"
 msgstr "体验优化"
 
@@ -9052,6 +9068,14 @@ msgstr "手柄"
 #: apps/pengvin/src/settings/layout.rs
 msgid "Controller Buttons"
 msgstr "手柄按键"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Advanced Graphics"
+msgstr "高级画质"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Custom Graphics"
+msgstr "自定义画质"
 
 #: apps/pengvin/src/settings/layout.rs
 msgid "Overlays"
@@ -9172,6 +9196,14 @@ msgstr "在拥挤街道上提高帧率。远处和不可见的行人、交通及
 #: apps/pengvin/src/settings.rs
 msgid "Fast Simulation"
 msgstr "快速模拟"
+
+#: apps/pengvin/src/settings.rs
+msgid "Phone Extras"
+msgstr "手机扩展功能"
+
+#: apps/pengvin/src/settings.rs
+msgid "Lets you turn the phone on its side, make app folders, set a wallpaper, and look around on foot while it is out."
+msgstr "可以横置手机、创建应用文件夹、设置壁纸，并在步行使用手机时环顾四周。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Achievement Pop-Ups"
@@ -9578,14 +9610,6 @@ msgid "Vignette"
 msgstr "暗角效果"
 
 #: apps/pengvin/src/settings.rs
-msgid "Show Advanced"
-msgstr "显示高级选项"
-
-#: apps/pengvin/src/settings.rs
-msgid "Shows all graphics settings, grouped by category."
-msgstr "按分类显示全部高级画质设置。"
-
-#: apps/pengvin/src/settings.rs
 msgid "Depth of Field"
 msgstr "景深"
 
@@ -9970,8 +9994,8 @@ msgid "Rotate Phone Key"
 msgstr "旋转手机按键"
 
 #: apps/pengvin/src/settings.rs
-msgid "Turns the phone on its side on the home screen and in apps that allow it; off for no key."
-msgstr "在主屏幕及支持横屏的应用中横置手机；关闭则不绑定按键。"
+msgid "Turns the phone on its side with Phone Extras on, or in a mod's app that allows it; off for no key."
+msgstr "在开启“手机扩展功能”时，或在支持横屏的模组应用中横置手机；关闭则不绑定按键。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Mouse Tuning File"
@@ -10338,8 +10362,8 @@ msgid "Full"
 msgstr "完整"
 
 #: apps/pengvin/src/settings.rs
-msgid "Minimal"
-msgstr "最低"
+msgid "Minimal (experimental)"
+msgstr "最低（实验性）"
 
 #: apps/pengvin/src/settings.rs
 msgid "FSR"

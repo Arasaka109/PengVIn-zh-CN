@@ -109,6 +109,7 @@ const TRANSIENT_LEAST: u64 = 256 << 20;
 static TEXTURES_WAIT: AtomicU64 = AtomicU64::new(0);
 static TEXTURE_BLOCK_BYTES: AtomicU64 = AtomicU64::new(0);
 static WORKING_ROOM: AtomicU64 = AtomicU64::new(0);
+static TEXTURE_SHORTFALL: AtomicU64 = AtomicU64::new(0);
 static GEOMETRY_WAITS: AtomicU64 = AtomicU64::new(0);
 static GEOMETRY_COLD_WAITS: AtomicU64 = AtomicU64::new(0);
 static STREAMED_WAITS: AtomicU64 = AtomicU64::new(0);
@@ -134,6 +135,10 @@ pub fn texture_return_spare(headroom: u64, spare: u64) -> u64 {
 
 pub fn working_room() -> u64 {
     WORKING_ROOM.load(Ordering::Relaxed)
+}
+
+pub fn texture_shortfall() -> u64 {
+    TEXTURE_SHORTFALL.load(Ordering::Relaxed)
 }
 
 pub fn textures_wait(bytes: u64, blocks: u64) {
@@ -1012,7 +1017,7 @@ fn own_leaving(placed: Option<usize>, bytes: usize, card: bool, low: bool, spare
     }
     let pool = {
         let _pooling = pengvin_probe::span!("unified memory: the driver makes a pool of pages");
-        pool_leaving(bytes as u64, card, card, spare, origin)
+        pool_leaving(bytes as u64, card, card, spare, origin, true)
     };
     let Some((id, _)) = pool else {
         unsafe { mem::VirtualFree(at as *mut c_void, 0, mem::MEM_RELEASE) };
@@ -1859,10 +1864,15 @@ pub fn dense_pool(bytes: u64, phase: u64, origin: Origin) -> Option<(u32, usize)
 }
 
 pub fn pool(bytes: u64, combined: bool, paged: bool, origin: Origin) -> Option<(u32, usize)> {
-    pool_leaving(bytes, combined, paged, 0, origin)
+    pool_leaving(bytes, combined, paged, 0, origin, true)
 }
 
-fn pool_leaving(bytes: u64, combined: bool, paged: bool, spare: u64, origin: Origin) -> Option<(u32, usize)> {
+/// Like [`pool`] for paged RAM memory that must not spill onto the card via [`Self::ram_side_full`].
+pub fn pool_in_ram(bytes: u64, origin: Origin) -> Option<(u32, usize)> {
+    pool_leaving(bytes, false, true, 0, origin, false)
+}
+
+fn pool_leaving(bytes: u64, combined: bool, paged: bool, spare: u64, origin: Origin, allow_card: bool) -> Option<(u32, usize)> {
     let um = get()?;
     let _waiting = pengvin_linux::title_wait::begin(|| [0; 4]);
     let paged = paged || !um.provider.shows_device_memory || um.door.ordered_moves();
@@ -1870,7 +1880,11 @@ fn pool_leaving(bytes: u64, combined: bool, paged: bool, spare: u64, origin: Ori
     if paged {
         unpooled.fetch_add(bytes, Ordering::Relaxed);
     }
-    let on_card = if combined { um.card_room(um.vram, bytes, spare, origin) } else { paged && um.ram_side_full(bytes, spare, origin) };
+    let on_card = if combined {
+        um.card_room(um.vram, bytes, spare, origin)
+    } else {
+        paged && allow_card && um.ram_side_full(bytes, spare, origin)
+    };
     let home = paged
         && combined
         && matches!(origin, Origin::TitleCommitted | Origin::TitlePages)
@@ -2498,7 +2512,7 @@ fn unmap(at: usize, len: usize, defer: bool, title: bool) -> bool {
 }
 
 pub(crate) fn image_pool(bytes: u64) -> Option<(u32, usize)> {
-    pool_leaving(bytes, true, true, card_reserve(), Origin::Images)
+    pool_leaving(bytes, true, true, card_reserve(), Origin::Images, true)
 }
 
 pub(crate) fn reserve(bytes: usize) -> Option<usize> {
@@ -2828,7 +2842,7 @@ pub fn shared_streaming_pool(bytes: u64) -> Option<u32> {
         return None;
     }
     let spare = card_reserve().saturating_add(1 << 30);
-    pool_leaving(bytes, true, true, spare, Origin::TitlePages).map(|(id, _)| id)
+    pool_leaving(bytes, true, true, spare, Origin::TitlePages, true).map(|(id, _)| id)
 }
 
 pub fn pager_heap() -> Option<PagerHeap> {
@@ -5016,7 +5030,18 @@ impl Um {
         let block = crate::vk::texture_heap::BLOCK;
         let needs_space = may_grow && (picked.needs_space || picked.put_off) && picked.traded_up.is_empty()
             && ram_room >= block as i64 && arena::on_nvk();
-        WORKING_ROOM.store(if needs_space { reserve + block } else { 0 }, Ordering::Relaxed);
+        let target = reserve.saturating_add(block);
+        let (texture_room, shortfall) = if !needs_space {
+            (0, 0)
+        } else if picked.put_off {
+            let usable = settled.saturating_sub(held).min(room.free);
+            let missing = target.saturating_sub(usable);
+            (room.free.saturating_add(missing), missing)
+        } else {
+            (target, target.saturating_sub(room.free))
+        };
+        WORKING_ROOM.store(texture_room, Ordering::Relaxed);
+        TEXTURE_SHORTFALL.store(shortfall, Ordering::Relaxed);
         if (picked.needs_space || picked.put_off) && arena::on_nvk() {
             mirror.shortages += 1;
             let now = std::time::Instant::now();
@@ -5038,6 +5063,9 @@ impl Um {
                     held_back = picked.put_off,
                     may_grow,
                     asked_textures = needs_space,
+                    heap_free_mb = room.free >> 20,
+                    texture_room_mb = texture_room >> 20,
+                    texture_shortfall_mb = shortfall.div_ceil(1 << 20),
                     "nvk: not enough room to move pages to the card"
                 );
             }

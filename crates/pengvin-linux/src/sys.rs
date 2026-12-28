@@ -25,6 +25,20 @@ pub fn page_size() -> usize {
     unsafe { libc::sysconf(libc::_SC_PAGESIZE) as usize }
 }
 
+/// The bytes free to an unprivileged writer on the file system holding `dir`, or `u64::MAX`.
+pub fn disk_free(dir: &std::path::Path) -> u64 {
+    use std::os::unix::ffi::OsStrExt;
+    let Ok(path) = std::ffi::CString::new(dir.as_os_str().as_bytes()) else {
+        return u64::MAX;
+    };
+    // SAFETY: a zeroed out-struct and a NUL-terminated path.
+    let mut vfs: libc::statvfs = unsafe { std::mem::zeroed() };
+    if unsafe { libc::statvfs(path.as_ptr(), &mut vfs) } != 0 {
+        return u64::MAX;
+    }
+    (vfs.f_bavail as u64).saturating_mul(vfs.f_frsize as u64)
+}
+
 pub fn uid() -> u32 {
     // SAFETY: no arguments; cannot fail.
     unsafe { libc::getuid() }

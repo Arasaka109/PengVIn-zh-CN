@@ -21,6 +21,7 @@ use crate::d3d12x::backend::{
 };
 use super::facts::{self, Fact};
 use super::draw_state::{Blend, DrawState, Face};
+use super::shipped::{FileId, FilePlace, file_id};
 use crate::d3d12x::compiler::StageSize;
 use crate::d3d12x::objects::{self, Bound, Made, StageInput, StageObject};
 use crate::object::{
@@ -3982,10 +3983,32 @@ impl<'a> Staging<'a> {
             return None;
         }
         tracing::warn!(programs = programs_name(self.programs), "a pipeline was not made with the card's mesh stage, making its triangles in a compute pass instead");
+        Some(self.as_streamed())
+    }
+
+    /// [`Self::streamed`], where the shader store shows that it was needed before: it holds every
+    /// stage made that way, and not the mesh stage. A refusal is only known at the end of a
+    /// translation, 50 to 110 ms for a long program, which the draw waits for.
+    fn streamed_before(&self, vk: &backend::VkBackend) -> Option<Self> {
+        if !self.by_compute(true) {
+            return None;
+        }
+        let kept = |planned: &Planned| {
+            let key = planned.input.key();
+            objects::Registry::global().has_stage(&key) || vk.object_is_stored(&key)
+        };
+        if self.plan(vk).iter().filter(|p| p.input.stage == VK_SHADER_STAGE_MESH_BIT_EXT).all(kept) {
+            return None;
+        }
+        let again = self.as_streamed();
+        again.plan(vk).iter().all(kept).then_some(again)
+    }
+
+    fn as_streamed(&self) -> Self {
         let mut again = Self::new(self.programs, self.state, &self.targets, self.mip_bias);
         again.staged.iter_mut().for_each(Linked::stream);
         again.split_steps();
-        Some(again)
+        again
     }
 
     fn key(&self) -> [u8; 32] {
@@ -4145,7 +4168,7 @@ impl<'a> Staging<'a> {
                     object
                 }
                 (Err(_), Some(StageRefusal::Translation(stage, why))) => {
-                    tracing::warn!(programs = name(), ?stage, %why, "graphics stage SPIR-V translation failed");
+                    tracing::warn!(programs = name(), ?stage, %why, ms = took.as_millis() as u64, "graphics stage SPIR-V translation failed");
                     return Err(Refusal { programs: name(), why: Why::Translation(format!("{stage:?}: {why}")) });
                 }
                 (Err(_), Some(StageRefusal::Rect(why))) => {
@@ -4181,6 +4204,9 @@ impl<'a> Staging<'a> {
     }
 
     fn bind(&self, template: &GraphicsTemplate, key: [u8; 32]) -> Option<Bound> {
+        if let Some(bound) = backend::get().and_then(|vk| self.streamed_before(vk)?.bind_own(template, key)) {
+            return Some(bound);
+        }
         self.ready_wider().and_then(|again| again.bind_own(template, key))
             .or_else(|| self.bind_own(template, key))
             .or_else(|| self.translated()?.bind_own(template, key))
@@ -4746,6 +4772,10 @@ fn build_graphics_pso(
     state: FixedState,
     compact: bool,
 ) -> Result<PipelineState, String> {
+    // Match the shipped pixel program before the mirror pass can change its ID.
+    if let Some((_, code, _)) = programs.iter_mut().find(|(stage, _, _)| *stage == HwStage::Ps) {
+        super::skin_tiles::apply(code);
+    }
     denoise_mirror_pbr(&mut programs);
     let mut users = InlineStageUsers::default();
     let shared = graphics_user_layout(&mut programs);
@@ -5072,19 +5102,93 @@ fn origin_payload(desc: &[u8], bytecodes: &[usize], pointers: &[usize], layouts:
 }
 
 fn origin_pieces(payload: &[u8]) -> Option<(&[u8], HashMap<usize, &[u8]>)> {
-    let len = |at: usize| Some(u32::from_le_bytes(payload.get(at..at + 4)?.try_into().ok()?) as usize);
-    let desc_len = len(0)?;
+    let (desc, pieces) = origin_parts(payload)?;
+    pieces.into_iter().map(|(at, size, bytes)| (size & NAMED_FILE == 0).then_some((at, bytes))).collect::<Option<_>>().map(|pieces| (desc, pieces))
+}
+
+/// Set in the size of a piece that names a shader file (its hash and place) instead of holding it.
+const NAMED_FILE: u32 = 1 << 31;
+const NAMED_FILE_LEN: usize = 28;
+
+type OriginPiece<'a> = (usize, u32, &'a [u8]);
+
+/// A recorded pipeline's description and its pieces in order: place, size word, bytes.
+fn origin_parts(payload: &[u8]) -> Option<(&[u8], Vec<OriginPiece<'_>>)> {
+    let word = |at: usize| Some(u32::from_le_bytes(payload.get(at..at + 4)?.try_into().ok()?));
+    let desc_len = word(0)? as usize;
     let desc = payload.get(4..4 + desc_len)?;
     let mut at = 4 + desc_len;
-    let count = len(at)?;
+    let count = word(at)?;
     at += 4;
-    let mut pieces = HashMap::with_capacity(count);
+    let mut pieces = Vec::new();
     for _ in 0..count {
-        let (word, size) = (len(at)?, len(at + 4)?);
-        pieces.insert(word, payload.get(at + 8..at + 8 + size)?);
-        at += 8 + size;
+        let (place, size) = (word(at)? as usize, word(at + 4)?);
+        let held = if size & NAMED_FILE != 0 { NAMED_FILE_LEN } else { size as usize };
+        pieces.push((place, size, payload.get(at + 8..at + 8 + held)?));
+        at += 8 + held;
     }
     (at == payload.len()).then_some((desc, pieces))
+}
+
+fn origin_from_parts(desc: &[u8], pieces: &[(usize, u32, Cow<'_, [u8]>)]) -> Vec<u8> {
+    let mut out = (desc.len() as u32).to_le_bytes().to_vec();
+    out.extend_from_slice(desc);
+    out.extend_from_slice(&(pieces.len() as u32).to_le_bytes());
+    for (at, size, bytes) in pieces {
+        out.extend_from_slice(&(*at as u32).to_le_bytes());
+        out.extend_from_slice(&size.to_le_bytes());
+        out.extend_from_slice(bytes);
+    }
+    out
+}
+
+fn named_file(size: u32, bytes: &[u8]) -> (FileId, FilePlace) {
+    let place = std::array::from_fn(|k| u32_at(bytes, 16 + 4 * k));
+    ((size & !NAMED_FILE, bytes[..16].try_into().unwrap()), place)
+}
+
+/// The shader files a recorded pipeline holds.
+pub(crate) fn origin_files(payload: &[u8]) -> Vec<FileId> {
+    let pieces = origin_parts(payload).map(|(_, pieces)| pieces).unwrap_or_default();
+    pieces.into_iter().filter(|(_, size, bytes)| size & NAMED_FILE == 0 && bytes.starts_with(b"DXBC")).map(|(_, _, bytes)| file_id(bytes)).collect()
+}
+
+/// The shader files a recorded pipeline names.
+pub(crate) fn origin_named_files(payload: &[u8]) -> Vec<(FileId, FilePlace)> {
+    let pieces = origin_parts(payload).map(|(_, pieces)| pieces).unwrap_or_default();
+    pieces.into_iter().filter(|(_, size, _)| size & NAMED_FILE != 0).map(|(_, size, bytes)| named_file(size, bytes)).collect()
+}
+
+/// `payload` with each shader file named instead of held, where `places` has them all.
+pub(crate) fn origin_naming_files(payload: &[u8], places: &HashMap<FileId, FilePlace>) -> Option<Vec<u8>> {
+    let (desc, pieces) = origin_parts(payload)?;
+    let mut named = Vec::with_capacity(pieces.len());
+    for (at, size, bytes) in pieces {
+        named.push(if size & NAMED_FILE == 0 && bytes.starts_with(b"DXBC") {
+            let id = file_id(bytes);
+            let mut name = id.1.to_vec();
+            name.extend(places.get(&id)?.iter().flat_map(|n| n.to_le_bytes()));
+            (at, size | NAMED_FILE, Cow::Owned(name))
+        } else {
+            (at, size, Cow::Borrowed(bytes))
+        });
+    }
+    Some(origin_from_parts(desc, &named))
+}
+
+/// The payload [`origin_naming_files`] was given.
+pub(crate) fn origin_with_files(payload: &[u8], files: &HashMap<FileId, Vec<u8>>) -> Option<Vec<u8>> {
+    let (desc, pieces) = origin_parts(payload)?;
+    let mut whole = Vec::with_capacity(pieces.len());
+    for (at, size, bytes) in pieces {
+        whole.push(if size & NAMED_FILE != 0 {
+            let (id, _) = named_file(size, bytes);
+            (at, id.0, Cow::Borrowed(files.get(&id)?.as_slice()))
+        } else {
+            (at, size, Cow::Borrowed(bytes))
+        });
+    }
+    Some(origin_from_parts(desc, &whole))
 }
 
 pub(crate) fn recorded_compute_container(payload: &[u8]) -> Option<&[u8]> {
@@ -5939,6 +6043,11 @@ const NATIVE_DEPTH_FORMAT: usize = 0x24;
 const NATIVE_TARGET_COUNT: usize = 0x25;
 const NATIVE_TOPOLOGY_AND_CUT: usize = 0x26;
 const NATIVE_SAMPLES: usize = 0x28;
+
+/// The DXGI depth format in a native pipeline's block of targets.
+pub(crate) fn declared_depth(block: &[u8]) -> Option<u32> {
+    (block.len() >= NATIVE_SAMPLES + 4).then(|| u32::from(block[NATIVE_DEPTH_FORMAT]))
+}
 
 pub(crate) fn target_output_kinds(targets: &Targets) -> [u8; 8] {
     std::array::from_fn(|k| backend::vk_format_class(targets.colors[k]))

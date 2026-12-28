@@ -20,6 +20,10 @@ use pengvin_gpu::mapping_record as record;
 pengvin_core::switch!(ON_DEMAND = "dev.gpu.start_heaps_on_demand", Nvk, Launch,
     "The title's three start heaps take RAM only where something is placed, not all they reserve.");
 
+pub fn on_demand() -> bool {
+    ON_DEMAND.on()
+}
+
 const PIECE: usize = 2 << 20;
 const SMALL: usize = 4096;
 /// Of a block's header, right in front of the block: its size is at `+4`, with a flag in bit 0.
@@ -143,7 +147,7 @@ fn show(run: &Range<usize>, block: &Range<usize>) -> bool {
             from = to;
         }
     }
-    let Some((id, _)) = pengvin_gpu::um::pool(run.len() as u64, false, true, pengvin_gpu::um::Origin::TitleCommitted) else {
+    let Some((id, _)) = pengvin_gpu::um::pool_in_ram(run.len() as u64, pengvin_gpu::um::Origin::TitleCommitted) else {
         refused(run);
         return false;
     };

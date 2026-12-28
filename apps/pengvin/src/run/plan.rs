@@ -468,10 +468,20 @@ impl Note {
                 "resizable BAR is off: the CPU reaches {mb} MB of the card's memory, so the title's memory stays in \
                  system RAM, where it runs out and the GPU is lost within seconds of play. {fix}"
             )
+        } else if !bus.bar_grows() && bus.turing && bus.nouveau {
+            format!(
+                "resizable BAR is off: the CPU reaches {mb} MB of the card's memory, which costs frame rate. The switch to \
+                 Nouveau could not widen it, and its log says why"
+            )
+        } else if !bus.bar_grows() && bus.turing {
+            format!(
+                "resizable BAR is off: the CPU reaches {mb} MB of the card's memory, which costs frame rate. With Above 4G \
+                 Decoding on in the BIOS and CSM off, switching to Nouveau gives it more"
+            )
         } else if !bus.bar_grows() {
             format!(
                 "resizable BAR is off: the CPU reaches {mb} MB of the card's memory, which costs frame rate. Only a VBIOS \
-                 update can give it more, and RTX 20 and GTX 16 cards have none"
+                 update can give it more"
             )
         } else {
             format!("resizable BAR is off: the CPU reaches {mb} MB of the card's memory, which costs frame rate. {fix}")
@@ -974,8 +984,10 @@ impl Plan {
         let memory_max_mib = budget(ram_mib, reserve);
         let sharing_mib = memory_max_mib - budget(ram_mib, settings.run.keep_free.mib());
         let step_room = crate::shared_memory::step_room_mib(&gpus, settings.driver.gpu, available);
+        let nouveau = driver.mesa(&settings) == Some(MesaDriver::Nvk)
+            && driver.selected_gpu(&settings, &gpus).and_then(super::driver::kernel_driver).as_deref() == Some("nouveau");
         let memory_max_mib = memory_max_mib
-            + crate::shared_memory::cpu_chunks_mib(&gpus, settings.driver.gpu, driver.family == Family::Radv);
+            + crate::shared_memory::cpu_chunks_mib(&gpus, settings.driver.gpu, driver.family == Family::Radv, nouveau);
         let step_memory_max_mib = budget(step_room, settings.run.keep_free.mib());
         let compile_memory_max_mib = budget(available, settings.run.compile_keep_free.mib());
         Ok(Self {

@@ -2602,6 +2602,7 @@ fn plan_facts(row: &Value) -> Vec<RunFact> {
     for (key, title, unit) in [
         ("min_vram_gb", en("Min VRAM"), " GB"),
         ("min_ram_gb", en("Min RAM"), " GB"),
+        ("max_ram_gib", en("Max RAM"), " GiB"),
         ("min_cores", en("Min cores"), ""),
         ("min_threads", en("Min threads"), ""),
         ("min_pcie_lanes", en("PCIe lanes"), ""),

@@ -435,6 +435,14 @@ install="$2"
 target="$3"
 library="$4"
 shift 4
+if [ "$0" = nvk ] && ! grep -q "'nvk-rm'" meson.options; then
+    for option do
+        shift
+        if [ "$option" != -Dnvk-rm=enabled ]; then
+            set -- "$@" "$option"
+        fi
+    done
+fi
 /venv/bin/python -m mesonbuild.mesonmain setup /work/build /work/source --wrap-mode=nodownload --prefix="/deps/$install" "$@"
 ninja -C /work/build -j "$jobs" "$target"
 strip --strip-debug -o "/work/$library" "/work/build/$target"

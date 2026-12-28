@@ -252,7 +252,6 @@ rows! {
     SID_DOF = 49: depth_of_field, set_depth_of_field, bool, [DEPTH_OF_FIELD] s => s.display.depth_of_field;
     SID_HEAT_HAZE = 51: heat_haze, set_heat_haze, bool, [HEAT_HAZE] s => s.display.heat_haze;
     SID_TREE_LOD = 72: tree_lod_distance, set_tree_lod_distance, f32, [TREE_LOD] s => s.display.tree_lod_distance.get() as f32;
-    SID_SHOW_ADVANCED = 77: advanced_graphics, set_advanced_graphics, bool, [ADVANCED_GRAPHICS] s => s.display.advanced_graphics;
 }
 
 fn fov(degrees: Option<crate::settings::Fov>) -> i32 {

@@ -212,8 +212,6 @@ bindings! { s;
         draft::set_heat_haze, s.display.heat_haze;
     SID_TREE_LOD, shared::TREE_LOD, super::tree_lod_distance() as i32 =>
         draft::set_tree_lod_distance, s.display.tree_lod_distance.get() as f32;
-    SID_SHOW_ADVANCED, shared::ADVANCED_GRAPHICS, super::advanced_graphics() =>
-        draft::set_advanced_graphics, s.display.advanced_graphics;
 }
 
 pub fn keys() -> impl Iterator<Item = (u32, &'static str)> {

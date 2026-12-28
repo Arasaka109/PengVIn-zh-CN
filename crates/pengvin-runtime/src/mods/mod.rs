@@ -65,7 +65,7 @@ pub use saved_settings::{SavedSetting, SavedValue, save_setting, saved_settings}
 pub use input_ext::{PAD_MASK_LEFT_TRIGGER, PAD_MASK_RIGHT_TRIGGER};
 pub use last_load::{LastLoad, last_loads};
 pub use packages::{
-    DiscoveredMod, HookCollision, ModFile, ModStatus, PackagePlan, data_dir,
+    DiscoveredMod, HookCollision, ModFile, ModStatus, PackagePlan, abi_refusal, data_dir,
     discover as discover_packages, inventory, migrate_legacy_state,
     save_enabled_override, switch, switched_on,
 };
@@ -2471,13 +2471,15 @@ pub unsafe fn load(
     // Before any mod starts, and so before the card opens: see `programs`.
     let plan = discover_packages(folder);
     if plan.load_order.is_empty() {
-        // The phone turns, and is as the player changed it, without any mod.
-        TITLE_BASE.store(base, Ordering::Release);
-        TITLE_IMAGE_SIZE.store(info.size_of_image as usize, Ordering::Release);
-        // SAFETY: the caller's promise.
-        if unsafe { natives::prepare(folder, base, info) }.is_ok() {
-            let title = exe.parent().unwrap_or(Path::new("."));
-            crate::phone::start(base, title, folder);
+        // The phone's extras need no mod.
+        if crate::phone::extras() {
+            TITLE_BASE.store(base, Ordering::Release);
+            TITLE_IMAGE_SIZE.store(info.size_of_image as usize, Ordering::Release);
+            // SAFETY: the caller's promise.
+            if unsafe { natives::prepare(folder, base, info) }.is_ok() {
+                let title = exe.parent().unwrap_or(Path::new("."));
+                crate::phone::start(base, title, folder);
+            }
         }
         phone_ready(&[]);
         return Ok(());

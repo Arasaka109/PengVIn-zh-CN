@@ -28,6 +28,7 @@ use crate::run::failure::Failure;
 use crate::run::nouveau;
 use crate::run::plan::{Note, Plan, memory_refused};
 use crate::run::preview::{self, Stage};
+use crate::settings::needs::{Blocked, Need, Now};
 use crate::run::record::{self, Last};
 use crate::settings::{self, Resolved, layout};
 use crate::setup::{self, State as Kept, Status, Step};
@@ -48,6 +49,8 @@ pub struct Loaded {
     pub neural_candidate: bool,
     pub neural_installed: bool,
     pub native_dlss: bool,
+    /// What the Quality of Life rows wait for.
+    pub now: Now,
     pub preview: Option<Stage>,
     /// NVK runs the title while NVIDIA's own kernel driver holds the card.
     pub nvk_on_nvidia: bool,
@@ -102,14 +105,12 @@ impl Snapshot {
             let inherited_monitor = values.inherited.iter().find(|entry| entry.key == "display.monitor")
                 .and_then(|entry| entry.value.as_ref()?.as_str()).map(str::to_owned);
             let mut entries = entries(&resolved, values.current, &connectors);
-            if !resolved.settings.display.ray_regeneration && !driver.supports_ray_regeneration(&resolved.settings, &gpus) {
-                let reconstructs = resolved.settings.reconstructs_rays();
-                entries.retain(|entry| match entry.key.as_str() {
-                    "display.ray_regeneration" | "display.regeneration_quality" => false,
-                    "display.window_glass" | "display.window_glass_strength" | "display.window_glass_distance" | "display.car_paint" | "display.car_paint_strength" => reconstructs,
-                    _ => true,
-                });
-            }
+            let files = driver.dlss_files(&resolved.settings, &gpus);
+            let regeneration = driver.supports_ray_regeneration(&resolved.settings, &gpus);
+            let reconstruction = (regeneration || driver.family == settings::Family::Nvidia)
+                && driver.dlss_refusal(&resolved.settings, &files, pengvin_gpu::vk::ngx::core_available()).is_none();
+            let now = Now::of(&resolved.settings, regeneration, reconstruction);
+            entries.retain(|entry| now.check(&entry.key) != Err(Blocked::Card));
             if let Some(entry) = entries.iter_mut().find(|entry| entry.key == shared::FRAME_START)
                 && let Shape::Choice { options, .. } = &mut entry.shape
             {
@@ -136,7 +137,8 @@ impl Snapshot {
             Loaded {
                 neural_candidate: neural.is_some(),
                 neural_installed: pengvin_gpu::vk::dlssnr::installed(&resolved.settings.paths.dlssnr(), neural.is_some_and(driver::rdna3)),
-                native_dlss: driver.dlss_files(&resolved.settings, &gpus).native,
+                native_dlss: files.native,
+                now,
                 preview,
                 nvk_on_nvidia: driver.nvk_on_nvidia(&resolved.settings, &gpus),
                 slower_without: (preview == Some(Stage::Switch)).then(|| nouveau::slower_without(&gpus)).flatten(),
@@ -217,7 +219,7 @@ impl Snapshot {
         let own = self.own();
         self.loaded
             .iter()
-            .filter(|_| matches!(group, "Graphics" | "Quality of Life"))
+            .filter(|_| layout::graphics(group))
             .flat_map(|loaded| loaded.resolved.entries())
             .filter(|entry| entry.source == own && self::group(entry) == group)
             .map(|entry| entry.key)
@@ -290,13 +292,8 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
         shared::NEURAL_SKIN_LINKED => adjustable && display.neural_automatic_mask,
         shared::NEURAL_SKIN_STRUCTURE => adjustable && display.neural_automatic_mask && !display.neural_skin_linked,
         key if key.starts_with("display.neural_") => adjustable,
-        "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
-        "display.ray_regeneration" | "display.regeneration_quality" => display.can_regenerate(),
-        "display.window_glass" | "display.window_glass_strength" | "display.window_glass_distance" | "display.car_paint" | "display.car_paint_strength" => display.can_regenerate() || display.reconstructs(),
-        "display.full_reflections" => !resolved.settings.reconstructs_rays(),
-        "display.sharp_sun_shadows" => display.traces_shadows() && (resolved.settings.reconstructs_rays() || resolved.settings.amd_ray_regeneration()) && resolved.settings.graphics.rt_directional_shadows != Some(pengvin_game::graphics_settings::Quality::Low),
-        "display.cleaner_uncovered_ground" => display.ray_tracing_parts_off() & pengvin_gpu::host_rt::parts::Part::Lighting.bit() == 0 && !resolved.settings.reconstructs_rays() && !resolved.settings.amd_ray_regeneration(),
-        "display.fsr4_model" | "display.smoother_hair" => display.upscaler == Upscaler::Fsr4,
+        "display.dlss_preset" => display.upscaler == Upscaler::Dlss,
+        "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
         "display.anti_aliasing" => display.upscaler == Upscaler::Off,
         "display.fsr_sharpness" => matches!(display.upscaler, Upscaler::Fsr4 | Upscaler::Fsr3),
         "display.frame_generation_frames" | "display.frame_generation_guard" => display.frame_generation != FrameGeneration::Off,
@@ -744,7 +741,7 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             return item;
         }
         if matches!(problem, Failure::Driver(_)) && let Some(version) = loaded.driver.unfit_modules(settings) {
-            let mut item = check(settings::title("driver.vulkan"), en("Needs NVIDIA’s open kernel modules 620, not {version}.").to_owned(), Mark::Problem, unpick);
+            let mut item = check(settings::title("driver.vulkan"), en("Needs NVIDIA’s open kernel modules 620 or 621, not {version}.").to_owned(), Mark::Problem, unpick);
             item.detail_value = s(version);
             return item;
         }
@@ -774,7 +771,12 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     // Not from the plan's notes: with d4r's files in place there is nothing to install, and it still can't run.
     let no_dlss = loaded.plan.is_ok() && settings.display.upscaler == Upscaler::Dlss && setup::dlss_refusal(settings).is_some();
     if no_dlss {
-        checks.push(check(Step::Dlss.title(), en("Can't run here. The title starts with FSR.").to_owned(), Mark::Note, CheckAction::None));
+        let (detail, action) = if setup::dlss_asks(settings) {
+            (en("Needs a file from NVIDIA. The title starts with FSR."), CheckAction::Setup)
+        } else {
+            (en("Can't run here. The title starts with FSR."), CheckAction::None)
+        };
+        checks.push(check(Step::Dlss.title(), detail.to_owned(), Mark::Note, action));
     }
     for note in loaded.plan.iter().flatten() {
         let (title, detail, action) = match note {
@@ -943,8 +945,10 @@ fn card(bus: &Bus) -> CheckItem {
     if bus.rebar() == Some(false) {
         let detail = if bus.runs_out() {
             en("The title will run out of GPU memory. In the BIOS, turn on Above 4G Decoding and Re-Size BAR, and turn off CSM.")
+        } else if !bus.bar_grows() && bus.turing {
+            widen_fix(bus)
         } else if !bus.bar_grows() {
-            en("Only a VBIOS update can turn it on, and RTX 20 and GTX 16 cards have none, so the title runs slower.")
+            en("Only a VBIOS update can turn it on, so the title runs slower.")
         } else {
             en("The title runs slower without it. In the BIOS, turn on Above 4G Decoding and Re-Size BAR, and turn off CSM.")
         };
@@ -981,6 +985,8 @@ pub fn headline(snapshot: &Snapshot) -> &'static str {
         return en("Configuration error");
     };
     match &loaded.plan {
+        // Ready and Picked can start the title, as Home's Play says: only a stage still to go keeps it from playing.
+        Ok(_) if matches!(loaded.preview, Some(Stage::Ready | Stage::Picked)) => en("NVIDIA preview, expect problems"),
         Ok(_) if loaded.preview.is_some() => en("NVIDIA preview, not ready to play"),
         // The title runs far too slowly on a card short of resizable BAR or PCIe lanes, so neither is ready.
         Ok(_) => match &loaded.bus {
@@ -1073,6 +1079,15 @@ pub fn card_warning(snapshot: &Snapshot) -> CardNotice {
     card_notice(bus)
 }
 
+/// On Nouveau the switch has already tried, and its log says why the window stayed small.
+fn widen_fix(bus: &Bus) -> &'static str {
+    if bus.nouveau {
+        en("Switching to Nouveau couldn't widen its window: the switch's log says why.")
+    } else {
+        en("In the BIOS, turn on Above 4G Decoding and turn off CSM, then switch to Nouveau.")
+    }
+}
+
 fn card_notice(bus: &Bus) -> CardNotice {
     let narrowed = short_of_lanes(bus);
     let cause = bus.link.as_ref().map(|link| &link.cause);
@@ -1092,7 +1107,9 @@ fn card_notice(bus: &Bus) -> CardNotice {
     let notice = |warning, fix| CardNotice { warning, fix, ..CardNotice::default() };
     let short = |warning, (lanes, max): (u32, u32)| CardNotice { warning, lanes: lanes.to_string(), max: max.to_string(), fix: fix(), short: true };
     match (bus.rebar() == Some(false), narrowed) {
-        (true, None) if !bus.bar_grows() => notice(en("This card has no Resizable BAR: the title may run poorly"), ""),
+        (true, None) if !bus.bar_grows() => {
+            notice(en("This card has no Resizable BAR: the title may run poorly"), if bus.turing { widen_fix(bus) } else { "" })
+        }
         (true, Some(lanes)) if !bus.bar_grows() => short(en("This card has no Resizable BAR and runs on PCIe x{lanes} of x{max}: the title may run poorly"), lanes),
         (true, Some(_)) => CardNotice { short: true, ..notice(en("Resizable BAR is off and the card is short of PCIe lanes: the title may run poorly"), both()) },
         (true, None) => notice(en("Resizable BAR is off: the title may run poorly"), en("Turn on Above 4G Decoding and Re-Size BAR in the BIOS.")),
@@ -1196,6 +1213,17 @@ pub fn overrides(snapshot: &Snapshot) -> Vec<Override> {
         .collect()
 }
 
+/// What a row that waits for another setting says beside its control.
+pub fn need(need: Need) -> String {
+    let title = |key| said(settings::title(key), &[]);
+    match need {
+        Need::On(key) => said(en("Needs {setting}"), &[("setting", &title(key))]),
+        Need::Off(key) => said(en("Not with {setting}"), &[("setting", &title(key))]),
+        Need::Higher(key) => said(en("Needs higher {setting}"), &[("setting", &title(key))]),
+        Need::Upscaler(upscaler) => said(en("Needs {setting}"), &[("setting", crate::pengvin_menu::gpu_caps::name(upscaler))]),
+    }
+}
+
 /// Whether a ray tracing row has nothing to switch: a part needs Custom.
 pub fn ray_tracing_unavailable(key: &str, mode: crate::settings::RayTracing) -> bool {
     match key {
@@ -1232,16 +1260,11 @@ pub fn searching(query: &str) -> bool {
 /// from two groups do not read as one section.
 pub fn rows<'a>(entries: impl IntoIterator<Item = &'a Entry>, groups: &[&str], group: &str, query: &str) -> Vec<(&'a Entry, String)> {
     let searching = searching(query);
-    let entries: Vec<&Entry> = entries.into_iter().collect();
-    // The title's own graphics settings show under "Show Advanced"; a search finds them either way.
-    let advanced = entries
-        .iter()
-        .any(|entry| entry.key == "display.advanced_graphics" && entry.value == Some(toml::Value::Boolean(true)));
     let mut rows: Vec<&Entry> = entries
         .into_iter()
         .filter(|entry| match searching {
             true => groups.contains(&entry.group) && matches(entry, query),
-            false => entry.group == group && (advanced || !crate::settings::layout::advanced(&entry.key)),
+            false => entry.group == group,
         })
         .collect();
     rows.sort_by_key(|entry| (groups.iter().position(|shown| *shown == entry.group), section(entry).0));
@@ -1357,11 +1380,13 @@ pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
         // Until the snapshot says otherwise: a set key offers a reset.
         resettable: entry.source == *own,
         unavailable: false,
+        needs: s(""),
+        needs_key: s(""),
         warn: false,
     }
 }
 
-/// What a graphics row shows beyond its shape: where an unset value comes from, when it applies and what aborted.
+/// What a graphics row shows beyond its shape: where an unset value comes from, when it applies and what is wrong with it.
 pub fn graphics(item: &mut SettingItem, row: &graphics_ui::Row) {
     let entry = &row.entry;
     if graphics_ui::next_launch(&entry.key) {
@@ -1373,7 +1398,7 @@ pub fn graphics(item: &mut SettingItem, row: &graphics_ui::Row) {
     if !note.is_empty() {
         item.help = s(format!("{}\n{note}", say(&entry.help, &[])));
     }
-    item.problem = s(graphics_ui::warning(&entry.key, entry.value.as_ref()).unwrap_or_default());
+    item.problem = s(row.problem().unwrap_or_default());
     if entry.shape == Shape::Text && !graphics_ui::PERCENT.contains(&entry.key.as_str()) {
         // An unset number stays empty, so its placeholder names the value it takes.
         let own = entry.value.as_ref().filter(|_| row.here);

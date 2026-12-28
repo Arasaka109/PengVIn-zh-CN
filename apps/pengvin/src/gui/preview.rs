@@ -195,7 +195,7 @@ impl App {
 
     fn accept_firmware(&self) {
         let Some(firmware) = self.firmware() else { return };
-        match firmware.accept() {
+        match firmware.license().accept() {
             Ok(()) => self.preview(Stage::Setup),
             Err(error) => self.app().set_message(s(said(en("Couldn’t save the choice: {error}"), &[("error", &error.to_string())]))),
         }
@@ -244,6 +244,6 @@ impl App {
         app.on_switch_driver(move |preview| me.switch_driver(preview));
         let me = self.clone();
         app.on_accept_firmware(move || me.accept_firmware());
-        app.on_open_firmware_license(|| super::open(firmware::LICENSE));
+        app.on_open_nvidia_license(|| super::open(firmware::LICENSE));
     }
 }

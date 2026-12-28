@@ -60,7 +60,7 @@ const BEFORE_SCHEMA_5_STATISTICS_KEYS: [&str; 1] = ["diagnostic"];
 const BEFORE_SCHEMA_5_REQUIREMENTS_KEYS: [&str; 2] = ["route_hash", "qualification"];
 const BEFORE_SCHEMA_5_QUALIFICATION_KEYS: [&str; 3] = ["status", "geometry_hash", "offline_report_digest"];
 const BEFORE_SCHEMA_5_VERDICT_KEYS: [&str; 2] = ["status", "reasons"];
-const EVENT_KEYS: [&str; 18] = [
+const EVENT_KEYS: [&str; 19] = [
     "seq",
     "at_ns",
     "event",
@@ -79,6 +79,7 @@ const EVENT_KEYS: [&str; 18] = [
     "losses",
     "timestamps_ns",
     "generated_count",
+    "failure",
 ];
 const TIMING_KEYS: [&str; 11] = [
     "sim_to_present_ns",

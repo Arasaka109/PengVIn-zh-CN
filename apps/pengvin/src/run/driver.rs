@@ -23,9 +23,9 @@ const WIDE_CACHE_RELEASE: u32 = 580;
 const NVIDIA_OLDEST: u32 = 615;
 // NVIDIA's Vulkan developer drivers got the extension long before the releases did.
 const NVIDIA_DEVELOPER: &str = "595.44.";
-/// The branch of NVIDIA's open kernel modules that NVK's own path to them is written for: another one lays its
+/// The branches of NVIDIA's open kernel modules that NVK's own path to them is written for: another one may lay its
 /// requests out differently.
-const NVK_ON_NVIDIA: &str = "620.";
+const NVK_ON_NVIDIA: [u32; 2] = [620, 621];
 /// Its frame times must not count as NVK's on Nouveau.
 pub(crate) const NO_BENCHMARK_ON_NVIDIA: &str = "NVK on NVIDIA’s kernel driver can’t run benchmarks yet.";
 const NVIDIA_GENERATOR: &str = "__GL_B730C21A";
@@ -192,7 +192,7 @@ struct Ngx {
 }
 
 impl Ngx {
-    fn probe(gpus: &[Gpu], nvk: bool) -> Self {
+    fn probe(gpus: &[Gpu], nvk: bool, core: bool) -> Self {
         let driver = (!nvk).then(|| nvidia_release().unwrap_or_default());
         // PCI enumeration includes unbound cards and cards held by another kernel driver
         // (such as vfio-pci). Only cards bound to the selected driver are visible to NGX.
@@ -215,7 +215,7 @@ impl Ngx {
                 Some((device, rtx))
             })
             .collect();
-        Self { driver, core: pengvin_gpu::vk::ngx::core_available(), cards }
+        Self { driver, core, cards }
     }
 
     fn supports(&self, wanted: Option<Card>) -> bool {
@@ -251,7 +251,7 @@ impl Driver {
         let nvk = self.nvk_offers_nvx(settings);
         let native = self.family == Family::Nvidia && !settings.driver.overrides_icd()
             && (nvk || self.is_proprietary_nvidia(settings))
-            && Ngx::probe(gpus, nvk).supports(settings.driver.gpu);
+            && Ngx::probe(gpus, nvk, crate::setup::ngx_allowed(settings, nvk)).supports(settings.driver.gpu);
         let mut files = settings.dlss_files(native);
         files.nvml = native && nvk;
         files.kernels = files.nvml.then(|| self.architecture(settings, gpus)).flatten().filter(|&card| card == Architecture::Blackwell);
@@ -287,6 +287,14 @@ impl Driver {
         self.mesa(settings) == Some(MesaDriver::Nvk) && self.dlssg_through_nvxrt(settings) != Some(true)
     }
 
+    /// Whether DLSS on NVK waits for the player to accept NVIDIA's license for the library that loads the others.
+    pub fn dlss_asks(&self, settings: &Settings) -> bool {
+        self.mesa(settings) == Some(MesaDriver::Nvk)
+            && !settings.driver.overrides_icd()
+            && self.card(settings, &gpus()).is_some_and(|(vendor, id)| vendor == NVIDIA && MenuFacts::resolve(NVIDIA, id, "").tensor_cores)
+            && !crate::setup::ngx_allowed(settings, true)
+    }
+
     /// Why DLSS can't run here. NVK has none of the arithmetic d4r needs, so only NVIDIA's libraries work on it. With
     /// NVIDIA's own driver an RTX card needs them too, unless d4r is already set up.
     /// `core`: whether NVIDIA's `libnvidia-ngx.so.1`, which loads the others, is on this PC.
@@ -301,7 +309,7 @@ impl Driver {
             return None;
         }
         let missing = !core && self.family == Family::Nvidia && rtx();
-        if missing && ngx_outside_own_box() {
+        if !nvk && missing && ngx_outside_own_box() {
             return Some(en("This Distrobox was made without NVIDIA's libraries. Remove it and install PengVIn again, or choose FSR."));
         }
         if !nvk {
@@ -309,8 +317,8 @@ impl Driver {
         }
         Some(if files.native {
             en("NVK can't run this Ray Reconstruction preset. Choose another one.")
-        } else if missing {
-            en("DLSS on NVK needs libnvidia-ngx.so.1 from NVIDIA's driver package. Install it, or choose FSR.")
+        } else if self.dlss_asks(settings) {
+            en("DLSS on NVK needs a file from NVIDIA. Accept its license in Graphics Components, or choose FSR.")
         } else if settings.driver.overrides_icd() && rtx() {
             en("On NVK, DLSS doesn't run while driver.env names a Vulkan driver. Remove that entry, or choose FSR.")
         } else if gpus().iter().any(|gpu| gpu.vendor == NVIDIA && gpu.device_id().is_some_and(tensor_cores)) {
@@ -489,7 +497,7 @@ impl Driver {
         }
         let version = nvidia_module().unwrap_or_default();
         let open = nvidia_version_text().is_some_and(|text| text.contains("Open Kernel Module"));
-        (!open || !version.starts_with(NVK_ON_NVIDIA)).then_some(version)
+        (!open || !release(&version).is_some_and(|branch| NVK_ON_NVIDIA.contains(&branch))).then_some(version)
     }
 
     /// The version of NVIDIA's own driver, picked in the settings and too old for the title. Auto leads to NVK instead.
@@ -504,7 +512,7 @@ impl Driver {
             return Some(format!("NVIDIA driver {version} is too old. Install {NVIDIA_OLDEST} or newer."));
         }
         if let Some(version) = self.unfit_modules(settings) {
-            return Some(format!("NVK on NVIDIA's kernel driver needs NVIDIA's open kernel modules {NVK_ON_NVIDIA}x, not {version}."));
+            return Some(format!("NVK on NVIDIA's kernel driver needs NVIDIA's open kernel modules 620 or 621, not {version}."));
         }
         let icd = self.icd.as_ref()?;
         if icd.is_file() {

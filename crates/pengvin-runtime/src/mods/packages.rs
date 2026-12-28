@@ -107,7 +107,7 @@ impl Manifest {
 
 /// Why this host cannot run a mod whose `mod.toml` says `abi = "<major>.<minor>"`, or `None` if it
 /// can: the major must match and the minor be at most the host's.
-fn abi_refusal(abi: &str) -> Option<String> {
+pub fn abi_refusal(abi: &str) -> Option<String> {
     let (host_major, host_minor) = (pengvin_mod::ABI_VERSION, pengvin_mod::ABI_MINOR);
     let number = |s: &str| {
         (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))

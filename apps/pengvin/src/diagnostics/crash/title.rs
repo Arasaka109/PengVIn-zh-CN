@@ -13,7 +13,9 @@ use crate::run::plan::GAME_EXE;
 
 const TIMESTAMP: u32 = 1_794_606_036;
 const RAX: usize = 0;
+const RCX: usize = 1;
 const RSI: usize = 6;
+const RDI: usize = 7;
 const NAMES: [&str; 16] = [
     "rax", "rcx", "rdx", "rbx", "rsp", "rbp", "rsi", "rdi", "r8", "r9", "r10", "r11", "r12", "r13",
     "r14", "r15",
@@ -79,6 +81,13 @@ const REFUSED_POOLS: [(&[u64], u64, &str); 2] = [
     (&[0xb4_6f7c], 0x78a_94e8, "clothing entries"),
 ];
 
+/// Where the audio mixer reads, through an effect's class, the function it asks the effect with, and where it calls
+/// that function. `rcx` is the effect, `rdi` its slot in the mix group at `rsi`. Beside each slot the group keeps
+/// what the effect had at +0x1c when the slot was filled (+0x7bb0e), and 0x12 once the slot is cleared (+0x7ad49).
+const EFFECT_ASKED: [u64; 2] = [0x4e5_984b, 0x4e5_9880];
+const EFFECT_SLOTS: u64 = 36;
+const EFFECT_TYPES: u64 = 0x360;
+
 const INTERPRET: u64 = 0x3de_2550;
 const INTERPRET_THREAD: u64 = 0x58;
 const THREAD_INSTANCE: u64 = 0x8;
@@ -139,6 +148,7 @@ impl<'a> Title<'a> {
             notes.extend(self.held(reached));
         }
         notes.extend(self.refused_pool());
+        notes.extend(self.effect());
         notes.extend(self.built());
         notes.extend(self.at_pool());
         notes.extend(self.script(mod_archives));
@@ -413,6 +423,28 @@ impl<'a> Title<'a> {
             text.push_str(", and the pool has no memory");
         }
         let _ = write!(text, " (eax {:#x})", frame.gpr[RAX] as u32);
+        Some(text)
+    }
+
+    fn effect(&self) -> Option<String> {
+        let frame = self.frames.first()?;
+        let at = self.offset(frame.rip)?;
+        EFFECT_ASKED.contains(&at).then_some(())?;
+        let slot = frame.gpr[RDI];
+        let mut text = format!("Effect in slot {slot} of {EFFECT_SLOTS}");
+        let kept =
+            (slot < EFFECT_SLOTS).then(|| self.memory.u32(frame.gpr[RSI], EFFECT_TYPES + 4 * slot));
+        if let Some(kept) = kept.flatten() {
+            let _ = write!(text, ", type {kept:#x}");
+        }
+        let _ = write!(text, ": {}", self.pointer(frame.gpr[RCX]));
+        if at == EFFECT_ASKED[1] {
+            let _ = write!(
+                text,
+                "; the function it is asked with: {}",
+                self.place(frame.gpr[RAX])
+            );
+        }
         Some(text)
     }
 

@@ -4685,14 +4685,6 @@ msgid "Changing the color balance has little effect on FPS."
 msgstr "Mudar o equilíbrio de cor afeta pouco o FPS."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Reveals individual controls for lighting, textures and other effects."
-msgstr "Mostra os controles separados de iluminação, texturas e outros efeitos."
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Showing or hiding these controls leaves rendering speed unchanged."
-msgstr "Mostrar ou esconder esses controles não muda a velocidade de renderização."
-
-#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Replaces individual graphics choices with a console's detail, or less on Handheld."
 msgstr "Troca cada ajuste gráfico pelo nível de detalhe de um console, ou menos no Portátil."
 
@@ -5488,6 +5480,10 @@ msgid "Image and Performance"
 msgstr "Imagem e desempenho"
 
 #: apps/pengvin/src/graphics_ui.rs
+msgid "Experimental. This setting may cause visual glitches."
+msgstr "Experimental. Esta configuração pode causar falhas visuais."
+
+#: apps/pengvin/src/graphics_ui.rs
 msgid "* From the base config."
 msgstr "* Da configuração base."
 
@@ -5498,6 +5494,10 @@ msgstr "Da configuração base."
 #: apps/pengvin/src/graphics_ui.rs
 msgid "* From the {preset} preset."
 msgstr "* Da predefinição {preset}."
+
+#: apps/pengvin/src/graphics_ui.rs
+msgid "{value} (experimental)"
+msgstr "{value} (experimental)"
 
 #: apps/pengvin/src/graphics_ui.rs
 msgid "Custom {preset}"
@@ -5526,6 +5526,50 @@ msgstr "Travou o jogo sozinha num teste em 4K."
 #: apps/pengvin/src/gui/benchmark.rs
 msgid "Stopped early"
 msgstr "Parou antes do fim"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The frame rate was probably too low for the route"
+msgstr "A taxa de quadros provavelmente estava baixa demais para o trajeto"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The car or the weapons did not load"
+msgstr "O carro ou as armas não carregaram"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The player did not get into the car"
+msgstr "O jogador não entrou no carro"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The player strayed from the route"
+msgstr "O jogador se afastou do trajeto"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The car crashed"
+msgstr "O carro bateu"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "Not all the C4 charges were placed"
+msgstr "Nem todas as cargas de C4 foram colocadas"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The pistol did not fire or reload in time"
+msgstr "A pistola não atirou ou não recarregou a tempo"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The C4 did not go off as planned"
+msgstr "O C4 não explodiu como planejado"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The police search did not start"
+msgstr "A busca da polícia não começou"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The getaway car was too slow"
+msgstr "O carro de fuga estava lento demais"
+
+#: crates/pengvin-core/src/measurement/rush_hour.rs
+msgid "The player, the car or the camera disappeared"
+msgstr "O jogador, o carro ou a câmera desapareceu"
 
 #: apps/pengvin/src/gui/benchmark.rs
 msgid "Unreadable report"
@@ -6832,10 +6876,8 @@ msgid "An unexpected error occurred."
 msgstr "Ocorreu um erro inesperado."
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "Replace all {count} graphics settings with the {preset} preset?"
-msgstr ""
-"Substituir todas as {count} configurações gráficas pela predefinição "
-"{preset}?"
+msgid "Apply {preset} to {count} settings across all three graphics pages?"
+msgstr "Aplicar {preset} a {count} opções nas três páginas de gráficos?"
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Close without saving"
@@ -7193,9 +7235,17 @@ msgid "Update to {to}"
 msgstr "Atualizar para {to}"
 
 #: apps/pengvin/src/gui/mods/update.rs
-msgid "Switch to the community version of Kerosene and keep your settings."
+msgid "Switch to the community version of {mod} and keep your settings."
 msgstr ""
-"Mudar para a versão da comunidade do Kerosene e manter suas configurações."
+"Mudar para a versão da comunidade de {mod} e manter suas configurações."
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "{mod} needs a newer PengVIn."
+msgstr "{mod} precisa de uma versão mais recente do PengVIn."
+
+#: apps/pengvin/src/gui/mods/packs.rs
+msgid "Downloading {mod}…"
+msgstr "Baixando {mod}…"
 
 #: apps/pengvin/src/gui/mods/update.rs
 msgid "Updates {from} to {to} and keeps your settings."
@@ -9025,6 +9075,18 @@ msgid "Logs"
 msgstr "Logs"
 
 #: apps/pengvin/src/gui/view.rs
+msgid "Needs {setting}"
+msgstr "Requer {setting}"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Not with {setting}"
+msgstr "Não funciona com {setting}"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Needs higher {setting}"
+msgstr "Requer nível maior em {setting}"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Adjust it in Quality of Life settings."
 msgstr "Ajuste nas configurações de Qualidade de vida."
 
@@ -9578,10 +9640,6 @@ msgid "Effects"
 msgstr "Efeitos"
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Advanced"
-msgstr "Avançado"
-
-#: apps/pengvin/src/settings/layout.rs
 msgid "Quality of Life"
 msgstr "Qualidade de vida"
 
@@ -9600,6 +9658,14 @@ msgstr "Controle"
 #: apps/pengvin/src/settings/layout.rs
 msgid "Controller Buttons"
 msgstr "Botões do controle"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Advanced Graphics"
+msgstr "Gráficos avançados"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Custom Graphics"
+msgstr "Gráficos personalizados"
 
 #: apps/pengvin/src/settings/layout.rs
 msgid "Overlays"
@@ -9748,6 +9814,14 @@ msgstr "Chuva constante em todo lugar no tempo chuvoso, fora das missões. Desli
 #: apps/pengvin/src/settings.rs
 msgid "Free Roam Rain"
 msgstr "Chuva no modo livre"
+
+#: apps/pengvin/src/settings.rs
+msgid "Phone Extras"
+msgstr "Extras do celular"
+
+#: apps/pengvin/src/settings.rs
+msgid "Lets you turn the phone on its side, make app folders, set a wallpaper, and look around on foot while it is out."
+msgstr "Permite virar o celular de lado, criar pastas de apps, escolher um papel de parede e olhar em volta a pé com o celular na mão."
 
 #: apps/pengvin/src/settings.rs
 msgid "Achievement Pop-Ups"
@@ -10232,14 +10306,6 @@ msgid "Vignette"
 msgstr "Vinheta"
 
 #: apps/pengvin/src/settings.rs
-msgid "Show Advanced"
-msgstr "Mostrar avançado"
-
-#: apps/pengvin/src/settings.rs
-msgid "Shows all graphics settings, grouped by category."
-msgstr "Mostra todas as opções gráficas, agrupadas por categoria."
-
-#: apps/pengvin/src/settings.rs
 msgid "Depth of Field"
 msgstr "Profundidade de campo"
 
@@ -10691,6 +10757,14 @@ msgstr ""
 "enquanto você joga; desligado para nenhuma tecla."
 
 #: apps/pengvin/src/settings.rs
+msgid "Rotate Phone Key"
+msgstr "Tecla de virar o celular"
+
+#: apps/pengvin/src/settings.rs
+msgid "Turns the phone on its side with Phone Extras on, or in a mod's app that allows it; off for no key."
+msgstr "Vira o celular de lado com Extras do celular ligado, ou no app de um mod que permita; desligado para nenhuma tecla."
+
+#: apps/pengvin/src/settings.rs
 msgid "Mouse Tuning File"
 msgstr "Arquivo de ajuste do mouse"
 
@@ -11055,8 +11129,8 @@ msgid "Fewest"
 msgstr "Mínimo"
 
 #: apps/pengvin/src/settings.rs
-msgid "Minimal"
-msgstr "Mínimo"
+msgid "Minimal (experimental)"
+msgstr "Mínimo (experimental)"
 
 #: apps/pengvin/src/settings.rs
 msgid "FSR"
@@ -13102,14 +13176,6 @@ msgid "Could not create a Radicle identity."
 msgstr "Não foi possível criar uma identidade no Radicle."
 
 #: apps/pengvin-installer/setup.sh
-msgid "Radicle could not start. Run rad auth if your key is locked."
-msgstr "O Radicle não iniciou. Rode rad auth se a sua chave estiver bloqueada."
-
-#: apps/pengvin-installer/setup.sh
-msgid "The Radicle node did not respond."
-msgstr "O nó do Radicle não respondeu."
-
-#: apps/pengvin-installer/setup.sh
 msgid "Another installation is running."
 msgstr "Outra instalação já está em andamento."
 
@@ -13344,3 +13410,19 @@ msgstr "Esta Distrobox foi criada sem as bibliotecas da NVIDIA. Remova-a e insta
 #: apps/pengvin/src/run/driver.rs
 msgid "DLSS needs libnvidia-ngx.so.1 from NVIDIA's driver package. Install it, or choose FSR."
 msgstr "O DLSS precisa da libnvidia-ngx.so.1 do pacote do driver da NVIDIA. Instale-a ou escolha FSR."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Get DLSS from NVIDIA?"
+msgstr "Baixar o DLSS da NVIDIA?"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "DLSS on NVK needs a file from NVIDIA’s driver (6 MB)."
+msgstr "O DLSS no NVK precisa de um arquivo do driver da NVIDIA (6 MB)."
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Needs a file from NVIDIA. The title starts with FSR."
+msgstr "Precisa de um arquivo da NVIDIA. O jogo inicia com FSR."
+
+#: apps/pengvin/src/run/driver.rs
+msgid "DLSS on NVK needs a file from NVIDIA. Accept its license in Graphics Components, or choose FSR."
+msgstr "O DLSS no NVK precisa de um arquivo da NVIDIA. Aceite a licença dele em Componentes gráficos ou escolha FSR."

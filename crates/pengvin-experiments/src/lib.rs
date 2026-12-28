@@ -228,6 +228,8 @@ struct Options {
     min_vram_gb: Option<u64>,
     #[arg(long)]
     min_ram_gb: Option<u64>,
+    #[arg(long, help = "Leave out PCs with more RAM than this many GiB, such as 16 for those sold with 16 GB or less")]
+    max_ram_gib: Option<u64>,
     #[arg(long)]
     preview: bool,
     #[arg(long, value_name = "DIRECTORY", requires = "local")]
@@ -757,9 +759,10 @@ impl Spec {
             "A build cannot verify the camera. Apply a compatible --instrument revision to every setup.");
         let minimum = model::UDEV_SOURCES
             .max(settings.mesa.as_ref().map_or(1, mesa::Plan::protocol))
-            .max(plan.protocol());
+            .max(plan.protocol())
+            .max(target.max_ram_gib.map_or(1, |_| model::MAX_RAM));
         let min_protocol = self.min_protocol.unwrap_or(minimum);
-        ensure!(min_protocol >= minimum, "This route requires protocol {minimum}");
+        ensure!(min_protocol >= minimum, "This experiment requires protocol {minimum}");
         let exp = Experiment {
             seal: None,
             min_protocol,
@@ -890,6 +893,7 @@ async fn create(
     if let Some(n) = op.min_ram_gb {
         target.min_ram_gb = n;
     }
+    target.max_ram_gib = op.max_ram_gib.or(target.max_ram_gib);
     spec.instrument = op.instrument.or(spec.instrument);
     spec.build_radv |= op.build_radv;
     spec.settings.metrics.extend(op.metric);

@@ -4497,14 +4497,6 @@ msgid "Changing the color balance has little effect on FPS."
 msgstr "Cambiar el balance de color afecta poco a los FPS."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Reveals individual controls for lighting, textures and other effects."
-msgstr "Muestra controles sueltos de iluminación, texturas y otros efectos."
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Showing or hiding these controls leaves rendering speed unchanged."
-msgstr "Mostrar u ocultar estos controles no cambia la velocidad."
-
-#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Replaces individual graphics choices with a console's detail, or less on Handheld."
 msgstr "Reemplaza cada ajuste gráfico por el detalle de una consola, o por menos en Portátil."
 
@@ -5229,6 +5221,10 @@ msgid "Image and Performance"
 msgstr "Imagen y rendimiento"
 
 #: apps/pengvin/src/graphics_ui.rs
+msgid "Experimental. This setting may cause visual glitches."
+msgstr "Experimental. Este ajuste puede causar fallos gráficos."
+
+#: apps/pengvin/src/graphics_ui.rs
 msgid "* From the base config."
 msgstr "* De la configuración base."
 
@@ -5239,6 +5235,10 @@ msgstr "De la configuración base."
 #: apps/pengvin/src/graphics_ui.rs
 msgid "* From the {preset} preset."
 msgstr "* Del preajuste {preset}."
+
+#: apps/pengvin/src/graphics_ui.rs
+msgid "{value} (experimental)"
+msgstr "{value} (experimental)"
 
 #: apps/pengvin/src/graphics_ui.rs
 msgid "Custom {preset}"
@@ -6373,14 +6373,6 @@ msgid "{unlocked} of {total} unlocked · {score} / {max} G ({percent}%)"
 msgstr "{unlocked} de {total} desbloqueados · {score} / {max} G ({percent}%)"
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "Not used with DLSS Ray Reconstruction."
-msgstr "No se usa con DLSS Ray Reconstruction."
-
-#: apps/pengvin/src/gui/mod.rs
-msgid "Requires AMD Ray Regeneration with full-resolution reflections."
-msgstr "Requiere AMD Ray Regeneration con los reflejos a resolución completa."
-
-#: apps/pengvin/src/gui/mod.rs
 msgid "Inactive"
 msgstr "Inactivo"
 
@@ -6581,8 +6573,8 @@ msgid "An unexpected error occurred."
 msgstr "Ocurrió un error inesperado."
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "Replace all {count} graphics settings with the {preset} preset?"
-msgstr "¿Cambiar los {count} ajustes gráficos por los del preajuste {preset}?"
+msgid "Apply {preset} to {count} settings across all three graphics pages?"
+msgstr "¿Aplicar {preset} a {count} ajustes en las tres páginas de gráficos?"
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Close without saving"
@@ -6921,8 +6913,16 @@ msgid "Update to {to}"
 msgstr "Actualizar a {to}"
 
 #: apps/pengvin/src/gui/mods/update.rs
-msgid "Switch to the community version of Kerosene and keep your settings."
-msgstr "Cambia a la versión de la comunidad de Kerosene y conserva tus ajustes."
+msgid "Switch to the community version of {mod} and keep your settings."
+msgstr "Cambia a la versión de la comunidad de {mod} y conserva tus ajustes."
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "{mod} needs a newer PengVIn."
+msgstr "{mod} necesita una versión más reciente de PengVIn."
+
+#: apps/pengvin/src/gui/mods/packs.rs
+msgid "Downloading {mod}…"
+msgstr "Descargando {mod}…"
 
 #: apps/pengvin/src/gui/mods/update.rs
 msgid "Updates {from} to {to} and keeps your settings."
@@ -8633,6 +8633,18 @@ msgid "Logs"
 msgstr "Registros"
 
 #: apps/pengvin/src/gui/view.rs
+msgid "Needs {setting}"
+msgstr "Necesita {setting}"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Not with {setting}"
+msgstr "No funciona con {setting}"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Needs higher {setting}"
+msgstr "Necesita más nivel en {setting}"
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Adjust it in Quality of Life settings."
 msgstr "Cámbialo en los ajustes de Calidad de vida."
 
@@ -9161,10 +9173,6 @@ msgid "Effects"
 msgstr "Efectos"
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Advanced"
-msgstr "Avanzado"
-
-#: apps/pengvin/src/settings/layout.rs
 msgid "Quality of Life"
 msgstr "Calidad de vida"
 
@@ -9183,6 +9191,14 @@ msgstr "Mando"
 #: apps/pengvin/src/settings/layout.rs
 msgid "Controller Buttons"
 msgstr "Botones del mando"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Advanced Graphics"
+msgstr "Gráficos avanzados"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Custom Graphics"
+msgstr "Gráficos personalizados"
 
 #: apps/pengvin/src/settings/layout.rs
 msgid "Overlays"
@@ -9303,6 +9319,14 @@ msgstr "Más FPS en calles con mucha gente. La gente, el tráfico y el sonido le
 #: apps/pengvin/src/settings.rs
 msgid "Fast Simulation"
 msgstr "Simulación rápida"
+
+#: apps/pengvin/src/settings.rs
+msgid "Phone Extras"
+msgstr "Extras del teléfono"
+
+#: apps/pengvin/src/settings.rs
+msgid "Lets you turn the phone on its side, make app folders, set a wallpaper, and look around on foot while it is out."
+msgstr "Te permite poner el teléfono de lado, crear carpetas de apps, elegir un fondo de pantalla y mirar alrededor a pie con el teléfono en la mano."
 
 #: apps/pengvin/src/settings.rs
 msgid "Achievement Pop-Ups"
@@ -9719,14 +9743,6 @@ msgstr "También controla el degradado de color de la pantalla."
 #: apps/pengvin/src/settings.rs
 msgid "Vignette"
 msgstr "Viñeta"
-
-#: apps/pengvin/src/settings.rs
-msgid "Show Advanced"
-msgstr "Mostrar avanzados"
-
-#: apps/pengvin/src/settings.rs
-msgid "Shows all graphics settings, grouped by category."
-msgstr "Muestra todos los ajustes gráficos, agrupados por categoría."
 
 #: apps/pengvin/src/settings.rs
 msgid "Depth of Field"
@@ -10149,8 +10165,8 @@ msgid "Rotate Phone Key"
 msgstr "Tecla para girar el teléfono"
 
 #: apps/pengvin/src/settings.rs
-msgid "Turns the phone on its side on the home screen and in apps that allow it; off for no key."
-msgstr "Pone el teléfono de lado en la pantalla de inicio y en las apps que lo permiten; desactivado para no usar tecla."
+msgid "Turns the phone on its side with Phone Extras on, or in a mod's app that allows it; off for no key."
+msgstr "Pone el teléfono de lado con Extras del teléfono activado, o en la app de un mod que lo permita; desactivado para no usar tecla."
 
 #: apps/pengvin/src/settings.rs
 msgid "Mouse Tuning File"
@@ -10517,8 +10533,8 @@ msgid "Full"
 msgstr "Completo"
 
 #: apps/pengvin/src/settings.rs
-msgid "Minimal"
-msgstr "Mínimo"
+msgid "Minimal (experimental)"
+msgstr "Mínimo (experimental)"
 
 #: apps/pengvin/src/settings.rs
 msgid "FSR"

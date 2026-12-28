@@ -376,7 +376,7 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Uses no extra GPU time."),
         ),
         "display.fog_smoothing" => (
-            en("Filter evens out the blocky pattern in fog and smoke. On AMD cards, and on RTX 20 to 40 with NVK, it also keeps them off the edges of what stands in them. Full, for AMD cards, also renews them in every frame wherever they change, so moving light breaks up less."),
+            en("Filter evens out the blocky pattern in fog and smoke. On AMD cards, and on RTX 20 to 40 with NVK, it also keeps them off the edges of what stands in them, and Full renews them in every frame wherever they change, so moving light breaks up less."),
             en("Filter costs very little GPU time. Full uses more, in clear weather too and most of all in fog."),
         ),
         "display.detailed_clouds" => (
@@ -386,10 +386,6 @@ pub fn lookup(key: &str) -> Option<Impact> {
         "display.colour_filter" => (
             en("Neutralises the yellow-green cast so whites and greys look less warm."),
             en("Changing the color balance has little effect on FPS."),
-        ),
-        "display.advanced_graphics" => (
-            en("Reveals individual controls for lighting, textures and other effects."),
-            en("Showing or hiding these controls leaves rendering speed unchanged."),
         ),
 
         // Preset and lighting
@@ -746,6 +742,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
         "run.shader_cache" => (
             en("Keeps effects ready to reuse across sessions at the same image quality."),
             en("A larger cache takes more disk space and can prevent repeat compilation."),
+        ),
+        "run.keep_invalid_cache" => (
+            en("Keeps the picture as it is."),
+            en("Takes more disk space, and saves compiling again after going back to an older driver version."),
         ),
         "run.warm_objects" => (
             en("Preloads effects you have already seen without changing their appearance."),
