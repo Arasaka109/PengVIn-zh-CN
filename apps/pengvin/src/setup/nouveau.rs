@@ -20,7 +20,7 @@ macro_rules! patches {
     };
 }
 
-const FILES: [(&str, &[u8]); 29] = patches![
+const FILES: [(&str, &[u8]); 34] = patches![
     "build-nouveau.sh",
     "nouveau.sed",
     "nouveau.patch",
@@ -50,6 +50,11 @@ const FILES: [(&str, &[u8]); 29] = patches![
     "nouveau-cursor-address.patch",
     "nouveau-lost-events.patch",
     "nouveau-dma-mask.patch",
+    "nouveau-fault-waits.patch",
+    "nouveau-umem-hash.patch",
+    "nouveau-wake.patch",
+    "nouveau-leaks.patch",
+    "nouveau-laptop-power.patch",
 ];
 /// Goes with `FILES` only on a computer whose small RTX 50 card needs the newer firmware.
 const NEWER_FIRMWARE: (&str, &[u8]) = patches!["gb206-r580.patch"][0];
@@ -65,9 +70,11 @@ struct Source {
     kept: &'static str,
 }
 
+/// The module's version only covers our patches. After a new release here, one of them has to change as well, or a PC
+/// that has a module keeps the old one.
 const SOURCES: [Source; 3] = [
     Source { version: (7, 2), release: "7.2.15", sha256: "d0f6b1d7324c937ccaeb5c4ca7084bfcf71db2edb3e2d3a31f0ad83a681809ab", kept: "11c7f836a239e199af53b1e4493ec97f40ac2bd736eefffc0d2438f6bb6872ca" },
-    Source { version: (7, 3), release: "7.3", sha256: "87363c24f10e06321eb362765521094e94471f6bff8bce2d6b3e40f39f004953", kept: "555c12a58bb12923ff7fe73fb2a97613f22ded53bfaa20646954cd611ef89ace" },
+    Source { version: (7, 3), release: "7.3.11", sha256: "8113b22d40f3b971283e134e5c666b3ad7f3874d9c1e9bbc0356ca3ff6cfc65e", kept: "63da03510b502e76186d1db8859748bb79724f10f2e527229ec3b4d88fdfc109" },
     Source { version: (7, 4), release: "7.4", sha256: "59e4a4492710120c2bbbb4308a230137d40e5c3addfda656ef443153f02c5db6", kept: "3a83fd41bedbfbc094c804af62546b985ddc9214b50fbdbef9850a741a4070a7" },
 ];
 

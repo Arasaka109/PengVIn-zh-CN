@@ -1182,6 +1182,10 @@ msgid "Restart to use the installed build"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Nix updates this build"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "PengVIn is not installed"
 msgstr ""
 
@@ -1526,6 +1530,18 @@ msgid "Frame generation is off in Settings."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Frame Rate Limit"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Keep the Frame Rate Limit on; average FPS can’t go above it."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Frame Rate Limit is off in Settings."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "10 frames per scene"
 msgstr ""
 
@@ -1602,7 +1618,7 @@ msgid "Unlock"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Populate Data"
+msgid "Sync from OpenXBL"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -2086,15 +2102,7 @@ msgid "View source"
 msgstr ""
 
 #: crates/pengvin-gui/ui/experiments.slint
-msgid "Selected PCs only"
-msgstr ""
-
-#: crates/pengvin-gui/ui/experiments.slint
 msgid "Checking setup…"
-msgstr ""
-
-#: crates/pengvin-gui/ui/experiments.slint
-msgid "Check and run"
 msgstr ""
 
 #: crates/pengvin-gui/ui/experiments.slint
@@ -2247,6 +2255,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/experiments.slint
 msgid "Search runs"
+msgstr ""
+
+#: crates/pengvin-gui/ui/kit.slint
+msgid "No preview for this option."
 msgstr ""
 
 #: crates/pengvin-gui/ui/kit.slint
@@ -2610,7 +2622,7 @@ msgid "Sources"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Add another catalog, or a single mod, by its GitHub, GTAHub or Radicle link."
+msgid "Add another catalog, or a single mod, by its link."
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
@@ -2622,7 +2634,7 @@ msgid "github.com/owner/repo  ·  rad:z…  ·  app.radicle.xyz/nodes/…"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Link a repository, or a folder in one, that holds a catalog.json or a mod.toml."
+msgid "Link a GitHub, GTAHub or Radicle folder that holds a catalog.json or a mod.toml, or a catalog.json on any website."
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
@@ -4058,11 +4070,11 @@ msgid "Waiting for the next refresh can delay input and limit FPS."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Times each frame to show your latest input sooner."
+msgid "Shows your input sooner and can make motion smoother."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "GPU Wait can lower FPS and needs frame latency set to 1."
+msgid "The effect on FPS depends on your PC and the scene. Most options need Frame Latency 1."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -4482,7 +4494,7 @@ msgid "Minimal cuts GPU work by skipping ray-traced lighting and shadows."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Shows objects outside the camera view in wet roads, windows and car paint."
+msgid "Shows objects outside the camera view in wet roads, windows and car paint. Off, floors indoors reflect the sky."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -5405,6 +5417,18 @@ msgstr ""
 msgid "Auto can speed up selected effects and On tries all compatible shaders."
 msgstr ""
 
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "No visible difference in our test pictures."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/pictures.rs
+msgid "Captured on RTX 50 series (NVK), 2560x1440"
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/pictures.rs
+msgid "Captured on Radeon RX 9070 XT (RADV), 2560x1440"
+msgstr ""
+
 #: apps/pengvin/src/graphics_ui/suggested.rs
 msgid "Suggested for {card}: {value}."
 msgstr ""
@@ -5487,6 +5511,10 @@ msgstr ""
 
 #: apps/pengvin/src/graphics_ui.rs
 msgid "Crashed the title in a 4K test on its own."
+msgstr ""
+
+#: apps/pengvin/src/gui/benchmark.rs
+msgid "{fps} FPS limit"
 msgstr ""
 
 #: apps/pengvin/src/gui/benchmark.rs
@@ -7727,10 +7755,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Title files missing"
-msgstr ""
-
-#: apps/pengvin/src/gui/mod.rs
-msgid "Vulkan driver unavailable"
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
@@ -10242,6 +10266,10 @@ msgid "Lowest free VRAM"
 msgstr ""
 
 #: apps/pengvin/src/light/report.rs
+msgid "CPU clock"
+msgstr ""
+
+#: apps/pengvin/src/light/report.rs
 msgid "GPU clock"
 msgstr ""
 
@@ -10482,7 +10510,7 @@ msgid "Async Compute"
 msgstr ""
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Turn this off to run compute and graphics work in sequence."
+msgid "Turn this off to run compute and graphics work in sequence. It stays on when an RTX 30 or 40 card can use DLSS Frame Generation."
 msgstr ""
 
 #: apps/pengvin/src/settings/experiments.rs
@@ -10866,10 +10894,6 @@ msgid "Spaces generated frames across display refreshes."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Frame Rate Limit"
-msgstr ""
-
-#: apps/pengvin/src/settings.rs
 msgid "Caps gameplay FPS while pause, map and settings menus use the display refresh rate."
 msgstr ""
 
@@ -10886,7 +10910,7 @@ msgid "Low Latency"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "GPU Wait can reduce input lag at the cost of frame rate."
+msgid "Reduces input lag. Try which option feels best on your PC."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -12514,6 +12538,14 @@ msgid "Benchmark Allow FG"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Keep the Frame Rate Limit on during the launcher's benchmark."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Benchmark Frame Limit"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "map_data only"
 msgstr ""
 
@@ -12839,6 +12871,10 @@ msgstr ""
 
 #: apps/pengvin/src/setup/tool.rs
 msgid "Run PengVIn in a Distrobox (install.sh sets one up)."
+msgstr ""
+
+#: apps/pengvin/src/setup/tool.rs
+msgid "NVIDIA cards need PengVIn's nvk package."
 msgstr ""
 
 #: apps/pengvin/src/setup/tool.rs

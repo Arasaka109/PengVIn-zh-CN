@@ -50,6 +50,8 @@ pub enum SourceKind {
     Radicle,
     GitHub,
     GtaHub,
+    /// A catalog file on a website. Only added sources come from one.
+    Web,
 }
 
 impl SourceKind {
@@ -58,6 +60,7 @@ impl SourceKind {
             Self::Radicle => "Radicle",
             Self::GitHub => "GitHub (dev)",
             Self::GtaHub => "GTAHub",
+            Self::Web => "Website",
         }
     }
 }
@@ -421,6 +424,12 @@ impl CatalogMod {
         for dep in &item.requires {
             ensure!(is_safe_segment(dep), "invalid dependency id {:?} in {}", dep, item.id);
         }
+        ensure!(
+            item.abi.is_empty() || pengvin_runtime::mods::abi_version(&item.abi).is_some(),
+            "invalid mod interface {:?} for {}",
+            item.abi,
+            item.id
+        );
         if let Some(prebuilt) = &item.prebuilt {
             validate_prebuilt(&item.id, prebuilt)?;
         }
@@ -603,6 +612,7 @@ impl CatalogSnapshot {
 fn builtin_label(source: SourceKind) -> String {
     match source {
         SourceKind::GitHub => "GitHub".to_owned(),
+        SourceKind::Web => source.label().to_owned(),
         SourceKind::Radicle => format!("PengVIn catalog · rad:{RADICLE_RID}"),
         SourceKind::GtaHub => format!("PengVIn catalog · {}/{GTAHUB_REPOSITORY}", sources::GTAHUB_HOST),
     }
@@ -826,7 +836,9 @@ fn declared(package: &Path, key: &str) -> Option<String> {
 pub fn status_of(item: &CatalogMod, mods_root: &Path) -> ModStatus {
     let folder = mods_root.join(&item.id);
     // The library the one there came with: another version's may have another name.
-    let library = declared(&folder, "library").unwrap_or_else(|| item.library.clone());
+    let library = declared(&folder, "library")
+        .filter(|name| is_safe_segment(name))
+        .unwrap_or_else(|| item.library.clone());
     if !folder.join("mod.toml").is_file() || !folder.join(library).is_file() {
         return ModStatus::NotInstalled;
     }
@@ -1013,7 +1025,7 @@ pub fn dependents_of_cached(
 
 pub fn fetch_catalog(source: SourceKind) -> Result<CatalogSnapshot> {
     match source {
-        SourceKind::GitHub => bail!("GitHub has no built-in catalog."),
+        SourceKind::GitHub | SourceKind::Web => bail!("{} has no built-in catalog.", source.label()),
         SourceKind::Radicle => fetch_catalog_radicle(),
         SourceKind::GtaHub => fetch_catalog_gtahub(),
     }
@@ -1270,6 +1282,19 @@ fn curl_download_public(
     cancel: &AtomicBool,
     on_progress: &mut impl FnMut(String, Option<f32>),
 ) -> Result<()> {
+    curl_download(url, dest, max_bytes, expected_size, &[], cancel, on_progress)
+}
+
+/// [`curl_download_public`] with the `extra` curl options.
+fn curl_download(
+    url: &str,
+    dest: &Path,
+    max_bytes: u64,
+    expected_size: u64,
+    extra: &[&str],
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(String, Option<f32>),
+) -> Result<()> {
     ensure!(url.starts_with("https://"), "download URL must use HTTPS");
     if cancel.load(Ordering::Relaxed) {
         return Err(anyhow::Error::new(Cancelled));
@@ -1291,8 +1316,9 @@ fn curl_download_public(
         &max_bytes.to_string(),
         "--user-agent",
         "PengVIn",
-        "-o",
     ])
+    .args(extra)
+    .arg("-o")
     .arg(dest)
     .arg(url)
     .process_group(0)
@@ -1988,7 +2014,7 @@ fn sync_source(
                 )
                 .context("fetching mods from GTAHub")?;
             }
-            SourceKind::GitHub => bail!("GitHub has no built-in catalog."),
+            SourceKind::GitHub | SourceKind::Web => bail!("{} has no built-in catalog.", source.label()),
             SourceKind::Radicle => {
                 let delegate_ref = format!("refs/namespaces/{RADICLE_DELEGATE}/refs/heads/{MODS_BRANCH}");
                 let branch_ref = format!("refs/heads/{MODS_BRANCH}");
@@ -2770,11 +2796,28 @@ fn find_extracted_root(extracted: &Path, item: &CatalogMod) -> Result<PathBuf> {
     {
         return Ok(only.path());
     }
-    bail!(
-        "prebuilt archive for {} does not contain {}",
-        item.name,
-        item.library
-    )
+    // Deeper, or beside other folders, as in a release for several ports: the one folder with the library.
+    let mut found = Vec::new();
+    folders_holding(extracted, &item.library, &mut found)?;
+    ensure!(found.len() < 2, "prebuilt archive for {} has {} in more than one folder", item.name, item.library);
+    found
+        .pop()
+        .with_context(|| format!("prebuilt archive for {} does not contain {}", item.name, item.library))
+}
+
+/// Adds to `found` every folder in `dir`, itself included, that holds a file named `name`. `dir` has no
+/// symlinks ([`ensure_no_symlinks_or_specials`]).
+fn folders_holding(dir: &Path, name: &str, found: &mut Vec<PathBuf>) -> Result<()> {
+    if dir.join(name).is_file() {
+        found.push(dir.to_path_buf());
+    }
+    for entry in fs::read_dir(dir).with_context(|| dir.display().to_string())? {
+        let entry = entry?;
+        if entry.file_type()?.is_dir() {
+            folders_holding(&entry.path(), name, found)?;
+        }
+    }
+    Ok(())
 }
 
 /// Returns true for source/build entries that should NOT be copied into the runtime mod package.

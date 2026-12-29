@@ -374,6 +374,7 @@ impl Executor {
     ) -> Result<Self> {
         storage::folder(&storage::cache())?;
         let hw = crate::hardware::detect(profile.gpu, profile.mesa)?;
+        ensure!(hw.nvk_rm() == profile.nvk_rm, "The selected card's kernel driver changed");
         let device = format!("{:?}:{}:{}", hw.vendor, hw.device, hw.driver);
         Ok(Self {
             device,
@@ -467,7 +468,7 @@ impl Executor {
         let content = &builds[which].content;
         let delta = &input.deltas[which];
         let folder = self.folder();
-        storage::folder(&folder)?;
+        storage::folder(&folder).context(SourceIssue("Could not create the build cache"))?;
         let cached = folder.join(content);
         *failure = Some(Failure::Build);
         let driver = input.experiment.settings.mesa.as_ref();
@@ -628,6 +629,9 @@ impl Executor {
             }
             Err(error) => {
                 exit_code = error.downcast_ref::<std::process::ExitStatus>().and_then(|s| s.code());
+                if last.is_none() && matches!(result.failure, Some(Failure::Source)) {
+                    last = Some((Stage::Downloading, 1));
+                }
                 issue = crate::evidence::route_reason(&error.to_string());
                 if last.is_some_and(|(stage, _)| stage.is_build()) {
                     if let Ok(failure) = error.downcast::<crate::compiler::Failed>() {
@@ -673,7 +677,7 @@ impl Executor {
         cancel: &mut watch::Receiver<bool>,
     ) -> Result<()> {
         let exp = input.experiment;
-        exp.validate()?;
+        exp.validate().context(SourceIssue("The experiment plan is invalid"))?;
         let snapshots = exp.plan.builds();
         ensure!(
             snapshots.len() == input.deltas.len()
@@ -681,14 +685,17 @@ impl Executor {
                     .iter()
                     .zip(input.deltas)
                     .all(|(s, d)| s.deltas.contains(d)),
-            "source offer did not match"
+            "The source changes do not match the experiment plan"
         );
         let root = storage::cache();
-        storage::folder(&storage::state())?;
-        let _gpu = storage::lock(&storage::state().join("run.lock"))?
-            .context("the title is already running")?;
-        let _active = storage::lock(&root.join("execute.lock"))?
-            .context("an experiment is already running")?;
+        let state = storage::state();
+        storage::folder(&state).context(SourceIssue("Could not create the experiment state folder"))?;
+        let _gpu = storage::lock(&state.join("run.lock"))
+            .context(SourceIssue("Could not lock the title for the experiment"))?
+            .context("The title is already running")?;
+        let _active = storage::lock(&root.join("execute.lock"))
+            .context(SourceIssue("Could not lock the experiment cache"))?
+            .context("Another experiment is already running")?;
         let resume = match &self.checkpoint {
             Some(c) => match c.restore(exp, result) {
                 Ok(n) => n,
@@ -724,7 +731,7 @@ impl Executor {
         } else {
             None
         };
-        let view = tempfile::tempdir_in(root)?;
+        let view = tempfile::tempdir_in(root).context(SourceIssue("Could not create a temporary experiment folder"))?;
         let view = view.path();
         result.failure = Some(Failure::Build);
         let mut times = crate::cache::Times::read(&self.hardware);

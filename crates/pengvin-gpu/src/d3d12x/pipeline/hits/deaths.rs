@@ -56,6 +56,7 @@ impl Deaths {
 
 struct Session {
     file: File,
+    once: BTreeSet<u64>,
     twice: BTreeSet<u64>,
 }
 
@@ -68,7 +69,7 @@ fn session() -> Option<&'static Session> {
         let path = object_store::shaders_dir().join(FILE);
         let deaths = Deaths::of(&fs::read_to_string(&path).unwrap_or_default(), &stamp);
         match deaths.begin(&path, &stamp) {
-            Ok(file) => Some(Session { file, twice: deaths.twice }),
+            Ok(file) => Some(Session { file, once: deaths.once, twice: deaths.twice }),
             Err(why) => {
                 tracing::warn!(%why, "a death while ray hits are joined will not be remembered");
                 None
@@ -90,6 +91,11 @@ fn short(key: &Key) -> u64 {
 
 fn words<'a>(keys: impl IntoIterator<Item = &'a u64>) -> String {
     keys.into_iter().map(|key| format!(" {key:016x}")).collect()
+}
+
+/// Whether the last recorded session died while it read or joined this program, and the one before did not.
+pub(super) fn once(key: &Key) -> bool {
+    session().is_some_and(|session| session.once.contains(&short(key)))
 }
 
 /// Whether the last two sessions both died while they read or joined this program.

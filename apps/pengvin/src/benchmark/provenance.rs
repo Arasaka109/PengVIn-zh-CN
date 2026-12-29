@@ -583,6 +583,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "dev.mod_menu" | "dev.asi" => Rule::Path,
         "dev.dlss_frame_generation_camera"
         | "dev.benchmark_allow_fg"
+        | "dev.benchmark_frame_limit"
         | "dev.fg_capture_on_measured"
         | "dev.upscaler_capture_on_measured" => Rule::Bool,
         "dev.fg_capture_frames"
@@ -875,11 +876,14 @@ fn driver_fact(
     if identity.contains(['/', '\\']) {
         return None;
     }
-    let identity = if identity.starts_with("library ") {
+    let mut identity = if identity.starts_with("library ") {
         format!("{} {identity}", driver.label(settings))
     } else {
         identity
     };
+    if driver.nvk_on_nvidia(settings, cards) {
+        identity = format!("{identity} on nvidia {}", driver::nvidia_module().unwrap_or_default());
+    }
     fact(Some(identity), secrets)
 }
 

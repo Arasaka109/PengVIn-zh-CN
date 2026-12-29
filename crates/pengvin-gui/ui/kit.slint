@@ -383,6 +383,8 @@ export component IconButton inherits Pressable {
 }
 
 export struct GraphicsImpact { visual: string, performance: string }
+// The value shown, the capture hardware and the picture.
+export struct GraphicsPicture { value: string, source: string, picture: image }
 
 // A single card outside the scroll views. An exit event from one button cannot hide the next.
 export global GraphicsHelp {
@@ -393,7 +395,50 @@ export global GraphicsHelp {
     in-out property <length> anchor-x;
     in-out property <length> anchor-y;
     in-out property <length> row-bottom;
-    public function dismiss() { root.active = 0; }
+
+    pure callback pictured(string) -> bool;
+    pure callback picture(string, string) -> GraphicsPicture;
+    // The setting whose control is under the pointer, its value, and the control's left edge and middle.
+    in-out property <string> preview-key;
+    in-out property <string> preview-title;
+    in-out property <string> preview-value;
+    in-out property <length> preview-x;
+    in-out property <length> preview-y;
+    public function dismiss() { root.active = 0; root.preview-key = ""; }
+}
+
+// The view with a setting's present value, beside its control. The next value's picture takes its place, which shows a
+// small difference better than two pictures side by side.
+export component PreviewCard inherits Rectangle {
+    in property <string> key;
+    in property <string> title;
+    in property <string> value;
+    in property <length> edge;
+    in property <length> middle;
+    property <GraphicsPicture> item: GraphicsHelp.picture(root.key, root.value);
+    // As wide as the room beside the control allows, and no taller than the window.
+    width: min(root.item.value != "" ? 960px : 320px, root.edge - Ink.space-3 - Ink.space-4, (Ink.window-height - 140px) * 16 / 9);
+    height: copy.preferred-height;
+    x: root.edge - Ink.space-3 - self.width;
+    y: clamp(root.middle - self.height / 2, Ink.space-4, Ink.window-height - self.height - Ink.space-4);
+    background: Ink.raised; border-color: Ink.line; border-width: 1px; border-radius: Ink.card-radius;
+    drop-shadow-offset-y: 6px; drop-shadow-blur: 24px; drop-shadow-color: #00000085;
+    copy := VerticalLayout {
+        padding: Ink.space-4; spacing: Ink.space-3;
+        HorizontalLayout {
+            spacing: Ink.space-3;
+            Text { text: Locale.t(root.title); color: Ink.text; font-size: Ink.body-size; font-weight: Ink.semibold; overflow: elide; horizontal-stretch: 1; }
+            Text { text: Locale.t(root.item.value != "" ? root.item.value : root.value); color: Ink.link; font-size: Ink.body-size; font-weight: Ink.semibold; }
+        }
+        if root.item.value != "": Rectangle {
+            height: (root.width - Ink.space-4 * 2) * 9 / 16; border-radius: Ink.control-radius; background: Ink.well; clip: true;
+            Image { width: 100%; height: 100%; source: root.item.picture; image-fit: cover; }
+        }
+        Text {
+            text: root.item.value != "" ? Locale.t(root.item.source) : Locale.t("No preview for this option.");
+            color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap;
+        }
+    }
 }
 
 export component ImpactButton inherits IconButton {
@@ -897,6 +942,9 @@ export component Select inherits Pressable {
     in property <[string]> model;
     in property <int> current-index: -1;
     in property <string> display-value: root.current-index >= 0 && root.current-index < root.model.length ? root.model[root.current-index] : "";
+    // The setting it changes, if the open list shows a preview of the choice it has reached.
+    in property <string> preview-key;
+    in property <string> preview-title;
     callback picked(int);
     property <int> popup-token: -1;
     property <bool> menu-open: Ink.active-popup != 0 && Ink.active-popup == root.popup-token;
@@ -1027,6 +1075,11 @@ export component Select inherits Pressable {
                     }
                 }
             }
+            if root.preview-key != "" && root.hot >= 0 && root.hot < root.model.length: PreviewCard {
+                key: root.preview-key; title: root.preview-title; value: root.model[root.hot];
+                edge: root.absolute-position.x; middle: root.absolute-position.y + root.height / 2;
+                opacity: root.shown;
+            }
             // The field's label and chevron, drawn outside the card's rounded clip: inside it they would be drawn on a
             // layer snapped to whole pixels and sit a hair off the field's own. A click on it folds the list back.
             Rectangle {
@@ -1054,7 +1107,8 @@ export component Slider inherits FocusScope {
     callback committed(float);
     property <bool> dragging;
     property <float> held;
-    property <float> shown: root.dragging ? root.held : root.value;
+    out property <bool> hovered: touch.has-hover || root.dragging;
+    out property <float> shown: root.dragging ? root.held : root.value;
     in property <int> decimals: root.step >= 1 ? 0 : root.step >= 0.1 ? 1 : 2;
     in property <length> value-width: 40px;
     property <length> knob-size: 18px;

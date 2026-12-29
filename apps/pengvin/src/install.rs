@@ -84,7 +84,15 @@ pub struct Installed {
     pub channel: Channel,
 }
 
+/// Nix updates its own builds, so they neither install a build nor hand over to one.
+fn not_by_nix() -> Result<(), Failure> {
+    if tool::by_nix() { Err(Failure::Requirement("Nix updates this build".into())) } else { Ok(()) }
+}
+
 pub fn installed() -> Option<Installed> {
+    if tool::by_nix() {
+        return None;
+    }
     let folder = std::fs::canonicalize(current()).ok()?;
     let exe = folder.join(EXE);
     let name = folder.file_name()?.to_str()?;
@@ -234,6 +242,7 @@ fn unique_temp_suffix() -> String {
 }
 
 pub fn install(args: &Args) -> Result<Installed, Failure> {
+    not_by_nix()?;
     let exe = std::env::current_exe().at("this program's own file")?;
     let mut input = File::open(&exe).at(exe.display())?;
     let mut hasher = blake3::Hasher::new();
@@ -667,6 +676,7 @@ pub fn update(
     restore: Option<&str>,
     clean_builds: bool,
 ) -> Result<Updated, Failure> {
+    not_by_nix()?;
     let previous = installed();
     reporter.note(if source.host == Host::Radicle { "update: syncing with Radicle" } else { "update: fetching from the chosen update host" });
     let mut command = installer("--update", channel, source)?;

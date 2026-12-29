@@ -143,6 +143,7 @@ impl Settings {
         let mut settings = if v.defaults {
             let mut defaults = Self::default();
             defaults.driver.vulkan = self.driver.vulkan.clone();
+            defaults.display.monitor = self.display.monitor.clone();
             defaults
         } else {
             self.clone()

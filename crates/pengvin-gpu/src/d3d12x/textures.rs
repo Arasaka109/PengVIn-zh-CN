@@ -7266,7 +7266,7 @@ mod defer_finer_tests {
             write_store().insert(e)
         };
         let claim = |mip| Claim { call: "a test's view", mip };
-        let resource = Made { texture: None, address: va, desc: desc(0) };
+        let resource = Made { texture: None, address: va, desc: desc(0), upload: false };
         assert!(ensure_reaching(&resource, 3, claim(3), false).is_some());
         {
             let store = read_store();

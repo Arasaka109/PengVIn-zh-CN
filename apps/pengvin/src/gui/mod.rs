@@ -4,6 +4,7 @@ mod captures;
 mod controls;
 mod benchmark;
 mod details;
+mod drivers;
 mod experiments;
 mod logs;
 mod mods;
@@ -205,6 +206,8 @@ struct State {
     photos: photos::Photos,
     /// Icons are being decoded: the list fills in as they arrive.
     icons_loading: bool,
+    /// Ignore batches decoded before a sync replaced files at the same paths.
+    icon_generation: u64,
     space: space::Space,
 }
 
@@ -320,13 +323,13 @@ fn pci_name(ids: &str, vendor: u32, device: u32) -> Option<String> {
 }
 
 /// Decodes achievement icons on a thread, a batch at a time, so the window opens at once and the icons fill in.
-fn load_icons(paths: Vec<String>) {
+fn load_icons(paths: Vec<(String, String)>, generation: u64) {
     std::thread::spawn(move || {
         for batch in paths.chunks(12) {
             let decoded: Vec<(String, Option<slint::SharedPixelBuffer<slint::Rgba8Pixel>>)> = batch
                 .iter()
-                .map(|path| {
-                    let pixels = image::open(path).ok().map(|img| {
+                .map(|(id, path)| {
+                    let pixels = pengvin_win32::achievements::load_icon(id, path).map(|img| {
                         let img = img.thumbnail(128, 128).into_rgba8();
                         slint::SharedPixelBuffer::clone_from_slice(img.as_raw(), img.width(), img.height())
                     });
@@ -334,6 +337,9 @@ fn load_icons(paths: Vec<String>) {
                 })
                 .collect();
             post(move |app| {
+                if app.state.borrow().icon_generation != generation {
+                    return;
+                }
                 app.state
                     .borrow_mut()
                     .achievement_icons
@@ -342,7 +348,10 @@ fn load_icons(paths: Vec<String>) {
             });
         }
         // Icons the list gained while these loaded start loading now.
-        post(|app| {
+        post(move |app| {
+            if app.state.borrow().icon_generation != generation {
+                return;
+            }
             app.state.borrow_mut().icons_loading = false;
             app.fill_achievements();
         });
@@ -665,6 +674,8 @@ impl App {
             app.set_checks(view::model(check_items));
             app.set_performance_history(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.run.performance_history));
             app.set_benchmark_frame_generation(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.dev.benchmark_allow_fg));
+            app.set_benchmark_frame_limit(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.dev.benchmark_frame_limit));
+            app.set_frame_limit(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.display.frame_interval != pengvin_game::frame_rate::Interval::Ms(0.)));
             app.set_frame_generation(snapshot.loaded.as_ref().is_ok_and(|l| l.resolved.settings.display.frame_generation != crate::settings::FrameGeneration::Off));
             pengvin_linux::input::icons::set(snapshot.loaded.as_ref().map_or(Default::default(), |l| {
                 l.resolved.settings.input.controller_icons.icons()
@@ -706,6 +717,7 @@ impl App {
             app.set_overrides(view::model(view::overrides(snapshot)));
             app.set_settings_place(s(view::settings_place(snapshot)));
             app.set_has_install(snapshot.installed.is_some());
+            app.set_by_nix(setup::tool::by_nix());
             app.set_has_shortcut(install::has_shortcut());
             app.set_installed(s(snapshot.installed.as_ref().map_or("", |installed| installed.commit.as_str())));
             app.set_on_unstable(snapshot.installed.as_ref().is_some_and(|installed| installed.channel == Channel::Unstable));
@@ -749,7 +761,6 @@ impl App {
             summary.unlocked as f32 / summary.total as f32
         };
         let app = self.app();
-        app.set_achievements_populated(pengvin_win32::achievements::is_catalog_populated());
         app.set_achievements_count(s(format!("{} / {}", summary.unlocked, summary.total)));
         let detail = worded(
             &self.ui,
@@ -826,15 +837,18 @@ impl App {
         app.set_unlocked_achievements(view::model(unlocked_rows));
         app.set_locked_achievements(view::model(locked_rows));
         app.set_hidden_achievements(view::model(hidden_rows));
-        let missing: Vec<String> = items
+        let generation = state.icon_generation;
+        let missing: Vec<_> = items
             .iter()
-            .filter_map(|a| a.icon.clone())
-            .filter(|path| !state.achievement_icons.contains_key(path))
+            .filter_map(|a| {
+                let path = a.icon.as_ref()?;
+                (!state.achievement_icons.contains_key(path)).then(|| (a.id.clone(), path.clone()))
+            })
             .collect();
         drop(state);
         if !missing.is_empty() && !self.state.borrow().icons_loading {
             self.state.borrow_mut().icons_loading = true;
-            load_icons(missing);
+            load_icons(missing, generation);
         }
     }
 
@@ -1276,7 +1290,8 @@ impl App {
             best_when: s(best_when),
         }));
         let runs = rows.into_iter().map(|row| BenchmarkRunItem {
-            preset: s(row.setup()),
+            preset: s(details::upscaler(&row.preset)),
+            kept: s(row.kept()),
             id: s(row.id),
             name: s(row.name),
             when: s(row.when),
@@ -1862,6 +1877,7 @@ impl App {
             Activity::Benchmarking(mode) => {
                 app.set_benchmark_status(s(en("Starting benchmark…")));
                 let allow_fg = app.get_benchmark_frame_generation();
+                let keep_limit = app.get_benchmark_frame_limit();
                 let tuning = match mode {
                     BenchmarkMode::Tuning { full, automatic } => {
                         Some(self.tuning_job(full, automatic))
@@ -1880,6 +1896,7 @@ impl App {
                             profile.as_deref(),
                             mode,
                             allow_fg,
+                            keep_limit,
                             &reporter,
                         )),
                     };
@@ -2019,7 +2036,7 @@ impl App {
                         let rebuild = loaded.and_then(|loaded| view::rebuild_refusal(loaded, kind, &message));
                         app.set_message(s(match kind {
                             "game" => en("Title files missing"),
-                            "driver" => loaded.and_then(view::driver_refusal).unwrap_or(en("Vulkan driver unavailable")),
+                            "driver" => loaded.and_then(view::driver_refusal).unwrap_or(message.lines().next().unwrap_or(&message)),
                             "requirement" => message.lines().next().unwrap_or(&message),
                             "build" => rebuild.as_deref().unwrap_or(en("Build failed")),
                             "fetch" => rebuild.as_deref().unwrap_or(en("Download failed")),
@@ -2900,6 +2917,8 @@ impl App {
         self.ui
             .global::<pengvin_gui::GraphicsHelp>()
             .on_lookup(|key| view::impact(key.as_str()));
+        self.ui.global::<pengvin_gui::GraphicsHelp>().on_pictured(|key| graphics_ui::pictures::has(key.as_str()));
+        self.ui.global::<pengvin_gui::GraphicsHelp>().on_picture(|key, value| view::picture(key.as_str(), value.as_str()));
         let me = self.clone();
         self.ui.global::<Ink>().on_popup_shown(move || {
             if !pengvin_gui::navigation::window_has_popup(me.ui.window()) {
@@ -3460,6 +3479,12 @@ impl App {
                     app.app().set_achievements_syncing(false);
                     match res {
                         Ok(_count) => {
+                            {
+                                let mut state = app.state.borrow_mut();
+                                state.icon_generation += 1;
+                                state.icons_loading = false;
+                                state.achievement_icons.clear();
+                            }
                             app.app().set_achievements_api_key(s(""));
                             app.app().set_achievements_populate_open(false);
                             app.app().set_achievements_sync_error(s(""));
@@ -4124,6 +4149,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
             achievement_icons: std::collections::HashMap::new(),
             photos: photos::Photos::default(),
             icons_loading: false,
+            icon_generation: 0,
             space: space::Space::default(),
             first_run: true,
             settings_reset: 0,
@@ -4229,6 +4255,7 @@ fn report_opened(resume: Option<pengvin_experiments::session::TimeLimit>) {
 
 fn opened(args: Args) -> Result<(), String> {
     let failed = |error: slint::PlatformError| error.to_string();
+    let mut left_out = Some(drivers::leave_nvidia_out());
     let surface = args.screenshot.as_ref().map(|_| pengvin_gui::Offscreen::new(1280, 800)).transpose().map_err(failed)?;
     // The window starts Vulkan too, and NVIDIA's library crashes when two threads load it at once.
     let adapters = args.screenshot.is_none().then(|| {
@@ -4288,6 +4315,7 @@ fn opened(args: Args) -> Result<(), String> {
     let report = args.report_opened;
     let notified = app.ui.window().set_rendering_notifier(move |state, api| {
         if matches!(state, slint::RenderingState::RenderingSetup) {
+            left_out.take();
             let renderer = renderer(api);
             tracing::info!(renderer, "launcher renderer");
             if ["llvmpipe", "softpipe"].iter().any(|name| renderer.contains(name)) {

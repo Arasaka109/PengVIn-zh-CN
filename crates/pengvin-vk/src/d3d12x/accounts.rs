@@ -868,7 +868,10 @@ pub fn tell(when: &str) {
         )
     });
     let driver_mb = |field: fn(&DriverMemory) -> u64| driver.as_ref().map_or(-1, |d| mb(field(d)) as i64);
-    told_pages(when);
+    // the module walks every mapping for these, and the card gets no new jobs meanwhile.
+    if when == crate::AT_DEVICE_LOSS {
+        told_pages(when);
+    }
     if pengvin_probe::wired() {
         use pengvin_probe::facts::{Owner, Place};
         let held = [

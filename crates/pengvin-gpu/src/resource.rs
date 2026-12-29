@@ -684,6 +684,7 @@ pub(crate) fn page_planner() -> Option<PagePlanner> {
 /// Allocation attributes: page size (bits 14-15: 2 MiB pages from 2 MiB up, else 64 KiB), alignment log2 (bits 24-28),
 /// memory type (bits 29-32: write-combined for GPU-only heaps, cacheable otherwise); the console runtime's own choice is unknown.
 const DEFAULT_HEAP: u32 = 1;
+const UPLOAD_HEAP: u32 = 2;
 
 const WRITTEN_BUFFER_KEPT: u64 = 64 << 20;
 
@@ -875,6 +876,8 @@ pub(crate) struct Made {
     pub(crate) texture: Option<TextureId>,
     pub(crate) address: u64,
     pub(crate) desc: ResourceDesc,
+    /// Its heap is an upload heap, which D3D12 lets only the processor write.
+    pub(crate) upload: bool,
 }
 
 pub(crate) fn made(this: This) -> Option<Made> {
@@ -888,6 +891,7 @@ pub(crate) fn made(this: This) -> Option<Made> {
         texture: r.texture,
         address: r.data() as u64,
         desc: r.desc,
+        upload: r.heap.kind == UPLOAD_HEAP,
     })
 }
 

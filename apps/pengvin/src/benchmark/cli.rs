@@ -65,6 +65,9 @@ pub(crate) struct Cli {
     /// Keep frame generation enabled during the benchmark (diagnostic run; records both base and shown/paced FPS).
     #[arg(long)]
     pub(crate) allow_fg: bool,
+    /// Keep the Frame Rate Limit on during the benchmark.
+    #[arg(long)]
+    pub(crate) keep_frame_limit: bool,
     /// Capture real FG inputs (color, depth, motion vectors, camera) to a `.pvfg` file during the measured segment for deterministic `fg-replay`.
     #[arg(long, value_name = "FILE")]
     capture_fg: Option<PathBuf>,
@@ -292,7 +295,10 @@ pub(super) fn launch(
     }
     if manual.is_none() || trial.is_some() {
         if cli.task.is_none() {
-            layer.display.frame_interval = Some(pengvin_game::frame_rate::Interval::Ms(0.));
+            layer.dev.benchmark_frame_limit = Some(cli.keep_frame_limit);
+            if !cli.keep_frame_limit {
+                layer.display.frame_interval = Some(pengvin_game::frame_rate::Interval::Ms(0.));
+            }
         }
         layer.title.mods = Some(None);
     }
@@ -883,8 +889,9 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
     }
     let cards = run::driver::gpus();
     let driver = run::driver::Driver::choose(settings, &cards);
-    if driver.nvk_on_nvidia(settings, &cards) {
-        anyhow::bail!(run::driver::NO_BENCHMARK_ON_NVIDIA);
+    let nvk_rm = driver.nvk_on_nvidia(settings, &cards);
+    if nvk_rm && let Some(problem) = driver.problem(settings) {
+        anyhow::bail!("{problem}");
     }
     let gpu = settings
         .driver
@@ -915,6 +922,7 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
     let mesa = driver.mesa(settings);
     Ok(pengvin_experiments::Profile {
         install_profile: pengvin_hle::modules::install_experiment_profile,
+        nvk_rm,
         gpu,
         mesa,
         builds_mesa: mesa != Some(Mesa::Nvk) || builds_nvk(driver.selected_gpu(settings, &cards)),
@@ -930,10 +938,12 @@ fn experiment_profile(config: Option<&Path>, profile: Option<&str>, card: Option
     })
 }
 #[cfg(feature = "launcher")]
-/// Whether NVK built here can run the title as an experiment needs it: with the patched Nouveau module.
+/// The selected NVIDIA module has already passed the driver's version and open-module checks.
 fn builds_nvk(gpu: Option<&run::driver::Gpu>) -> bool {
-    gpu.is_some_and(|gpu| matches!(run::nouveau::of(gpu), run::nouveau::Module::Patched | run::nouveau::Module::Older))
-        && crate::setup::mesa::missing(Mesa::Nvk).is_none()
+    gpu.is_some_and(|gpu| {
+        run::driver::kernel_driver(gpu).as_deref() == Some("nvidia")
+            || matches!(run::nouveau::of(gpu), run::nouveau::Module::Patched | run::nouveau::Module::Older)
+    }) && crate::setup::mesa::missing(Mesa::Nvk).is_none()
 }
 #[cfg(feature = "launcher")]
 fn experiment_blocker(settings: &Settings) -> Option<&'static str> {

@@ -49,8 +49,6 @@ pengvin_core::switch!(
 const LIGHT_PROGRAM: u32 = 0x845c_3237;
 /// Gives each pixel a ray or a rough reflection by chance, the more often a ray the glossier it is.
 const CHOICE: u32 = 0x426a_2d24;
-/// A frame word that takes the chance away. Even, as for Ray Regeneration.
-const HELD: u32 = 2;
 const JITTER_PHASES: i32 = 32;
 
 const RECENT: u32 = 4;
@@ -189,8 +187,9 @@ fn word() -> u32 {
 pub(crate) fn word_for(program: u32) -> u32 {
     match step(program) {
         Some(Step::Rays(Layer::Water)) if cleaned_by(Cleaner::Regeneration) => 0,
-        // Ray Regeneration makes dark patches on skin out of that chance, also where the title cleans its own reflections.
-        None if program == CHOICE && word() == 0 && rr::on() && rr::active(Part::Lighting) => HELD,
+        // By that chance the title also fades in the film of water on skin. Without it the film ends in a hard edge, with a
+        // dark line along it. Ray Reconstruction still takes it away.
+        None if program == CHOICE && !cleaned_by(Cleaner::Reconstruction) => 0,
         _ => word(),
     }
 }

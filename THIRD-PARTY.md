@@ -1,5 +1,11 @@
 # Third-party notices
 
+## Achievement artwork and text
+
+The supplied archive credits Asymm for the 55 icons, names and descriptions in
+`crates/pengvin-win32/assets/achievements/`. Permission to include them in
+PengVIn was given on Discord. The supplied files contained no license terms.
+
 ## ViceHook
 
 Parts of `crates/pengvin-loader/src/route/downtown.rs` follow ViceHook's

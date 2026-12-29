@@ -3,6 +3,7 @@
 //! the mod leaves them, and a new archive in the catalog is an update of its own.
 use std::collections::BTreeMap;
 use std::fs::{self, File};
+use std::io::Write;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
 
@@ -91,7 +92,14 @@ fn recorded(data: &Path) -> Record {
 
 fn record(data: &Path, placed: &Record) -> Result<()> {
     let path = data.join(RECORD);
-    fs::write(&path, serde_json::to_string_pretty(placed)?).with_context(|| path.display().to_string())
+    let write = || -> Result<()> {
+        // Replaced whole: half a record would forget which files came from a download.
+        let mut file = tempfile::NamedTempFile::new_in(data)?;
+        file.write_all(serde_json::to_string_pretty(placed)?.as_bytes())?;
+        file.persist(&path)?;
+        Ok(())
+    };
+    write().with_context(|| path.display().to_string())
 }
 
 /// The SHA-256 of `path` when it is a small file.

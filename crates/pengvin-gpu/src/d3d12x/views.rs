@@ -403,12 +403,7 @@ fn write_sampler_from_desc(parse: impl FnOnce(bool) -> SamplerDesc, handle: u64)
     let indexed =
         backend.is_some_and(|vk| matches!(vk.descriptors, descriptors::DescriptorBackend::Indexed(_)));
     let desc = parse(indexed);
-    let fallback = descriptors::encode_gfx10_ssharp(&desc);
-    let ssharp = match backend {
-        Some(vk) => vk.descriptors.sampler_slot(&desc, fallback).1,
-        None => fallback,
-    };
-    slot::write_slot16(handle, ssharp);
+    descriptors::world_samplers::write(handle, Some(&desc));
 }
 
 #[repr(C)]
@@ -675,7 +670,7 @@ fn write_placed_view(
     };
     match placed(&resource, &desc, uav) {
         Placed::Address(va, res, view) => {
-            let placed = resource::Made { address: va, desc: res, texture: None };
+            let placed = resource::Made { address: va, desc: res, texture: None, upload: false };
             write_resource_view(at, &placed, Some(&view), uav);
         }
         Placed::Handle(view) => {
@@ -720,7 +715,7 @@ pub(crate) extern "win64" fn create_dsv(
 pub(crate) extern "win64" fn create_sampler(_: This, desc: *const [u32; 13], handle: u64) {
     match read_words(desc) {
         Some(w) => write_sampler_from_desc(|_| parse_d3d12_sampler(&w), handle),
-        None => slot::write_slot16(handle, [0; 4]),
+        None => descriptors::world_samplers::write(handle, None),
     }
 }
 
@@ -787,7 +782,7 @@ mod plane_slice_tests {
 pub(crate) extern "win64" fn create_sampler_x(_: This, desc: *const [u32; 27], handle: u64) {
     match read_words(desc) {
         Some(w) => write_sampler_from_desc(|indexed| parse_sampler_x(&w, indexed), handle),
-        None => slot::write_slot16(handle, [0; 4]),
+        None => descriptors::world_samplers::write(handle, None),
     }
 }
 

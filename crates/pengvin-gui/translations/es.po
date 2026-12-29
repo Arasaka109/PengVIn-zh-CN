@@ -1457,6 +1457,14 @@ msgid "Frame generation is off in Settings."
 msgstr "La generación de fotogramas está desactivada en Ajustes."
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Keep the Frame Rate Limit on; average FPS can’t go above it."
+msgstr "Mantener el límite de FPS activado; los FPS medios no pueden superarlo."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Frame Rate Limit is off in Settings."
+msgstr "El límite de FPS está desactivado en Ajustes."
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "10 frames per scene"
 msgstr "10 fotogramas por escena"
 
@@ -1533,8 +1541,8 @@ msgid "Unlock"
 msgstr "Desbloquear"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Populate Data"
-msgstr "Cargar datos"
+msgid "Sync from OpenXBL"
+msgstr "Sincronizar desde OpenXBL"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Done"
@@ -2441,16 +2449,16 @@ msgid "Sources"
 msgstr "Fuentes"
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Add another catalog, or a single mod, by its GitHub, GTAHub or Radicle link."
-msgstr "Añade otro catálogo, o un mod suelto, con su enlace de GitHub, GTAHub o Radicle."
+msgid "Add another catalog, or a single mod, by its link."
+msgstr "Añade otro catálogo, o un mod suelto, con su enlace."
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Source link"
 msgstr "Enlace de la fuente"
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Link a repository, or a folder in one, that holds a catalog.json or a mod.toml."
-msgstr "Enlaza un repositorio, o una carpeta de uno, que tenga un catalog.json o un mod.toml."
+msgid "Link a GitHub, GTAHub or Radicle folder that holds a catalog.json or a mod.toml, or a catalog.json on any website."
+msgstr "Enlaza una carpeta de GitHub, GTAHub o Radicle que tenga un catalog.json o un mod.toml, o un catalog.json en cualquier sitio web."
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Fetching sources…"
@@ -3909,12 +3917,12 @@ msgid "Waiting for the next refresh can delay input and limit FPS."
 msgstr "Esperar al siguiente refresco puede retrasar los controles y limitar los FPS."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Times each frame to show your latest input sooner."
-msgstr "Calcula el momento de cada fotograma para mostrar antes tu última acción."
+msgid "Shows your input sooner and can make motion smoother."
+msgstr "Muestra antes tus acciones y puede dar un movimiento más fluido."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "GPU Wait can lower FPS and needs frame latency set to 1."
-msgstr "Espera de GPU puede bajar los FPS y necesita la latencia de fotogramas en 1."
+msgid "The effect on FPS depends on your PC and the scene. Most options need Frame Latency 1."
+msgstr "El efecto en los FPS depende de tu PC y de la escena. La mayoría de opciones necesita la latencia de fotogramas en 1."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Follows the latest mouse movement but can stretch the edges during fast turns."
@@ -5265,6 +5273,10 @@ msgid "Frame gen"
 msgstr "Gen. de fotogramas"
 
 #: apps/pengvin/src/gui/benchmark.rs
+msgid "{fps} FPS limit"
+msgstr "Límite de {fps} FPS"
+
+#: apps/pengvin/src/gui/benchmark.rs
 msgid "Stopped early"
 msgstr "Detenido antes de tiempo"
 
@@ -6535,10 +6547,6 @@ msgstr "Terminando…"
 #: apps/pengvin/src/gui/mod.rs
 msgid "Title files missing"
 msgstr "Faltan archivos del juego"
-
-#: apps/pengvin/src/gui/mod.rs
-msgid "Vulkan driver unavailable"
-msgstr "Driver de Vulkan no disponible"
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Build failed"
@@ -9093,8 +9101,8 @@ msgid "Recording Threads"
 msgstr "Hilos de grabación"
 
 #: apps/pengvin/src/settings/experiments.rs
-msgid "Turn this off to run compute and graphics work in sequence."
-msgstr "Desactívalo para hacer cómputo y gráficos en orden."
+msgid "Turn this off to run compute and graphics work in sequence. It stays on when an RTX 30 or 40 card can use DLSS Frame Generation."
+msgstr "Desactívalo para hacer cómputo y gráficos en orden. Se mantiene activo cuando una tarjeta RTX 30 o 40 puede usar la generación de fotogramas DLSS."
 
 #: apps/pengvin/src/settings/experiments.rs
 msgid "Async Compute"
@@ -9461,8 +9469,8 @@ msgid "Low Latency"
 msgstr "Baja latencia"
 
 #: apps/pengvin/src/settings.rs
-msgid "GPU Wait can reduce input lag at the cost of frame rate."
-msgstr "Espera de GPU reduce el retraso de los controles a costa de FPS."
+msgid "Reduces input lag. Try which option feels best on your PC."
+msgstr "Reduce el retraso de los controles. Prueba qué opción va mejor en tu PC."
 
 #: apps/pengvin/src/settings.rs
 msgid "Frame Warp"

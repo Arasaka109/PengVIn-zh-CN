@@ -1322,6 +1322,18 @@ pub fn impact(key: &str) -> pengvin_gui::GraphicsImpact {
         .unwrap_or_default()
 }
 
+/// The picture of a setting at `value`, which is written as the launcher shows it.
+pub fn picture(key: &str, value: &str) -> pengvin_gui::GraphicsPicture {
+    let Some(picture) = graphics_ui::pictures::at(key, value) else { return Default::default() };
+    let rgb = graphics_ui::pictures::decoded(picture).into_rgb8();
+    let pixels = pengvin_gui::slint::SharedPixelBuffer::clone_from_slice(rgb.as_raw(), rgb.width(), rgb.height());
+    pengvin_gui::GraphicsPicture {
+        value: s(picture.value),
+        source: s(picture.source),
+        picture: pengvin_gui::slint::Image::from_rgb8(pixels),
+    }
+}
+
 pub fn setting(entry: &Entry, section: &str, own: &Source) -> SettingItem {
     let text = if entry.key == shared::FRAME_INTERVAL {
         entry.value.as_ref().and_then(toml::Value::as_float).map(shared::fps).unwrap_or_default()

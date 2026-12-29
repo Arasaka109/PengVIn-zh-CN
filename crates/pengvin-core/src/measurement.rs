@@ -189,6 +189,8 @@ pub struct System {
     pub memory_stall_percent: Option<f64>,
     pub disk_read_bytes: Option<u64>,
     pub cpu_percent: Option<f32>,
+    /// Of the fastest core. Far below the CPU's lowest normal clock, the PC itself is holding it down.
+    pub cpu_mhz: Option<u64>,
     pub busiest_threads: Vec<(String, f32)>,
     pub stream_buffers_mib: Option<u64>,
     pub texture_used_mib: Option<u64>,

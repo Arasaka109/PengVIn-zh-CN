@@ -64,6 +64,7 @@ fn input(extent: Option<(u32, u32)>) -> FrameContext {
                 pengvin_hle::exit_sign::shown().map(|(held, left)| Notice::Exit(held, left)),
                 pengvin_win32::achievements::shown_toast().map(Notice::Toast),
             ],
+            preview: crate::pengvin_menu::preview::shown(),
         }),
         ..Default::default()
     };

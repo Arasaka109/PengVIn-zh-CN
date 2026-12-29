@@ -44,8 +44,8 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Waiting for the next refresh can delay input and limit FPS."),
         ),
         "display.frame_start" => (
-            en("Times each frame to show your latest input sooner."),
-            en("GPU Wait can lower FPS and needs frame latency set to 1."),
+            en("Shows your input sooner and can make motion smoother."),
+            en("The effect on FPS depends on your PC and the scene. Most options need Frame Latency 1."),
         ),
         "display.frame_warp" => (
             en("Follows the latest mouse movement but can stretch the edges during fast turns."),
@@ -266,7 +266,7 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Minimal cuts GPU work by skipping ray-traced lighting and shadows."),
         ),
         "display.ray_traced_reflections" => (
-            en("Shows objects outside the camera view in wet roads, windows and car paint."),
+            en("Shows objects outside the camera view in wet roads, windows and car paint. Off, floors indoors reflect the sky."),
             en("Wet streets can cost more GPU time when many surfaces reflect the scene."),
         ),
         "display.ray_traced_lighting" => (
@@ -757,8 +757,9 @@ pub fn lookup(key: &str) -> Option<Impact> {
         ),
         _ => return None,
     };
+    let unchanged = super::pictures::unchanged(key);
     Some(Impact {
-        visual,
+        visual: if unchanged { en("No visible difference in our test pictures.") } else { visual },
         performance,
     })
 }

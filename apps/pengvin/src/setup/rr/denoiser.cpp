@@ -53,7 +53,7 @@ struct Frame {
     VkImageView glare;
     u64 weight;
     // What bringing half size reflections to full size reads besides: the depth, and the title's own light. For indirect
-    // light the last is that in thin surfaces, if the title has it.
+    // light the last is what rough surfaces under a layer reflect, if the title has it.
     VkImageView sceneDepth, title;
     // How strong the look of real glass is, 0 for none, and from how many meters on what it shows gets all of it.
     float strength, meters;
@@ -135,7 +135,7 @@ struct Context {
     ffxContext context{};
     FfxApiDimensions2D full;
     Pipeline prepare, compose, mark, spread, list, pick, frost, haze, glazing, window, bare, paint;
-    Resource *depths[2]{}, *lights[2]{}, *pictures[2]{}, *depth{}, *motion{}, *normals{}, *albedo{}, *noisy{}, *filtered{}, *facings[2]{}, *squares{}, *lit{};
+    Resource *depths[2]{}, *lights[2]{}, *pictures[2]{}, *depth{}, *motion{}, *normals{}, *albedo{}, *noisy{}, *filtered{}, *facings[2]{}, *squares{}, *lit{}, *reflected[2]{};
     // The ray, depth, distance and light of one pixel of each four.
     Resource *picked[4]{};
     // What glass shows at an eighth of the size, and two to spread it with.
@@ -185,9 +185,10 @@ struct Context {
         compose.bindings.resize(diffuse ? 3 : shadows ? 4 : 5, {VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
         compose.bindings.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
         if (diffuse) {
-            for (auto type : {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE})
+            for (auto type : {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE})
                 compose.bindings.push_back({type});
             lit = image(57);
+            for (auto &last : reflected) last = device.allocate({3, 0, size.width, size.height, 1, 1, 10, 1, 0, 0, 4});
             for (auto &picture : pictures) picture = device.allocate({3, 0, full.width, full.height, 1, 1, 54, 1, 0, 0, 4});
         }
         if (sparse) {
@@ -256,7 +257,7 @@ struct Context {
             prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE});
             prepare.bindings.push_back({VK_DESCRIPTOR_TYPE_STORAGE_IMAGE});
             if (diffuse)
-                for (auto type : {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE}) prepare.bindings.push_back({type});
+                for (auto type : {VK_DESCRIPTOR_TYPE_STORAGE_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE, VK_DESCRIPTOR_TYPE_STORAGE_IMAGE}) prepare.bindings.push_back({type});
         }
         if (diffuse) {
             prepare.init(diffuse_spv, sizeof(diffuse_spv), 32, sizeof(Geometry));
@@ -607,7 +608,7 @@ struct Context {
         guides.images[at] = {nullptr, kept ? lights[!now]->view : frame.inputs[7], VK_IMAGE_LAYOUT_GENERAL};
         if (kept) guides.images[++at] = {nullptr, lights[now]->view, VK_IMAGE_LAYOUT_GENERAL};
         if (lit)
-            for (auto *r : {lit, filtered}) guides.images[++at] = {nullptr, r->view, VK_IMAGE_LAYOUT_GENERAL};
+            for (auto *r : {lit, filtered, reflected[!now], reflected[now]}) guides.images[++at] = {nullptr, r->view, VK_IMAGE_LAYOUT_GENERAL};
         if (device.sparse) {
             guides.images[++at] = {nullptr, frame.glare, VK_IMAGE_LAYOUT_GENERAL};
             for (u32 i = 0; i < 4; ++i) guides.images[++at] = {nullptr, commands.first->resources[i]->view, VK_IMAGE_LAYOUT_GENERAL};
@@ -654,6 +655,7 @@ struct Context {
             show(pictures[now]->view);
             show(frame.inputs[3]);
             show(lit->view);
+            show(reflected[now]->view);
         }
         if (device.sparse) {
             const bool kept = signal == Signal::Rays;

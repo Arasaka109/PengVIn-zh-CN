@@ -65,7 +65,7 @@ pub use saved_settings::{SavedSetting, SavedValue, save_setting, saved_settings}
 pub use input_ext::{PAD_MASK_LEFT_TRIGGER, PAD_MASK_RIGHT_TRIGGER};
 pub use last_load::{LastLoad, last_loads};
 pub use packages::{
-    DiscoveredMod, HookCollision, ModFile, ModStatus, PackagePlan, abi_refusal, data_dir,
+    DiscoveredMod, HookCollision, ModFile, ModStatus, PackagePlan, abi_refusal, abi_version, data_dir,
     discover as discover_packages, inventory, migrate_legacy_state,
     save_enabled_override, switch, switched_on,
 };

@@ -177,6 +177,7 @@ impl Preparation {
 }
 
 pub fn window() -> ExitCode {
+    let _left_out = super::drivers::leave_nvidia_out();
     let ui = match ShaderWindow::new() {
         Ok(ui) => ui,
         Err(error) => {

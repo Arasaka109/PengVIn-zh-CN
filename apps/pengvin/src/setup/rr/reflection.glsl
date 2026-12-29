@@ -34,6 +34,19 @@ const float LONGEST = 16.0;
 #include "drops.glsl"
 #endif
 
+// What `before` keeps in its alpha: for how many frames the light was averaged. Where few rays or none are near, the depth
+// too, which the filter lacks there: the whole is below zero then, with the frames in the last four bits.
+float noted(float z, float frames) {
+    return -unpackHalf2x16(packHalf2x16(vec2(min(z, 65504.0), 0.0)) & 0xfff0u | uint(frames) - 1u).x;
+}
+
+// The frames, and the depth: that of the filter for its own light.
+vec2 kept(float a, float z) {
+    if (a >= 0.0) return vec2(a, z);
+    uint bits = packHalf2x16(vec2(-a, 0.0));
+    return vec2(float(bits & 15u) + 1.0, unpackHalf2x16(bits & 0xfff0u | 8u).x);
+}
+
 // The filter drifts where a few rays carry most of the light, so its output is averaged for as long as that moves the
 // picture by no more than a few pixels.
 vec3 steadied(ivec2 p, vec3 now, float k) {
@@ -54,11 +67,11 @@ vec3 steadied(ivec2 p, vec3 now, float k) {
     }
     [[unroll]] for (int i = 0; i < 4; ++i) {
         ivec2 offset = ivec2(i & 1, i >> 1);
-        vec4 old = olds[i];
+        vec2 old = kept(olds[i].a, depths[i]);
         vec2 share = mix(1.0 - f, f, vec2(offset));
         float weight = share.x * share.y;
-        if (!inside(corner + offset, size) || old.a <= 0.0 || abs(depths[i] - z) > 0.02 * z) continue;
-        sum += vec4(holdDown(old.rgb, k), old.a) * weight;
+        if (!inside(corner + offset, size) || old.x <= 0.0 || !(abs(old.y - z) <= 0.02 * z)) continue;
+        sum += vec4(holdDown(olds[i].rgb, k), old.x) * weight;
         total += weight;
     }
     float frames = 1.0;
@@ -72,6 +85,44 @@ vec3 steadied(ivec2 p, vec3 now, float k) {
     imageStore(after, p, vec4(min(now, vec3(65504.0)), frames));
     return now;
 }
+
+#ifndef GLASS
+// The title's own light, where few rays or none are near for the filter: the title draws lots for it in every pixel and
+// every frame, and polished metal shows that.
+vec3 averaged(ivec2 p, vec3 now) {
+    ivec2 size = textureSize(before, 0);
+    vec4 moved = texelFetch(motionVectors, p, 0);
+    float z = max(texelFetch(depth, p, 0).x, moved.w), then = z + moved.z;
+    if (!(z > 0.0 && then > 0.0) || any(isnan(moved)) || any(isinf(moved))) return now;
+    moved.xy *= vec2(size);
+    vec2 at = vec2(p) + moved.xy;
+    ivec2 corner = ivec2(floor(at));
+    vec2 f = at - vec2(corner);
+    vec4 olds[4], sum = vec4(0.0);
+    float depths[4], total = 0.0, frames = 1.0;
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        ivec2 q = corner + ivec2(i & 1, i >> 1);
+        olds[i] = texelFetch(before, q, 0);
+        depths[i] = texelFetch(previousDepth, q, 0).x;
+    }
+    [[unroll]] for (int i = 0; i < 4; ++i) {
+        ivec2 offset = ivec2(i & 1, i >> 1);
+        vec2 share = mix(1.0 - f, f, vec2(offset));
+        float weight = share.x * share.y;
+        vec2 old = kept(olds[i].a, depths[i]);
+        if (!inside(corner + offset, size) || old.x <= 0.0 || !(abs(old.y - then) <= 0.02 * then)) continue;
+        sum += vec4(olds[i].rgb, old.x) * weight;
+        total += weight;
+    }
+    if (total > 0.01) {
+        sum /= total;
+        frames = min(sum.a + 1.0, clamp(SLIDE / max(length(moved.xy), 1e-3), 1.0, LONGEST));
+        now = mix(sum.rgb, now, 1.0 / frames);
+    }
+    imageStore(after, p, vec4(min(now, vec3(65504.0)), noted(z, frames)));
+    return now;
+}
+#endif
 
 // A mirror keeps its own rays, which the filter would blur. A few glossy pixels of a rougher surface do not: beside what
 // the filter gives their surroundings, one bright ray is a white spot.
@@ -106,8 +157,15 @@ void main() {
         color = texelFetch(light, p, 0).rgb;
         float share = closed(textureSize(rays, 0), 1u) ? 0.0 : smoothstep(0.0, ENOUGH, tracedAround(p, texelFetch(depth, p, 0).x, ENOUGH));
         vec3 cleaned = texelFetch(filtered, p, 0).rgb;
-        if (share > 0.0 && texelFetch(depth, p, 0).x > 0.0 && all(greaterThanEqual(cleaned, vec3(0.0))) && !any(isinf(cleaned)))
-            color = mix(color, steadied(p, cleaned, k) * scale, share);
+        if (!(texelFetch(depth, p, 0).x > 0.0 && all(greaterThanEqual(cleaned, vec3(0.0))) && !any(isinf(cleaned)))) share = 0.0;
+#ifndef GLASS
+        // With few rays near, the title's own light still shows: both are averaged together.
+        if (share < 1.0 && !any(isnan(color)) && !any(isinf(color))) {
+            color = max(color, vec3(0.0)) / scale;
+            color = averaged(p, share > 0.0 ? mix(color, letGo(cleaned, k), share) : color) * scale;
+        } else
+#endif
+        if (share > 0.0) color = mix(color, steadied(p, cleaned, k) * scale, share);
     } else if (ray != NONE && (ray & UNTRACED) == 0u) {
         bool cleaned = texelFetch(depth, p, 0).x > 0.0;
         vec3 raw = texelFetch(light, p, 0).rgb;

@@ -610,6 +610,9 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     unsafe { plan.patches.recording.install(verified, base, size) }.map_err(anyhow::Error::msg)?;
     let dev = &settings.dev;
     let decided = crate::settings::decided();
+    if decided.queues_in_turns {
+        tracing::info!("graphics and compute take turns: without it, an RTX 30 or 40 card can be lost while DLSS Frame Generation runs");
+    }
     pengvin_hle::modules::dstorage::on_file_fault(|file, fault| {
         if let Some(channel) = crate::CHANNEL.get() {
             channel.send(&crate::run::channel::Message::FileFault { file: file.to_owned(), fault });
@@ -752,6 +755,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     let ultrawide = applied.ultrawide();
     let applied_output = applied.size;
     unsafe { pengvin_game::resolution::apply_even_render_size(base, size, applied_output) };
+    unsafe { pengvin_game::resolution::apply_reset_order(base, size) };
     let prepare_fsr = shared || (!xess && pengvin_hle::modules::fidelityfx::serving());
     let selected = unsafe { resolution::apply_upscaler(base, size, fsr4, display.upscaler, prepare_fsr) };
     let fsr4_applied = selected && fsr4.is_some();

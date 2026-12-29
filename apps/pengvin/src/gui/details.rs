@@ -3,7 +3,9 @@
 
 use pengvin_core::bench_stats::{self, Segment};
 use pengvin_core::measurement::rush_hour::Failure;
+use pengvin_game::frame_rate::Interval;
 use pengvin_gui::locale::en;
+use serde::Deserialize;
 use serde_json::Value;
 use std::path::Path;
 
@@ -355,6 +357,12 @@ pub(super) fn upscaler(value: &str) -> String {
     format!("{} {}", said(family, &[]), said(quality, &[]))
 }
 
+/// The Frame Rate Limit of a launcher run that `kept` it on.
+pub(super) fn kept_limit(kept: &Value, limit: &Value) -> Option<Interval> {
+    let limit = Interval::deserialize(limit).ok()?;
+    (kept == true && limit != Interval::Ms(0.)).then_some(limit)
+}
+
 fn settings(export: &Value) -> Vec<Fact> {
     let provenance = &export["evidence"]["provenance"];
     let extent = |key: &str| {
@@ -386,6 +394,10 @@ fn settings(export: &Value) -> Vec<Fact> {
                 .unwrap_or_else(not_recorded),
         },
     ];
+    let ran = &export["evidence"]["launch_snapshot"]["settings"];
+    if let Some(limit) = kept_limit(&ran["dev.benchmark_frame_limit"]["value"], &ran["display.frame_interval"]["value"]) {
+        facts.push(Fact { label: en("Frame Rate Limit"), value: said(&crate::pengvin_menu::shared::rate_name(limit), &[]) });
+    }
     let menu = &export["evidence"]["launch_snapshot"]["menu"]["enabled"];
     if let Some(fov) = menu["fov_scale"].as_f64() {
         facts.push(Fact { label: en("Field of view"), value: format!("{:.0}%", fov * 100.0) });

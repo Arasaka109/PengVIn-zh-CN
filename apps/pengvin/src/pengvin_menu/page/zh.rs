@@ -42,6 +42,7 @@ fn line(s: &str) -> String {
             "可以横置手机、创建应用文件夹、设置壁纸，并在步行使用手机时环顾四周。".into()
         }
         "Changes apply on the next launch." => "更改将在下次启动时生效。".into(),
+        "Change the setting to see the difference here." => "更改此设置即可在此查看差异。".into(),
         "Third-Person FOV on Foot" => "步行第三人称视野".into(),
         "Third-Person FOV in Vehicles" => "载具第三人称视野".into(),
         "First-Person FOV on Foot" => "步行第一人称视野".into(),
@@ -166,8 +167,8 @@ fn line(s: &str) -> String {
         "Fullscreen or windowed." => "选择全屏或窗口模式。".into(),
         "GAME" => "游戏".into(),
         "GENERAL" => "常规".into(),
-        "GPU Wait can reduce input lag at the cost of frame rate." => {
-            "GPU 等待可降低输入延迟，但可能略微影响帧率。".into()
+        "Reduces input lag. Try which option feels best on your PC." => {
+            "降低输入延迟。试试哪个选项最适合你的电脑。".into()
         }
         "GRAPHICS" => "画质".into(),
         "ADVANCED GRAPHICS" => "高级画质".into(),

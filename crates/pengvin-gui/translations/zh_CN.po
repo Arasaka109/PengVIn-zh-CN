@@ -1442,6 +1442,14 @@ msgid "Frame generation is off in Settings."
 msgstr "设置中已关闭帧生成。"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Keep the Frame Rate Limit on; average FPS can’t go above it."
+msgstr "保持帧率上限开启，平均帧率不会超过该上限。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Frame Rate Limit is off in Settings."
+msgstr "设置中已关闭帧率上限。"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "10 frames per scene"
 msgstr "每个场景 10 帧"
 
@@ -1518,8 +1526,8 @@ msgid "Unlock"
 msgstr "解锁"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Populate Data"
-msgstr "获取数据"
+msgid "Sync from OpenXBL"
+msgstr "从 OpenXBL 同步"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Done"
@@ -2422,16 +2430,16 @@ msgid "Sources"
 msgstr "源"
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Add another catalog, or a single mod, by its GitHub, GTAHub or Radicle link."
-msgstr "通过 GitHub、GTAHub 或 Radicle 链接添加其他目录或单个模组。"
+msgid "Add another catalog, or a single mod, by its link."
+msgstr "通过链接添加其他目录或单个模组。"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Source link"
 msgstr "源链接"
 
 #: crates/pengvin-gui/ui/mods.slint
-msgid "Link a repository, or a folder in one, that holds a catalog.json or a mod.toml."
-msgstr "链接包含 catalog.json 或 mod.toml 的仓库或子目录。"
+msgid "Link a GitHub, GTAHub or Radicle folder that holds a catalog.json or a mod.toml, or a catalog.json on any website."
+msgstr "链接包含 catalog.json 或 mod.toml 的 GitHub、GTAHub 或 Radicle 目录，或任意网站上的 catalog.json。"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Fetching sources…"
@@ -3882,12 +3890,12 @@ msgid "Waiting for the next refresh can delay input and limit FPS."
 msgstr "等待下一次刷新可能会增加输入延迟并限制帧率。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Times each frame to show your latest input sooner."
-msgstr "为每一帧安排时机，让你的最新输入更快显示。"
+msgid "Shows your input sooner and can make motion smoother."
+msgstr "让你的输入更快显示，并可使画面更流畅。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "GPU Wait can lower FPS and needs frame latency set to 1."
-msgstr "GPU Wait 可能降低帧率，并需要将帧延迟设为 1。"
+msgid "The effect on FPS depends on your PC and the scene. Most options need Frame Latency 1."
+msgstr "对帧率的影响取决于电脑和场景。大多数选项需要将帧延迟设为 1。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Follows the latest mouse movement but can stretch the edges during fast turns."
@@ -5186,6 +5194,10 @@ msgid "Frame gen"
 msgstr "帧生成"
 
 #: apps/pengvin/src/gui/benchmark.rs
+msgid "{fps} FPS limit"
+msgstr "{fps} FPS 上限"
+
+#: apps/pengvin/src/gui/benchmark.rs
 msgid "Stopped early"
 msgstr "提前停止"
 
@@ -6440,10 +6452,6 @@ msgstr "正在完成…"
 #: apps/pengvin/src/gui/mod.rs
 msgid "Title files missing"
 msgstr "游戏文件缺失"
-
-#: apps/pengvin/src/gui/mod.rs
-msgid "Vulkan driver unavailable"
-msgstr "Vulkan 驱动不可用"
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Build failed"
@@ -9330,8 +9338,8 @@ msgid "Low Latency"
 msgstr "低延迟模式"
 
 #: apps/pengvin/src/settings.rs
-msgid "GPU Wait can reduce input lag at the cost of frame rate."
-msgstr "GPU 等待可降低输入延迟，但可能略微影响帧率。"
+msgid "Reduces input lag. Try which option feels best on your PC."
+msgstr "降低输入延迟。试试哪个选项最适合你的电脑。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Frame Warp"
@@ -12311,7 +12319,6 @@ msgstr "独立存档"
 msgid "Memory reserved for other applications while shaders compile before the title starts, as for a benchmark or an experiment, e.g. 2G."
 msgstr "游戏启动前编译着色器时（如基准测试或实验）为其他应用保留的内存，例如 2G。"
 
-
 #: crates/pengvin-gui/ui/app.slint
 msgid "Set to Auto"
 msgstr "设为自动"
@@ -12462,14 +12469,6 @@ msgstr "例如 community-4k"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Off keeps your current saves."
 msgstr "关闭时沿用当前存档。"
-
-#: crates/pengvin-gui/ui/experiments.slint
-msgid "Selected PCs only"
-msgstr "仅限选定的电脑"
-
-#: crates/pengvin-gui/ui/experiments.slint
-msgid "Check and run"
-msgstr "检查并运行"
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Sort order"
@@ -13929,10 +13928,6 @@ msgid ""
 "The Opus encoder could not start for DualSense Bluetooth audio and haptics."
 msgstr "用于 DualSense 蓝牙音频和触觉反馈的 Opus 编码器无法启动。"
 
-#: apps/pengvin/src/settings/experiments.rs
-msgid "Turn this off to run compute and graphics work in sequence."
-msgstr "关闭此项可按顺序执行计算和图形工作。"
-
 #: apps/pengvin/src/settings.rs
 msgid ""
 "Steady rain everywhere in wet weather outside missions. Off, the title "
@@ -14173,7 +14168,6 @@ msgstr "实验功能：NVK 运行在 NVIDIA 内核驱动上。目前比在 Nouve
 msgid "NVK on NVIDIA’s Kernel Driver"
 msgstr "NVK（NVIDIA 内核驱动）"
 
-
 #: crates/pengvin-gui/ui/app.slint
 msgid "Get DLSS from NVIDIA?"
 msgstr "从 NVIDIA 下载 DLSS？"
@@ -14281,3 +14275,47 @@ msgstr "逃亡车辆太慢"
 #: crates/pengvin-core/src/measurement/rush_hour.rs
 msgid "The player, the car or the camera disappeared"
 msgstr "玩家、车辆或镜头消失了"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Nix updates this build"
+msgstr "此版本由 Nix 更新"
+
+#: crates/pengvin-gui/ui/kit.slint
+msgid "No preview for this option."
+msgstr "此选项没有预览。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Shows objects outside the camera view in wet roads, windows and car paint. Off, floors indoors reflect the sky."
+msgstr "让潮湿路面、窗户和车漆反射出镜头视野外的物体。关闭后，室内地板会反射天空。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "No visible difference in our test pictures."
+msgstr "在我们的测试图片中看不出区别。"
+
+#: apps/pengvin/src/graphics_ui/pictures.rs
+msgid "Captured on RTX 50 series (NVK), 2560x1440"
+msgstr "截取自 RTX 50 系列（NVK），2560x1440"
+
+#: apps/pengvin/src/graphics_ui/pictures.rs
+msgid "Captured on Radeon RX 9070 XT (RADV), 2560x1440"
+msgstr "截取自 Radeon RX 9070 XT（RADV），2560x1440"
+
+#: apps/pengvin/src/light/report.rs
+msgid "CPU clock"
+msgstr "CPU 频率"
+
+#: apps/pengvin/src/settings/experiments.rs
+msgid "Turn this off to run compute and graphics work in sequence. It stays on when an RTX 30 or 40 card can use DLSS Frame Generation."
+msgstr "关闭此项可按顺序执行计算和图形工作。如果 RTX 30 或 40 系显卡能使用 DLSS 帧生成，此项会保持开启。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Keep the Frame Rate Limit on during the launcher's benchmark."
+msgstr "在启动器的性能测试中保持帧率上限开启。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Benchmark Frame Limit"
+msgstr "性能测试帧率上限"
+
+#: apps/pengvin/src/setup/tool.rs
+msgid "NVIDIA cards need PengVIn's nvk package."
+msgstr "NVIDIA 显卡需要 PengVIn 的 nvk 包。"

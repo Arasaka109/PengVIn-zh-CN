@@ -14,6 +14,7 @@ pub mod icon_data;
 pub mod menu;
 pub mod native_extent;
 pub mod page;
+pub(crate) mod preview;
 mod save_names;
 pub mod shared;
 pub mod sys;

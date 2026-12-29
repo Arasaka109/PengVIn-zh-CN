@@ -14,7 +14,8 @@ use crate::settings::{Family, FrameGeneration, Settings, Vulkan};
 const NVIDIA_VERSION: &str = "/proc/driver/nvidia/version";
 // System directories the Vulkan loader searches, in its order. Distros differ in where they put the
 // proprietary manifest and what they call it, so it is found by the library it loads.
-const ICD_DIRS: [&str; 3] = ["/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d", "/usr/share/vulkan/icd.d"];
+// The last is where NixOS keeps them.
+const ICD_DIRS: [&str; 4] = ["/etc/vulkan/icd.d", "/usr/local/share/vulkan/icd.d", "/usr/share/vulkan/icd.d", "/run/opengl-driver/share/vulkan/icd.d"];
 const NVIDIA_LIBRARY: &str = "libGLX_nvidia.so.0";
 pub(crate) const NVIDIA_CACHE: &str = "__GL_SHADER_DISK_CACHE";
 pub(crate) const NVIDIA_CACHE_COMPATIBILITY: &str = "__GL_SHADER_DISK_CACHE_FORMAT_COMPATIBILITY";
@@ -26,8 +27,6 @@ const NVIDIA_DEVELOPER: &str = "595.44.";
 /// The branches of NVIDIA's open kernel modules that NVK's own path to them is written for: another one may lay its
 /// requests out differently.
 const NVK_ON_NVIDIA: [u32; 2] = [620, 621];
-/// Its frame times must not count as NVK's on Nouveau.
-pub(crate) const NO_BENCHMARK_ON_NVIDIA: &str = "NVK on NVIDIA’s kernel driver can’t run benchmarks yet.";
 const NVIDIA_GENERATOR: &str = "__GL_B730C21A";
 const NVIDIA_COMPILER: &str = "__GL_F9092C03";
 const NVIDIA_COMPILER_RELEASE: u32 = 620;
@@ -49,6 +48,11 @@ pengvin_core::switch!(LATE_BINDS = "dev.gpu.late_binds", Nvk, Launch,
 
 pengvin_core::switch!(COMPUTE_CHAINS = "dev.gpu.compute_chains", Nvk, Launch,
     "Compute work that waits for earlier compute work starts on the card by itself once that work is done. Off, the card stops for each wait.");
+
+pengvin_core::switch!(QUEUES_IN_TURNS = "dev.gpu.queues_in_turns", Nvk, Launch,
+    "RTX 30 and 40 cards run graphics and compute work in turns when DLSS Frame Generation can run. Off, the card can be lost while it runs.");
+pub(super) const NVK_DEBUG: &str = "NVK_DEBUG";
+const NVK_TURNS: &str = "compute_turns";
 
 pub use pengvin_core::gpu::{AMD, Gpu, NVIDIA, gpus};
 use pengvin_core::config::en;
@@ -126,7 +130,7 @@ pub(crate) fn nvidia_version_text() -> Option<String> {
     std::fs::read_to_string(NVIDIA_VERSION).ok()
 }
 
-fn nvidia_module() -> Option<String> {
+pub(crate) fn nvidia_module() -> Option<String> {
     Some(std::fs::read_to_string("/sys/module/nvidia/version").ok()?.trim().to_owned())
 }
 
@@ -285,6 +289,16 @@ impl Driver {
     /// NVK runs NVIDIA's compiled kernels itself, unless nvxrt stands in front of it.
     fn nvk_offers_nvx(&self, settings: &Settings) -> bool {
         self.mesa(settings) == Some(MesaDriver::Nvk) && self.dlssg_through_nvxrt(settings) != Some(true)
+    }
+
+    /// Whether graphics and compute work take turns on the card, each on a channel of its own. The driver sets its channels
+    /// up when the device is made, so this can't follow Frame Generation while playing.
+    pub fn queues_in_turns(&self, settings: &Settings, gpus: &[Gpu]) -> bool {
+        self.nvk_offers_nvx(settings)
+            && settings.prepare_dlssg()
+            && !self.nvk_on_nvidia(settings, gpus)
+            && matches!(self.architecture(settings, gpus), Some(Architecture::Ampere | Architecture::Ada))
+            && crate::settings::switched(settings, self, &QUEUES_IN_TURNS)
     }
 
     /// Whether DLSS on NVK waits for the player to accept NVIDIA's license for the library that loads the others.
@@ -644,6 +658,14 @@ impl Driver {
         hasher.update_reader(std::fs::File::open(&library)?)?;
         Ok(format!("library {}", hasher.finalize().to_hex()))
     }
+}
+
+/// The player's `NVK_DEBUG` with the word that makes NVK take turns. Mesa splits it at commas, spaces and line breaks.
+pub(super) fn nvk_in_turns(words: &str) -> String {
+    if words.split([',', ' ', '\n']).any(|word| word == NVK_TURNS) {
+        return words.to_owned();
+    }
+    if words.is_empty() { NVK_TURNS.to_owned() } else { format!("{words},{NVK_TURNS}") }
 }
 
 fn dlssg_route(kernels: FrameGenerationKernels, nvk: bool, upscaler: Upscaler, mode: Mode) -> Option<bool> {

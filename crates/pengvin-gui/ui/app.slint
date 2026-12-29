@@ -1,6 +1,6 @@
 // `pengvin gui`. Rust fills the App global from the settings, the plan of a run and what is installed.
-import { GraphicsImpact, GraphicsHelp, ImpactButton, ImpactLabel } from "kit.slint";
-export { GraphicsImpact, GraphicsHelp }
+import { GraphicsImpact, GraphicsPicture, GraphicsHelp, PreviewCard, ImpactButton, ImpactLabel } from "kit.slint";
+export { GraphicsImpact, GraphicsPicture, GraphicsHelp }
 import { Ink, Motion, Modal, Theme, Tone, Locale, Pressable, Glyph, Action, Button, ActionKind, Card, Toggle, Select, ChoiceList, MenuCard, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, TextArea, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
 import { Optimizer, SetupChoice, GraphicsChange, TrialResult, OptimizerModal } from "optimizer.slint";
 export { Optimizer, SetupChoice, GraphicsChange, TrialResult }
@@ -72,7 +72,7 @@ export struct LogItem { name: string, path: string, when: string, live: bool, la
 // `own` for a file photo mode saved, which the launcher may delete; the phone camera's photos are the title's.
 export struct PhotoItem { path: string, when: string, thumb: image, own: bool }
 export struct BenchmarkSummary { shown: bool, fps: string, low: string, when: string, setup: string, best: string, best-when: string }
-export struct BenchmarkRunItem { id: string, name: string, when: string, preset: string, output: string, fps: string, low: string, shown: string, delta: string, baseline: string, problem: string, instrumented: bool, replay: bool }
+export struct BenchmarkRunItem { id: string, name: string, when: string, preset: string, kept: string, output: string, fps: string, low: string, shown: string, delta: string, baseline: string, problem: string, instrumented: bool, replay: bool }
 
 
 // One label of the Controls drawing and the button it points at, in drawing units. Align: 0 left, 1 centre, 2 right.
@@ -231,7 +231,6 @@ export global App {
     in property <string> achievements-count;
     in property <string> achievements-detail;
     in property <float> achievements-ratio;
-    in property <bool> achievements-populated;
     in-out property <bool> achievements-open;
     in-out property <bool> achievements-edit;
     in-out property <bool> achievements-reset-confirm;
@@ -287,6 +286,7 @@ export global App {
     in property <string> running-value;
     in property <bool> restart-offered;
     in property <bool> has-install;
+    in property <bool> by-nix;
     in property <bool> stopping;
     in property <bool> force-available;
     in property <string> update-message;
@@ -357,6 +357,8 @@ export global App {
     in-out property <bool> frame-options;
     in property <bool> benchmark-frame-generation;
     in property <bool> frame-generation;
+    in property <bool> benchmark-frame-limit;
+    in property <bool> frame-limit;
     in property <[FrameBand]> benchmark-detail-bands;
     in property <string> benchmark-detail-graph-note;
     in property <string> benchmark-detail-graph-max;
@@ -2081,6 +2083,44 @@ component SettingRow inherits Rectangle {
     property <bool> wide: root.item.kind == SettingKind.path || root.item.kind == SettingKind.bindings;
     property <bool> editable: App.free && !root.item.unavailable;
     property <length> control-width: root.item.needs != "" ? Ink.control-column-width + 100px : root.wide ? Ink.control-column-width + Ink.space-8 * 2 : Ink.control-column-width;
+    // While the pointer or the keys are on the control, a preview shows the setting's value and follows its changes.
+    property <bool> reached;
+    property <string> slid;
+    property <string> value: root.item.kind == SettingKind.toggle ? (root.on ? "On" : "Off")
+        : root.item.kind == SettingKind.slider ? root.slid
+        : root.pick >= 0 ? root.item.choices[root.pick] : root.item.chosen >= 0 ? root.item.choices[root.item.chosen] : root.item.shown;
+    property <bool> previewed: GraphicsHelp.preview-key != "" && GraphicsHelp.preview-key == root.item.key;
+    property <length> middle: root.absolute-position.y + root.height / 2;
+    property <length> reached-at;
+    function end-preview() { if root.previewed { GraphicsHelp.preview-key = ""; } }
+    function preview-soon() {
+        if !root.reached || !GraphicsHelp.pictured(root.item.key) { reveal.running = false; }
+        else if reveal.running { reveal.restart(); }
+        else { reveal.running = true; }
+    }
+    changed reached => {
+        root.end-preview();
+        root.reached-at = root.middle;
+        root.preview-soon();
+    }
+    changed value => { if root.previewed { GraphicsHelp.preview-value = self.value; } }
+    changed middle => {
+        root.end-preview();
+        root.preview-soon();
+    }
+    reveal := Timer {
+        interval: 180ms; running: false;
+        triggered => {
+            self.running = false;
+            // A scroll can carry a row away from under the pointer, and brings the one that the keys reach into view.
+            if !root.reached || (!Ink.focus-visible && abs(root.middle / 1px - root.reached-at / 1px) > root.height / 2px) { return; }
+            GraphicsHelp.preview-title = root.item.title;
+            GraphicsHelp.preview-value = root.value;
+            GraphicsHelp.preview-x = root.absolute-position.x + root.width - (root.item.kind == SettingKind.toggle ? 44px : root.control-width);
+            GraphicsHelp.preview-y = root.middle;
+            GraphicsHelp.preview-key = root.item.key;
+        }
+    }
     Rectangle {
         x: -Ink.space-4; width: parent.width + Ink.space-4 * 2; border-radius: Ink.control-radius;
         background: root.picked ? Ink.selected : transparent;
@@ -2138,6 +2178,9 @@ component SettingRow inherits Rectangle {
                 current-index: root.pick >= 0 ? root.pick : root.item.chosen;
                 display-value: root.pick >= 0 ? root.item.choices[root.pick] : root.item.shown;
                 enabled: root.editable;
+                preview-key: GraphicsHelp.pictured(root.item.key) ? root.item.key : ""; preview-title: root.item.title;
+                property <bool> on-it: self.hovered || (Ink.focus-visible && self.has-focus);
+                changed on-it => { root.reached = self.on-it; }
                 picked(index) => {
                     root.custom = root.item.open && index == root.item.choices.length - 1;
                     if !root.custom { root.pick = index == root.item.chosen ? -1 : index; App.choose(root.item.key, index); }
@@ -2161,11 +2204,19 @@ component SettingRow inherits Rectangle {
                 }
                 if root.item.kind == SettingKind.toggle: VerticalLayout { alignment: center; Toggle { checked: root.on; label: root.item.title; enabled: false; } }
             }
-            if root.item.kind == SettingKind.toggle && root.item.needs == "": HorizontalLayout { alignment: end; Toggle { checked: root.on; label: root.item.title; enabled: root.editable; toggled(on) => {
+            if root.item.kind == SettingKind.toggle && root.item.needs == "": HorizontalLayout { alignment: end; Toggle { checked: root.on; label: root.item.title; enabled: root.editable;
+                property <bool> on-it: self.hovered || (Ink.focus-visible && self.has-focus);
+                changed on-it => { root.reached = self.on-it; }
+                toggled(on) => {
                 root.flipped = on != root.item.on; App.set-switch(root.item.key, on); } } }
             if root.item.kind == SettingKind.slider && root.item.needs == "": Slider {
                 value: root.item.number; minimum: root.item.low; maximum: root.item.high; step: root.item.step;
                 label: root.item.title; enabled: root.editable;
+                property <bool> on-it: self.hovered || (Ink.focus-visible && self.has-focus);
+                changed on-it => { root.reached = self.on-it; }
+                property <string> at: self.shown;
+                init => { root.slid = self.at; }
+                changed at => { root.slid = self.at; }
                 committed(value) => { App.set-number(root.item.key, value); }
             }
             if root.item.kind == SettingKind.text: SavedField { saved: root.item.text; placeholder: root.item.placeholder; label: root.item.title; enabled: root.editable; committed(value) => { App.set-text(root.item.key, value); } }
@@ -3686,7 +3737,7 @@ component UpdatesPage inherits ScrollView {
     property <string> title: root.restoring ? Locale.fill(Locale.t("Roll back to build {build}?"), "build", App.previous-builds[root.selected].short)
         : root.busy ? (App.stopping ? Locale.t("Cancelling update") : Locale.t(App.job))
         : App.update-message != "" ? Locale.t(App.update-message) : App.restart-offered ? Locale.t("Restart to use the installed build")
-        : !App.has-install ? Locale.t("PengVIn is not installed") : App.update-offer != "" ? Locale.t("Update available")
+        : App.by-nix ? Locale.t("Nix updates this build") : !App.has-install ? Locale.t("PengVIn is not installed") : App.update-offer != "" ? Locale.t("Update available")
         : root.failed ? Locale.t("Couldn’t check for updates") : App.checking || (root.unasked && App.asking-for-updates) ? Locale.t("Checking for updates")
         : root.current ? Locale.t("PengVIn is up to date") : root.unasked ? Locale.t("Not checked for updates yet") : "PengVIn";
     property <string> detail: root.restoring
@@ -3746,7 +3797,7 @@ component UpdatesPage inherits ScrollView {
                                 activate => { App.restore-build(root.selected); }
                             }
                         }
-                        if !root.restoring && !root.busy && !App.restart-offered && !App.checking: HorizontalLayout {
+                        if !root.restoring && !root.busy && !App.restart-offered && !App.checking && !App.by-nix: HorizontalLayout {
                             spacing: Ink.space-3;
                             // A newer build may be out since this one was offered.
                             if App.has-install && App.update-offer != "" && !root.recheck: Action { label: Locale.t("Check again"); icon: "refresh"; enabled: App.free; activate => { App.check-updates(); } }
@@ -3795,7 +3846,7 @@ component UpdatesPage inherits ScrollView {
             }
         }
         if root.show-log: LogPane { min-height: 160px; vertical-stretch: 1; name: Locale.t("Update log"); text: App.output; source: App.output-source; }
-        if !App.restart-offered: Card {
+        if !App.restart-offered && !App.by-nix: Card {
             VerticalLayout {
                 padding-left: Ink.space-5; padding-right: Ink.space-5;
                 Row { title: Locale.t("Update channel");
@@ -4169,7 +4220,11 @@ component HistoryCells inherits Rectangle {
             }
         }
         Text { text: root.heading ? Locale.t("Output") : root.item.output; min-width: 90px; preferred-width: 0px; horizontal-stretch: 2; color: root.tone; font-size: root.size; vertical-alignment: center; overflow: elide; }
-        Text { text: root.heading ? Locale.t("Upscaler") : root.item.preset + (root.item.shown != "" ? " (" + root.item.shown + " FPS)" : ""); min-width: 120px; preferred-width: 0px; horizontal-stretch: 3; color: root.tone; font-size: root.size; vertical-alignment: center; overflow: elide; }
+        VerticalLayout {
+            min-width: 120px; preferred-width: 0px; horizontal-stretch: 3; alignment: center; spacing: 2px;
+            Text { text: root.heading ? Locale.t("Upscaler") : root.item.preset; color: root.tone; font-size: root.size; overflow: elide; }
+            if !root.heading && root.item.kept != "": Text { text: root.item.kept + (root.item.shown != "" ? " (" + root.item.shown + " FPS)" : ""); color: Ink.muted; font-size: Ink.caption-size; overflow: elide; }
+        }
         Text { text: root.heading ? Locale.t("Avg FPS") : root.item.fps != "" ? root.item.fps : "—"; width: 80px; color: root.heading || root.item.fps != "" ? root.tone : Ink.disabled; font-size: root.size; font-weight: root.heading ? Ink.medium : Ink.semibold; horizontal-alignment: right; vertical-alignment: center; }
         Text { text: root.heading ? Locale.t("1% low") : root.item.low != "" ? root.item.low : "—"; width: 74px; color: root.heading || root.item.low != "" ? root.tone : Ink.disabled; font-size: root.size; horizontal-alignment: right; vertical-alignment: center; }
         if !root.heading && root.item.instrumented: HorizontalLayout { width: 104px; alignment: end;
@@ -4258,9 +4313,15 @@ component BenchmarkPage inherits Rectangle {
             }
             if App.benchmarking: StopAction {}
         }
-        if !App.frame-options && !App.benchmarking: HorizontalLayout { spacing: Ink.space-2; alignment: start;
-            VerticalLayout { alignment: center; Toggle { checked: App.frame-generation && App.benchmark-frame-generation; enabled: App.free && App.frame-generation; label: Locale.t("Frame generation"); toggled(on) => { App.set-switch("dev.benchmark_allow_fg", on); } } }
-            Caption { text: App.frame-generation ? Locale.t("Keep frame generation on; average FPS still counts only real frames.") : Locale.t("Frame generation is off in Settings."); vertical-alignment: center; }
+        if !App.frame-options && !App.benchmarking: VerticalLayout { spacing: Ink.space-3;
+            HorizontalLayout { spacing: Ink.space-2; alignment: start;
+                VerticalLayout { alignment: center; Toggle { checked: App.frame-generation && App.benchmark-frame-generation; enabled: App.free && App.frame-generation; label: Locale.t("Frame generation"); toggled(on) => { App.set-switch("dev.benchmark_allow_fg", on); } } }
+                Caption { text: App.frame-generation ? Locale.t("Keep frame generation on; average FPS still counts only real frames.") : Locale.t("Frame generation is off in Settings."); vertical-alignment: center; }
+            }
+            HorizontalLayout { spacing: Ink.space-2; alignment: start;
+                VerticalLayout { alignment: center; Toggle { checked: App.frame-limit && App.benchmark-frame-limit; enabled: App.free && App.frame-limit; label: Locale.t("Frame Rate Limit"); toggled(on) => { App.set-switch("dev.benchmark_frame_limit", on); } } }
+                Caption { text: App.frame-limit ? Locale.t("Keep the Frame Rate Limit on; average FPS can’t go above it.") : Locale.t("Frame Rate Limit is off in Settings."); vertical-alignment: center; }
+            }
         }
         if App.frame-options && !App.benchmarking: Card { VerticalLayout {
             padding: Ink.space-5; spacing: Ink.space-3;
@@ -4552,8 +4613,8 @@ component AchievementsModal inherits Modal {
                     VerticalLayout {
                         alignment: center;
                         Action {
-                            label: Locale.t("Populate Data");
-                            kind: App.achievements-populated ? ActionKind.secondary : ActionKind.primary;
+                            label: Locale.t("Sync from OpenXBL");
+                            kind: ActionKind.secondary;
                             activate => { App.open-populate-achievements(); }
                         }
                     }
@@ -4709,7 +4770,7 @@ component AchievementsModal inherits Modal {
                 padding: Ink.space-5; spacing: Ink.space-4;
                 VerticalLayout {
                     spacing: Ink.space-2;
-                    Text { text: Locale.t("Populate Data"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
+                    Text { text: Locale.t("Sync from OpenXBL"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; }
                     Text {
                         text: Locale.t("Enter your OpenXBL API key to download achievement details and icons.");
                         color: Ink.muted; font-size: Ink.label-size; wrap: word-wrap;
@@ -5497,6 +5558,10 @@ export component AppWindow inherits FramedWindow {
         width: parent.width; height: parent.height;
     }
     if GraphicsHelp.active > 0 && Ink.active-popup == 0: ImpactCard {}
+    if GraphicsHelp.preview-key != "" && Ink.active-popup == 0: PreviewCard {
+        key: GraphicsHelp.preview-key; title: GraphicsHelp.preview-title; value: GraphicsHelp.preview-value;
+        edge: GraphicsHelp.preview-x; middle: GraphicsHelp.preview-y;
+    }
     // Holds the focus after a click on empty space; it takes no keys of its own.
     blur := FocusScope { width: 0px; height: 0px; focus-on-click: false; focus-on-tab-navigation: false; }
     // A key ends it too, and so does a click on any control, as a control takes the focus from here. It has no

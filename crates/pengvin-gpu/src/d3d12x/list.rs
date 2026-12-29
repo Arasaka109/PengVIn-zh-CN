@@ -157,6 +157,7 @@ mod prepass;
 pub(super) mod joined;
 pub(super) mod swarm;
 mod template;
+mod uploads;
 pub(crate) mod deferred;
 pub(super) mod stock;
 
@@ -1721,6 +1722,7 @@ pub(crate) struct CommandList {
     pen: Pen,
     c2_pass: Option<BoundAttachment>,
     c2_clears: Vec<super::c2::Initialization>,
+    uploads: uploads::Uploads,
     foreign: bool,
     read_depth: Option<BoundAttachment>,
     aside: std::sync::atomic::AtomicU32,
@@ -1900,6 +1902,7 @@ pub(super) fn append_recording(
         return 0;
     }
     l.roots.sent();
+    l.uploads.sent();
     l.hud.submit();
     for clear in &l.c2_clears {
         clear.submit();
@@ -1958,6 +1961,7 @@ impl CommandList {
 
     fn abandon(&mut self) {
         self.c2_clears.clear();
+        self.uploads.clear();
         self.depth.abandon();
         self.leaves.abandon();
         self.rows.abandon();
@@ -5410,6 +5414,7 @@ impl CommandList {
             pen: Pen::default(),
             c2_pass: None,
             c2_clears: Vec::new(),
+            uploads: Default::default(),
             foreign: false,
             read_depth: None,
             aside: Default::default(),
@@ -6814,6 +6819,7 @@ extern "win64" fn copy_texture_region(
                 return;
             }
             crate::um::reach("the memory of a copy between a buffer and a texture", va, copy.size);
+            let va = if to_image && buf.upload { l.keep_upload(va, copy.size) } else { va };
             let region = VkDeviceMemoryImageCopy {
                 sType: VK_STRUCTURE_TYPE_DEVICE_MEMORY_IMAGE_COPY_KHR,
                 pNext: std::ptr::null(),

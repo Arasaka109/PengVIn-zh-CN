@@ -98,7 +98,7 @@ pub fn frame_work_here() -> bool {
     FRAME_WORK.with(Cell::get) != 0
 }
 
-pub use crate::{layers::Panels, menu_overlay::Notice};
+pub use crate::{layers::Panels, menu_overlay::{Notice, Preview}};
 
 #[derive(Default)]
 pub struct FrameContext {

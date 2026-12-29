@@ -102,6 +102,8 @@ A mod in the Mod Browser's catalog (`catalog.json` on the `mods` branch) can sho
 
 A catalog can list a mod that lives in its own repository without copying its code. Its entry goes in the top-level `linked` list, not `mods` (launchers from before this refuse a catalog whose `mods` holds one, and skip `linked`), and instead of `path`, its `source` is a link to the mod's folder, pinned to a full commit, in any form the Sources panel takes (for example `https://github.com/<owner>/<repo>/tree/<40-digit commit>/<folder>`). The folder needs the same `mod.toml` and `Cargo.toml` as one added in the Sources panel. The launcher fetches that commit and builds it with the `release` profile; set `cxx` when it needs a C++ compiler. Pinning a newer commit offers the update. A link to a branch, or one beside `path` or `workspace`, is refused.
 
+The Sources panel also takes a link to a catalog on any website, such as `https://example.org/catalog.json`: an `https` address ending in `.json`, without a redirect, of a file up to 4 MiB. Its mods need a `prebuilt` release or a place in `linked`, since a website has no folder to build a `path` from.
+
 The launcher leaves out an entry it cannot use, and both of two with the same `id`, and says why in its log. The other mods stay listed.
 
 An entry's `abi` (such as `"1.7"`) is the mod interface its `mod.toml` asks for. A PengVIn from before that interface then keeps the version it has, instead of offering one it cannot run.

@@ -374,6 +374,17 @@ impl AsSlabPool {
         let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
         (inner.slabs.len(), inner.total_slab_bytes)
     }
+
+    pub(super) fn used_bytes(&self) -> u64 {
+        let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.slabs.iter().map(|slab| slab.used_bytes).sum()
+    }
+
+    /// The part of `stats` that lies in system memory because the card had no room.
+    pub(super) fn spilled_bytes(&self) -> u64 {
+        let inner = self.0.lock().unwrap_or_else(|e| e.into_inner());
+        inner.slabs.iter().filter(|slab| slab.spilled).map(|slab| slab.buf.size).sum()
+    }
 }
 
 /// `Drop` destroys `handle` BEFORE returning `_backing` to the pool (if pooled).

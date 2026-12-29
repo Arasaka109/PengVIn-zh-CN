@@ -1,6 +1,7 @@
 //! The `[graphics]` rows as the launcher and the PengVIn menu both show them: order, choices, inheritance and warnings.
 
 pub mod impact;
+pub mod pictures;
 
 use std::sync::OnceLock;
 

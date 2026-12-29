@@ -1666,6 +1666,63 @@ fn on_refresh(due: Instant, step: Duration, now: Instant, last: Option<Instant>,
     RefreshSlot { start, at: (start + after).max(now), next_due: due + step }
 }
 
+/// Whether the screen refreshes when a frame comes. Mesa cannot tell on Wayland, and refresh slots hide it: frames
+/// presented at the middle of a refresh go out in whole refreshes either way. So for a moment some are presented a
+/// little before or after it. A fixed refresh still shows them at its own time, a variable one follows them.
+#[derive(Default)]
+struct RefreshKind {
+    looks: bool,
+    early: bool,
+    /// When the last frame shown was presented, and when it went out.
+    last: Option<(Instant, Instant)>,
+    /// Frames presented at another point of the refresh than the one before, and how many of them went out at another.
+    moved: u32,
+    followed: u32,
+    /// What they told, until the refresh is read again: on another screen, the old one's would make any look variable.
+    found: Option<bool>,
+    variable: bool,
+    /// Whether the window has the focus and is fullscreen: a compositor may refresh as frames come only then.
+    window: (bool, Option<bool>),
+}
+
+impl RefreshKind {
+    const ENOUGH: u32 = 16;
+
+    fn look(&mut self) {
+        *self = Self { looks: true, variable: self.variable, window: self.window, ..Self::default() };
+    }
+
+    /// Whether the frame of the refresh `start` goes before the middle. The side changes only after a refresh without a
+    /// frame: a frame right after another is held back by the screen's shortest refresh, and could replace it.
+    fn early(&self, start: Instant, last: Option<Instant>, period: Duration) -> bool {
+        self.early ^ last.is_none_or(|last| start.saturating_duration_since(last) * 2 > period * 3)
+    }
+
+    fn observe(&mut self, presented: Instant, out: Instant, period: Duration) {
+        let Some((presented_before, out_before)) = self.last.replace((presented, out)) else { return };
+        let gap = out.saturating_duration_since(out_before);
+        if !(self.looks || self.variable) || self.found.is_some() || gap * 2 < period * 3 {
+            return;
+        }
+        let moved = |by: Duration| {
+            let refreshes = by.as_secs_f64() / period.as_secs_f64();
+            (refreshes - refreshes.round()).abs() > 0.125
+        };
+        if moved(presented.saturating_duration_since(presented_before)) {
+            self.moved += 1;
+            self.followed += u32::from(moved(gap));
+        }
+        if self.moved == Self::ENOUGH {
+            self.found = match self.followed {
+                0..=2 => Some(false),
+                4.. => Some(true),
+                _ => None,
+            };
+            (self.moved, self.followed) = (0, 0);
+        }
+    }
+}
+
 /// By how much GPU batches recently took longer than the title's frame interval. A late batch makes the gap before its
 /// first frame long, whatever the pacer does. When the frames after it keep the usual step, and the batches after it
 /// give their wait back at once, long and short gaps alternate and a camera pan shakes. So a late batch spreads its
@@ -1813,6 +1870,7 @@ struct PacerState {
     refresh: Option<(VkSwapchainKHR, Duration)>,
     /// That screen refreshes when a present comes: spacing presents evenly is all it needs, slots would only round them.
     variable: bool,
+    kind: RefreshKind,
     /// Presents since the refresh was last read.
     unread: u32,
     /// The refresh interval the last frame with a refresh of its own went out in, where presents keep to refresh slots.
@@ -2219,10 +2277,15 @@ impl Pacer {
             // On a fixed refresh, or with refresh slots, each frame goes out in a refresh interval of its own; a frame
             // with none of its own (step zero) goes in the next frame's, just before it.
             let slot = state.slot_clock(front.swapchain).map(|(seen, period)| {
-                let last = state.last_slot.filter(|&(on, gap, _)| on == front.swapchain && gap == period);
-                (on_refresh(due, front.step, now, last.map(|(_, _, t)| t), seen, period), period)
+                let last = state.last_slot.filter(|&(on, gap, _)| on == front.swapchain && gap == period).map(|(_, _, t)| t);
+                let mut slot = on_refresh(due, front.step, now, last, seen, period);
+                let early = state.kind.early(slot.start, last, period);
+                if state.kind.looks {
+                    slot.at = (slot.start + period * if early { 2 } else { 3 } / 5).max(now);
+                }
+                (slot, period, early)
             });
-            let at = slot.as_ref().map_or(due, |(slot, _)| slot.at);
+            let at = slot.as_ref().map_or(due, |(slot, ..)| slot.at);
             if now < at {
                 state = self.wake.wait_timeout(state, at - now).unwrap_or_else(|e| e.into_inner()).0;
             } else if let Some(p) = state.queue.pop_front() {
@@ -2230,7 +2293,8 @@ impl Pacer {
                 state.stats.forced += u64::from(ahead);
                 self.present(&mut state, &p);
                 if !p.step.is_zero() {
-                    state.last_slot = slot.as_ref().map(|(slot, period)| (p.swapchain, *period, slot.start));
+                    state.last_slot = slot.as_ref().map(|(slot, period, _)| (p.swapchain, *period, slot.start));
+                    state.kind.early = slot.as_ref().is_some_and(|&(.., early)| early);
                 }
                 // Slots enforce separation via last_slot. Applying the elapsed-time guard as well
                 // would carry the rounding error from a late slot into the next deadline.
@@ -2238,7 +2302,7 @@ impl Pacer {
                 state.apart = Some(apart);
                 state.next_due = Some(if ahead {
                     apart
-                } else if let Some((slot, _)) = slot {
+                } else if let Some((slot, ..)) = slot {
                     slot.next_due
                 } else {
                     state.late += apart.saturating_duration_since(due + p.step);
@@ -2264,7 +2328,7 @@ impl Pacer {
             }
         }
         let refresh = state.refresh(p.swapchain);
-        Self::settle_outcomes(&mut state.stats, &mut state.on_screen, refresh);
+        Self::settle_outcomes(&mut state.stats, &mut state.on_screen, &mut state.kind, refresh);
         let stats = &mut state.stats;
         stats.presents += 1;
         stats.generated += u64::from(p.generated);
@@ -2338,7 +2402,7 @@ impl Pacer {
     }
 
     /// Matches the timing records read back since the last present with the presents that asked for them.
-    fn settle_outcomes(stats: &mut Stats, on_screen: &mut OnScreen, refresh: Option<Duration>) {
+    fn settle_outcomes(stats: &mut Stats, on_screen: &mut OnScreen, kind: &mut RefreshKind, refresh: Option<Duration>) {
         for (id, outcome) in super::shown::outcomes() {
             while stats.inflight.front().is_some_and(|&(asked, ..)| asked < id) {
                 stats.inflight.pop_front();
@@ -2358,6 +2422,9 @@ impl Pacer {
                     let took = out.saturating_duration_since(start);
                     stats.to_screen[usize::from(generated)].add(took, None);
                     on_screen.observe(generated, took);
+                    if let Some(period) = refresh {
+                        kind.observe(start, out, period);
+                    }
                     let gap = stats.last_out.replace(out).map(|last| out.saturating_duration_since(last));
                     if let Some(gap) = gap {
                         stats.on_screen.add(gap, refresh.map(|r| r.saturating_sub(REFRESH_MARGIN)));
@@ -2455,13 +2522,25 @@ impl Pacer {
             }
         }
         state.stats.apart = !recorded;
+        let window = (pengvin_win32::window::focused(), pengvin_win32::window::fullscreen());
+        if state.kind.window != window {
+            state.kind.window = window;
+            state.kind.look();
+        }
         // The refresh is read until known on this swapchain, then now and then in case it changes.
         state.unread += 1;
-        if p.domain.is_some() && (state.refresh(p.swapchain).is_none() || state.unread >= 256) {
+        if p.domain.is_some() && (state.refresh(p.swapchain).is_none() || state.unread >= 256 || state.kind.found.is_some()) {
             state.unread = 0;
             if let Some(super::shown::Refresh { period, variable }) = super::shown::refresh_now(&guard, ctx, p.swapchain) {
                 // This presenter bypasses the normal present-wait thread's display updates.
                 crate::pacing::policy().set_menu_refresh(period.as_nanos() as u64);
+                if state.refresh(p.swapchain) != Some(period) {
+                    state.kind.variable = false;
+                    state.kind.look();
+                } else if let Some(found) = state.kind.found.take() {
+                    (state.kind.variable, state.kind.looks) = (found, false);
+                }
+                let variable = variable || state.kind.variable;
                 if state.refresh(p.swapchain) != Some(period) || state.variable != variable {
                     tracing::info!(refresh = ?period, variable, "Frame generation: the screen's refresh, which paced presents keep apart");
                 }
@@ -2506,11 +2585,27 @@ impl Pacer {
         state.late = Duration::ZERO;
         state.overrun = Overrun::default();
         state.on_screen = OnScreen::default();
+        state.kind.last = None;
         self.gone.notify_all();
     }
 }
 
 // ---------------------------------------------------------------------------------------------- the presenter's side
+
+/// Where the title's picture is in the window, in pixels: the motion and depth cover it, not the bars beside it.
+#[derive(Clone, Copy)]
+struct Picture {
+    at: [u32; 2],
+    size: [u32; 2],
+}
+
+impl Picture {
+    fn new([left, top, right, bottom]: [f32; 4], window: [u32; 2]) -> Self {
+        let pixels = |x: f32, y: f32| [(x * window[0] as f32).round() as u32, (y * window[1] as f32).round() as u32];
+        let (at, end) = (pixels(left, top), pixels(right, bottom));
+        Self { at, size: [end[0] - at[0], end[1] - at[1]] }
+    }
+}
 
 /// What one present generates from: the title frame's prepared inputs and the images it needs.
 pub(crate) struct Generation {
@@ -2521,6 +2616,7 @@ pub(crate) struct Generation {
     origin: Option<pengvin_win32::look::Origin>,
     camera: Camera,
     pq: bool,
+    picture: Picture,
 }
 
 impl Generation {
@@ -2550,9 +2646,9 @@ enum Backend {
 }
 
 impl Backend {
-    fn fits(&self, size: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32, pq: bool) -> bool {
+    fn fits(&self, size: [u32; 2], picture: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32, pq: bool) -> bool {
         match self {
-            Backend::Ngx(feature) => feature.fits(size, format, render, pq),
+            Backend::Ngx(feature) => feature.fits(picture, format, render, pq),
             Backend::Xe(xe) => xe.fits(render, flags),
             Backend::Fsr(fsr) => fsr.fits(size, format, render, pq),
         }
@@ -2630,7 +2726,6 @@ impl AsyncFsr {
             unsafe { (ctx.dev.destroy_command_pool)(ctx.device, pool, std::ptr::null()) };
             return None;
         };
-        tracing::info!(compute_family, "Frame generation: async compute overlap enabled");
         Some(Self { ctx, pool, cmds, timeline, seq: 0, last_done: 0, layout, combine_sdr, combine_hdr, combine_swap, swap })
     }
 }
@@ -2850,8 +2945,9 @@ impl Generator {
 
     /// What this present generates from: `title_frame`, the title frame it presents (current at its PresentX, as
     /// [`prepare`] keyed its inputs), when that frame was prepared, after the feature and our images were made for
-    /// the swapchain's size and format. `slot`'s last frame has finished.
-    pub(crate) fn begin(&mut self, slot: usize, title_frame: u64, extent: VkExtent2D, surface: VkSurfaceFormatKHR) -> Result<Option<Generation>, VkError> {
+    /// the swapchain's size and format. `picture` is the title's place in the window ([`super::compose::picture_in`]).
+    /// `slot`'s last frame has finished.
+    pub(crate) fn begin(&mut self, slot: usize, title_frame: u64, extent: VkExtent2D, picture: Option<[f32; 4]>, surface: VkSurfaceFormatKHR) -> Result<Option<Generation>, VkError> {
         if let Some(cap) = &mut self.capture {
             cap.collect(slot);
         }
@@ -2870,6 +2966,7 @@ impl Generator {
             return Ok(None);
         };
         let size = [extent.width, extent.height];
+        let picture = self.picture(size, picture);
         let pq = surface.colorSpace == VK_COLOR_SPACE_HDR10_ST2084_EXT;
         let format = if self.async_fsr.is_some() && self.capture.is_none() && !matches!(self.mode, Mode::Full | Mode::Lite)
             && Self::fsr_copy_format(self.ctx, surface.format, pq)
@@ -2887,7 +2984,7 @@ impl Generator {
             once!(warn, ?render, motion = ?inputs.motion.size, depth = ?inputs.depth.size, "XeFG: incompatible motion and depth dimensions");
             return Ok(None);
         }
-        let fresh = match self.ready(size, format, render, values.upscaler_flags, pq, surface.format) {
+        let fresh = match self.ready(size, picture.size, format, render, values.upscaler_flags, pq, surface.format) {
             Ok(Some(fresh)) => fresh,
             Ok(None) => return Ok(None),
             Err(VkError::Unsupported(why)) => {
@@ -2902,8 +2999,13 @@ impl Generator {
             RESETS.fetch_add(1, Ordering::Relaxed);
         }
         let values = Prepare { reset, ..values };
-        let camera = self.ngx_camera(&values, before, size);
-        Ok(Some(Generation { ready, title_frame, inputs, values, origin, camera, pq }))
+        let camera = self.ngx_camera(&values, before, picture.size);
+        Ok(Some(Generation { ready, title_frame, inputs, values, origin, camera, pq, picture }))
+    }
+
+    fn picture(&self, window: [u32; 2], picture: Option<[f32; 4]>) -> Picture {
+        let own = picture.filter(|_| matches!(self.mode, Mode::Full | Mode::Lite));
+        own.map_or(Picture { at: [0, 0], size: window }, |p| Picture::new(p, window))
     }
 
     fn ngx_camera(&self, values: &Prepare, before: Option<&Prepare>, size: [u32; 2]) -> Camera {
@@ -2936,7 +3038,7 @@ impl Generator {
         true
     }
 
-    fn ready(&mut self, size: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32, pq: bool, surface: VkFormat) -> Result<Option<bool>, VkError> {
+    fn ready(&mut self, size: [u32; 2], picture: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32, pq: bool, surface: VkFormat) -> Result<Option<bool>, VkError> {
         // Match the composer's attachment format for the two sampled XeFG inputs.
         // Generated storage images and capture files still use the library format.
         let scene = self.scene_format(surface).unwrap_or(format);
@@ -2945,7 +3047,7 @@ impl Generator {
         let images_fit = !self.unsubmitted
             && self.backbuffer.as_ref().is_some_and(|b| b.fits(size, scene))
             && self.outputs.len() == outputs && self.outputs.iter().all(|o| o.fits(size, format));
-        if images_fit && self.backend.as_ref().is_some_and(|b| b.fits(size, format, render, flags, pq)) {
+        if images_fit && self.backend.as_ref().is_some_and(|b| b.fits(size, picture, format, render, flags, pq)) {
             return Ok(Some(false));
         }
         let replacing_images = !images_fit && (self.backbuffer.is_some() || !self.outputs.is_empty());
@@ -2988,7 +3090,7 @@ impl Generator {
         }
         self.backend = Some(match (self.mode, self.library) {
             (Mode::Fsr, _) => Backend::Fsr(super::framegen::mfg::Engine::new(self.ctx, size, format, render, pq).map_err(VkError::Unsupported)?),
-            (_, Some(library)) => Backend::Ngx(Feature::create(self.ctx, library, self.mode, size, format, render, pq).map_err(VkError::Unsupported)?),
+            (_, Some(library)) => Backend::Ngx(Feature::create(self.ctx, library, self.mode, picture, format, render, pq).map_err(VkError::Unsupported)?),
             _ => Backend::Xe(xefg::Engine::new(self.ctx, size, (scene, drawn_into), format, render, flags, self.in_flight.len()).map_err(VkError::Unsupported)?),
         });
         use crate::settings::FsrMotion;
@@ -3038,6 +3140,10 @@ impl Generator {
         unsafe { (ctx.inst.get_physical_device_format_properties)(ctx.physical_device, surface, &mut props) };
         let need = VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT;
         props.optimalTilingFeatures & need == need
+    }
+
+    pub(crate) fn has_async_fsr(&self) -> bool {
+        self.async_fsr.is_some()
     }
 
     pub(crate) fn can_async_fsr(
@@ -3548,7 +3654,7 @@ impl Generator {
         p.f32(c"DLSSG.CameraNear", near);
         p.f32(c"DLSSG.CameraFar", far);
         p.f32(c"DLSSG.CameraFOV", v.fov);
-        p.f32(c"DLSSG.CameraAspectRatio", size[0] as f32 / size[1].max(1) as f32);
+        p.f32(c"DLSSG.CameraAspectRatio", g.picture.size[0] as f32 / g.picture.size[1].max(1) as f32);
         p.u32(c"DLSSG.ColorBuffersHDR", u32::from(feature.pq));
         p.u32(c"DLSSG.DepthInverted", u32::from(flags & FFX_DEPTH_INVERTED != 0));
         p.u32(c"DLSSG.CameraMotionIncluded", 1);
@@ -3561,7 +3667,8 @@ impl Generator {
         p.u32(c"DLSSG.DepthSubrectWidth", v.render[0].min(g.inputs.depth.size[0]));
         p.u32(c"DLSSG.DepthSubrectHeight", v.render[1].min(g.inputs.depth.size[1]));
         for what in ["HUDLess", "InputBackbuffer", "OutputInterpolated"] {
-            for (dim, value) in [("Width", size[0]), ("Height", size[1])] {
+            let Picture { at, size } = g.picture;
+            for (dim, value) in [("BaseX", at[0]), ("BaseY", at[1]), ("Width", size[0]), ("Height", size[1])] {
                 if let Ok(name) = CString::new(format!("DLSSG.{what}Subrect{dim}")) {
                     p.u32(&name, value);
                 }

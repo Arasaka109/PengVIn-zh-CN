@@ -105,19 +105,22 @@ impl Manifest {
     }
 }
 
-/// Why this host cannot run a mod whose `mod.toml` says `abi = "<major>.<minor>"`, or `None` if it
-/// can: the major must match and the minor be at most the host's.
-pub fn abi_refusal(abi: &str) -> Option<String> {
-    let (host_major, host_minor) = (pengvin_mod::ABI_VERSION, pengvin_mod::ABI_MINOR);
+/// The major and minor number of a mod interface written as `"<major>.<minor>"`.
+pub fn abi_version(abi: &str) -> Option<(u32, u32)> {
     let number = |s: &str| {
         (!s.is_empty() && s.bytes().all(|b| b.is_ascii_digit()))
             .then(|| s.parse::<u32>().ok())
             .flatten()
     };
-    let Some((major, minor)) = abi
-        .split_once('.')
-        .and_then(|(major, minor)| Some((number(major)?, number(minor)?)))
-    else {
+    let (major, minor) = abi.split_once('.')?;
+    Some((number(major)?, number(minor)?))
+}
+
+/// Why this host cannot run a mod whose `mod.toml` says `abi = "<major>.<minor>"`, or `None` if it
+/// can: the major must match and the minor be at most the host's.
+pub fn abi_refusal(abi: &str) -> Option<String> {
+    let (host_major, host_minor) = (pengvin_mod::ABI_VERSION, pengvin_mod::ABI_MINOR);
+    let Some((major, minor)) = abi_version(abi) else {
         return Some(format!(
             "invalid mod.toml: abi must be a mod interface version such as \"{host_major}.{host_minor}\""
         ));
