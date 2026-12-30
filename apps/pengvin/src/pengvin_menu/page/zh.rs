@@ -488,6 +488,18 @@ fn line(s: &str) -> String {
             if let Some(value) = s.strip_suffix(" *") {
                 return format!("{} *", line(value));
             }
+            if let Some((preset, value)) = s
+                .strip_prefix("The ")
+                .and_then(|v| v.strip_suffix('.'))
+                .and_then(|v| v.split_once(" preset uses "))
+            {
+                return format!("“{}”预设使用 {}。", line(preset), line(value));
+            }
+            if let Some(preset @ ("PS5" | "PS5 Pro" | "Xbox Series S" | "Xbox Series X" | "Handheld")) =
+                s.strip_prefix("Custom ")
+            {
+                return format!("自定义 {}", line(preset));
+            }
             if let Some(button) = s.strip_suffix(" does nothing.") {
                 return format!("{button} 键不执行任何操作。");
             }

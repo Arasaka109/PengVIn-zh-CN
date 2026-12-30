@@ -14615,3 +14615,23 @@ msgstr "游戏启动前编译着色器时（例如基准测试或实验）为其
 #: apps/pengvin/src/settings.rs
 msgid "Maximum swap usage."
 msgstr "交换空间的最大用量。"
+
+#: apps/pengvin/src/mod_builds.rs
+msgid "PengVIn's source checkout is missing. Update PengVIn, then try again."
+msgstr "缺少 PengVIn 源码副本。请更新 PengVIn 后重试。"
+
+#: apps/pengvin/src/mod_builds.rs
+msgid "PengVIn's source checkout holds another build. Update PengVIn, then try again."
+msgstr "PengVIn 源码副本对应的是另一个版本。请更新 PengVIn 后重试。"
+
+#: apps/pengvin/src/mod_builds.rs
+msgid "This PengVIn has no source checkout to build mods from."
+msgstr "此 PengVIn 没有可用于构建模组的源码副本。"
+
+#: apps/pengvin/src/mod_builds.rs
+msgid "An update is running. Try again when it finishes."
+msgstr "正在进行更新。请在更新结束后重试。"
+
+#: apps/pengvin/src/gui/mods/update.rs
+msgid "The catalog is not loaded."
+msgstr "模组目录尚未加载。"
