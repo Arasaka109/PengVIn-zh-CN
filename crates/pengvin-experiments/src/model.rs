@@ -19,6 +19,8 @@ pub const PROTOCOL: u16 = MAX_RAM;
 pub const PROTOCOLS: std::ops::RangeInclusive<u16> = 1..=PROTOCOL;
 pub const DELTA_LIMIT: usize = 1 << 20;
 pub const FAILURE_LIMIT: u32 = 2;
+/// The most experiments one `List` answer names.
+pub const LISTED: usize = 64;
 pub const SESSION_FAILURE_LIMIT: u32 = 3;
 pub const EXPANDED_LIMIT: usize = 16 << 20;
 pub const DAY_US: u64 = 86_400_000_000;
@@ -33,6 +35,12 @@ pub fn hex(s: &str, len: usize) -> bool {
 }
 pub fn printable(s: &str, limit: usize) -> bool {
     s.len() <= limit && !s.chars().any(char::is_control)
+}
+/// Whether an exit code is a fault's signal.
+pub fn crashed(exit_code: i32) -> bool {
+    [libc::SIGILL, libc::SIGTRAP, libc::SIGBUS, libc::SIGFPE, libc::SIGSEGV]
+        .iter()
+        .any(|signal| exit_code == 128 + signal)
 }
 pub fn wait_ms(shots: &[pengvin_core::measurement::scene::Shot]) -> u64 {
     shots.iter().map(|shot| u64::from(shot.wait_ms)).sum()
@@ -1394,6 +1402,8 @@ impl Execution {
             );
         }
         Some(match stop.end.unwrap_or_default() {
+            End::Killed if stop.exit_code.is_some_and(crashed) => "The title crashed",
+            End::Killed if stop.exit_code == Some(128 + libc::SIGABRT) => "The title ended itself after an error",
             End::Killed => "The benchmark process was killed",
             End::Interrupted => "The benchmark was interrupted",
             End::NoGameplay => "The title never reached gameplay",

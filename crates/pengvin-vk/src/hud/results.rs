@@ -246,13 +246,26 @@ fn segment_fps(samples: &[FrameSample], segment: Segment) -> Option<f64> {
     (count > 0).then(|| count as f64 * 1e9 / total as f64)
 }
 
-pub(super) fn curtain(output: (u32, u32)) -> Canvas {
+/// What the screen that hides the world says while the title moves the player.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Curtain {
+    /// To the start of a benchmark.
+    Loading,
+    /// Back to where they were before it.
+    GoingBack,
+}
+
+pub(super) fn curtain(output: (u32, u32), curtain: Curtain) -> Canvas {
     let (width, height) = (output.0 as usize, output.1 as usize);
     let mut canvas = Canvas::new(width, height, PAGE, atlas_for_rows(output.1));
+    let text = match curtain {
+        Curtain::Loading => "Loading benchmark...",
+        Curtain::GoingBack => "Going back...",
+    };
     canvas.heading(
         width as i32 / 2,
         height as i32 / 2,
-        "Loading benchmark...",
+        text,
         TEXT,
         Align::Center,
     );

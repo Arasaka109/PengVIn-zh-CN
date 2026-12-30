@@ -142,7 +142,7 @@ impl Recipe<'_> {
             hasher.update(b"nvk-sfu-v1");
         }
         hasher.update(&(code.len() as u64).to_le_bytes());
-        if self.options.target.nvidia_shapes
+        if (self.options.target.nvidia_shapes || self.options.target.recodes())
             && matches!(self.stage, HwStage::Ms | HwStage::Ps | HwStage::Vs)
             && matches!(self.program, Program::Title)
             && !self.options.long_sun_depth
@@ -1226,6 +1226,21 @@ impl GraphicsTemplate {
 
     fn staging(&self, targets: &Targets) -> Staging<'_> {
         self.staging_at(targets, self.mip_bias())
+    }
+
+    /// One for each mip bias a setting can give it, the one of now first.
+    fn stagings(&self, targets: &Targets) -> impl Iterator<Item = Staging<'_>> {
+        let mut biases = vec![self.mip_bias()];
+        if self.imposters {
+            biases.extend(super::imposters::mip_biases());
+        } else if self.roads {
+            biases.extend(super::road_detail::mip_biases());
+        }
+        biases[1..].sort_unstable();
+        biases.dedup();
+        let targets = *targets;
+        let now = biases[0];
+        biases.into_iter().enumerate().filter(move |&(k, bias)| k == 0 || bias != now).map(move |(_, bias)| self.staging_at(&targets, bias))
     }
 
     fn staging_at(&self, targets: &Targets, mip_bias: i16) -> Staging<'_> {
@@ -2769,6 +2784,10 @@ impl Shipped {
         self.pso.variant_key(&self.targets).expect("a shipped graphics pipeline")
     }
 
+    pub(crate) fn has_mip_biases(&self) -> bool {
+        self.pso.has_mip_biases()
+    }
+
     pub(crate) fn build(&self) -> (Built, Option<Refusal>) {
         self.pso.build_variant(&self.targets)
     }
@@ -2865,6 +2884,10 @@ impl PipelineState {
         Some(self.graphics_template()?.staging(targets).key())
     }
 
+    pub(crate) fn has_mip_biases(&self) -> bool {
+        self.graphics_template().is_some_and(|t| t.imposters || t.roads)
+    }
+
     pub(crate) fn build_variant(&self, targets: &Targets) -> (Built, Option<Refusal>) {
         let Some(t) = self.graphics_template() else {
             return (Built::Failed, Refusal::new(String::new(), Why::Unbuilt("no graphics template")));
@@ -2872,7 +2895,17 @@ impl PipelineState {
         let Some(vk) = backend::get() else {
             return (Built::Failed, Refusal::new(programs_name(&t.programs), Why::Unbuilt("no device")));
         };
-        t.staging(targets).precompile(vk)
+        let mut made = (Built::Cached, None);
+        for staging in t.stagings(targets) {
+            let (built, why) = staging.precompile(vk);
+            made.1 = made.1.or(why);
+            match built {
+                Built::Failed => return (Built::Failed, made.1),
+                Built::Compiled => made.0 = Built::Compiled,
+                Built::Cached => {}
+            }
+        }
+        made
     }
 
     pub(crate) fn variant_translations(
@@ -2881,7 +2914,7 @@ impl PipelineState {
         visit: &mut EachTranslation<'_>,
     ) {
         if let Some(t) = self.graphics_template() {
-            t.staging(targets).translations(visit);
+            t.stagings(targets).for_each(|staging| staging.translations(visit));
         }
     }
 
@@ -2892,7 +2925,7 @@ impl PipelineState {
         visit: &mut EachObject<'_>,
     ) {
         if let Some(t) = self.graphics_template() {
-            t.staging(targets).objects(vk, visit);
+            t.stagings(targets).for_each(|staging| staging.objects(vk, visit));
         }
     }
 
@@ -3067,11 +3100,15 @@ fn anticipate_material(program: &Arc<CompactCompute>) {
 /// Culls the lights and windows of distant buildings and writes the counts of the draws that tint them.
 const COUNTS_LIGHT_DRAWS: u32 = 0x45c8_3551;
 
-fn build_compute_pso(mut cs: NativeProgram, compact: bool) -> PipelineState {
-    super::pro_shadows::apply(&mut cs);
-    super::sun_rays::apply(&mut cs);
-    super::sun_levels::apply(&mut cs);
+pub(super) fn rewrite_compute(cs: &mut NativeProgram) {
+    super::pro_shadows::apply(cs);
+    super::sun_rays::apply(cs);
+    super::sun_levels::apply(cs);
     super::c2::classify(&mut cs.code);
+}
+
+fn build_compute_pso(mut cs: NativeProgram, compact: bool) -> PipelineState {
+    rewrite_compute(&mut cs);
     let (threads, sgprs) = match &cs.io {
         StageIo::Cs(io) | StageIo::As(native::AmplificationIo { cs: io, .. }) => (io.threads, io.user_sgprs()),
         _ => ([1; 3], 30),
@@ -5266,20 +5303,32 @@ fn calls_its_fetch(code: &[u8]) -> bool {
     pengvin_shader::gfx10::decode(code).is_ok_and(|insts| insts.iter().filter(|i| i.name() == Some("s_swappc_b64")).count() == 1)
 }
 
-/// Whether `file` is a vertex shader that calls its fetch out of line, so that its input layout is
-/// part of the stage object made from it.
-pub(crate) fn fetches_out_of_line(file: &[u8]) -> bool {
-    swappc_vertex(file).is_some()
+/// The vertex programs of the shader files (by source hash) that call their fetch out of line, so
+/// that their input layout is part of the stage object made from them.
+pub(crate) type OutOfLine = HashMap<[u8; 16], NativeProgram>;
+
+pub(crate) fn out_of_line(files: &HashMap<[u8; 16], Vec<u8>>, threads: usize) -> Result<OutOfLine, String> {
+    let files: Vec<_> = files.iter().collect();
+    let per = files.len().div_ceil(threads.max(1)).max(1);
+    let found = std::thread::scope(|scope| {
+        let parts: Vec<_> = files
+            .chunks(per)
+            .map(|chunk| scope.spawn(move || chunk.iter().filter_map(|(h, f)| swappc_vertex(f).map(|vs| (**h, vs))).collect::<Vec<_>>()))
+            .collect();
+        super::shipped::collect_chunks(parts)
+    })?;
+    Ok(found.into_iter().collect())
 }
 
-/// D31: whether `declared` gives the vertex shader `file` each input it reads as the layout
-/// `recovered` by [`file_layouts`] does ([`pengvin_shader::linkage::declares_what_is_read`]).
-pub(crate) fn declares_what_is_read(file: &[u8], recovered: &[InputElement], declared: &[InputElement]) -> bool {
-    let (Some(vs), Ok(container)) = (swappc_vertex(file), Container::parse(file)) else { return false };
-    pengvin_shader::linkage::declares_what_is_read(&container, &vs, recovered, declared).unwrap_or(false)
+/// D31: whether `declared` gives the vertex shader `file`, whose program is `vs`, each input it
+/// reads as the layout `recovered` by [`file_layouts`] does
+/// ([`pengvin_shader::linkage::declares_what_is_read`]).
+pub(crate) fn declares_what_is_read(file: &[u8], vs: &NativeProgram, recovered: &[InputElement], declared: &[InputElement]) -> bool {
+    Container::parse(file)
+        .is_ok_and(|container| pengvin_shader::linkage::declares_what_is_read(&container, vs, recovered, declared).unwrap_or(false))
 }
 
-/// D31: per vertex shader file (by source hash) that calls its fetch out of line, the input layout
+/// D31: per vertex shader file of `swappc` ([`out_of_line`] of `files`), the input layout
 /// the archive's own pipelines with that file were compiled against, as their inline fetch reads
 /// it ([`pengvin_shader::linkage::fetch_layout`]). A stream description naming the file links
 /// its fetch from its layout (#35), so a pipeline made from the file with this layout makes the
@@ -5288,11 +5337,10 @@ pub(crate) fn declares_what_is_read(file: &[u8], recovered: &[InputElement], dec
 pub(crate) fn file_layouts(
     db: &super::shipped::Shipped,
     files: &HashMap<[u8; 16], Vec<u8>>,
+    swappc: &OutOfLine,
     threads: usize,
 ) -> Result<HashMap<[u8; 16], Vec<InputElement>>, String> {
     use pengvin_shader::linkage::{FetchRead, fetch_layout, inline_fetch};
-    let swappc: HashMap<[u8; 16], NativeProgram> =
-        files.iter().filter_map(|(h, f)| swappc_vertex(f).map(|vs| (*h, vs))).collect();
     let entries: Vec<usize> = (0..db.graphics_count()).collect();
     let per = entries.len().div_ceil(threads.max(1)).max(1);
     let read = |k: usize| -> Option<([u8; 16], Option<Vec<FetchRead>>)> {

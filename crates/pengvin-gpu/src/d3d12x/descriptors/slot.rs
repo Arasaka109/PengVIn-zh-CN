@@ -34,6 +34,9 @@ pub(crate) fn heap_destroyed(desc: [u32; 4], start: u64) {
     if desc[0] == 0 && desc[2] & 1 != 0 {
         crate::d3d12x::bindless_split::heap_gone(start);
     }
+    if desc[2] & 1 != 0 {
+        mirror::heap_gone(desc[0], start);
+    }
     crate::d3d12x::slot_map::heap_gone(desc[0], start);
     if desc[0] == 1 {
         super::world_samplers::forget(start, u64::from(desc[1].max(1)) * u64::from(SAMPLER_INCREMENT));

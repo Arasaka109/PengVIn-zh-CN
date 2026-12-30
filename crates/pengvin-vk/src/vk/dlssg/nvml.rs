@@ -67,12 +67,20 @@ pub(in crate::vk) fn answer<const WHOSE: usize>(library: *mut c_void, stand_in: 
 }
 
 unsafe fn place<const WHOSE: usize>(library: *mut c_void) -> Result<(), String> {
-    let slot = unsafe { slot(library, c"dlopen") }.ok_or("NVIDIA's library does not open NVML itself")?;
+    unsafe { redirect(library, c"dlopen", open::<WHOSE> as *const ()) }
+}
+
+/// Has `library` call `to` where it calls the C library's `name`.
+///
+/// # Safety
+/// `to` has the C signature of `name`, and nothing runs in `library` meanwhile.
+pub(in crate::vk) unsafe fn redirect(library: *mut c_void, name: &CStr, to: *const ()) -> Result<(), String> {
+    let slot = unsafe { slot(library, name) }.ok_or_else(|| format!("NVIDIA's library does not call {name:?}"))?;
     let page = slot as usize & !(PAGE - 1);
     if unsafe { libc::mprotect(page as *mut c_void, PAGE, libc::PROT_READ | libc::PROT_WRITE) } != 0 {
-        return Err(format!("the NVML stand-in: {}", std::io::Error::last_os_error()));
+        return Err(format!("redirecting {name:?} of NVIDIA's library: {}", std::io::Error::last_os_error()));
     }
-    unsafe { slot.write(open::<WHOSE> as *const () as usize) };
+    unsafe { slot.write(to as usize) };
     Ok(())
 }
 

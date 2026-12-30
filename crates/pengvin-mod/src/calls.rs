@@ -7,7 +7,7 @@
 //! up or the mod ends it: what is said is for the mod to play.
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
-use std::sync::Arc;
+use std::sync::{Arc, Mutex, MutexGuard};
 
 use crate::Utf8;
 
@@ -138,21 +138,63 @@ pub struct Calls<'a> {
     pub(crate) line: &'a LineApi,
 }
 
-unsafe extern "C" fn news<C: Caller>(user: usize, id: u32, news: u32) {
-    // SAFETY: `Calls::start` leaked a `C` there.
-    let caller = unsafe { &*(user as *const C) };
+/// Who this mod's calls are with, until each hears its last news. A callback finds its caller here,
+/// so one that comes after that finds none.
+struct Callers {
+    kept: Vec<(usize, Arc<dyn Caller>)>,
+    last: usize,
+}
+
+static CALLERS: Mutex<Callers> = Mutex::new(Callers { kept: Vec::new(), last: 0 });
+
+fn callers() -> MutexGuard<'static, Callers> {
+    CALLERS.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+/// Lets go of the caller that is `user`.
+fn forget(user: usize) {
+    let gone = {
+        let mut callers = callers();
+        let at = callers.kept.iter().position(|&(u, _)| u == user);
+        at.map(|at| callers.kept.remove(at))
+    };
+    // Outside the lock: a caller's `Drop` can make calls.
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(gone)));
+}
+
+/// Lets go of every caller: the mod shuts down, and the host tells none of them anything any more.
+pub(crate) fn forget_all() {
+    let kept = std::mem::take(&mut callers().kept);
+    let _ = catch_unwind(AssertUnwindSafe(|| drop(kept)));
+}
+
+unsafe extern "C" fn news(user: usize, id: u32, news: u32) {
+    let caller = callers().kept.iter().find(|&&(u, _)| u == user).map(|(_, c)| Arc::clone(c));
+    let Some(caller) = caller else { return };
     let _ = catch_unwind(AssertUnwindSafe(|| caller.news(id, news)));
+    // The end of the call is the last it hears.
+    if (CALL_HUNG_UP..=CALL_REFUSED).contains(&news) {
+        drop(caller);
+        forget(user);
+    }
 }
 
 impl Calls<'_> {
-    /// Has the phone ring or dial; the call's id. `caller` is kept until the title closes. See
-    /// [`CallsApi::start`].
+    /// Has the phone ring or dial; the call's id. `caller` is kept until the call's last news, or
+    /// until the mod shuts down. See [`CallsApi::start`].
     pub fn start<C: Caller>(&self, call: &Call<'_>, caller: Arc<C>) -> Option<u32> {
         let (picture_width, picture_height, picture) = call.picture.unwrap_or_default();
         if picture.len() as u64 != u64::from(picture_width) * u64::from(picture_height) * 4 {
             return None;
         }
-        let user = Arc::into_raw(caller);
+        // There before the host can tell it anything.
+        let user = {
+            let mut callers = callers();
+            callers.last += 1;
+            let user = callers.last;
+            callers.kept.push((user, caller));
+            user
+        };
         let desc = CallDesc {
             size: size_of::<CallDesc>() as u32,
             flags: call.flags,
@@ -161,14 +203,14 @@ impl Calls<'_> {
             picture_width,
             picture_height,
             title_picture: call.title_picture,
-            on_news: Some(news::<C>),
-            user: user as usize,
+            on_news: Some(news),
+            user,
         };
         // SAFETY: `desc` and what it lends live across the call; the host copies them.
         let id = unsafe { (self.api.start)(self.api.ctx, &desc) };
         if id == 0 {
-            // SAFETY: from `into_raw` above, and the host kept nothing of it.
-            drop(unsafe { Arc::from_raw(user) });
+            // The host kept nothing of it.
+            forget(user);
         }
         (id != 0).then_some(id)
     }

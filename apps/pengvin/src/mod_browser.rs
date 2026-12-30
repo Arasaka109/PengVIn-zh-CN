@@ -2119,31 +2119,11 @@ fn resolve_source_tree(repo: &Path, root: &Path, item: &CatalogMod) -> String {
     item.source_tree.clone()
 }
 
-fn search_path() -> OsString {
-    let mut dirs: Vec<PathBuf> = std::env::var_os("PATH")
-        .map(|v| std::env::split_paths(&v).collect())
-        .unwrap_or_default();
-    let cargo_bin = paths::home().join(".cargo/bin");
-    if !dirs.contains(&cargo_bin) {
-        dirs.push(cargo_bin);
-    }
-    std::env::join_paths(dirs).unwrap_or_default()
-}
-
 fn on_path(tool: &str, path: &OsString) -> bool {
     if tool.contains('/') {
         return Path::new(tool).is_file();
     }
     std::env::split_paths(path).any(|dir| dir.join(tool).is_file())
-}
-
-/// The Rust version PengVIn is built with, which its installer sets up without making it Rustup's default.
-fn rust_channel() -> Result<String> {
-    let toolchain: toml::Table = toml::from_str(include_str!("../../../rust-toolchain.toml"))?;
-    toolchain["toolchain"]["channel"]
-        .as_str()
-        .map(str::to_owned)
-        .context("missing Rust toolchain")
 }
 
 /// Whether the source or the user's environment picks the toolchain Rustup runs in `checkout`.
@@ -2238,7 +2218,7 @@ fn build_mod_artifact(
         return Err(anyhow::Error::new(Cancelled));
     }
     ensure!(item.has_source(), "{} does not include source code in the mods branch", item.name);
-    let path = search_path();
+    let path = crate::setup::tool::search_path();
     ensure!(
         on_path("cargo", &path),
         "Building {} needs Rust: install Rustup (https://rustup.rs), then try again.",
@@ -2260,7 +2240,7 @@ fn build_mod_artifact(
         checkout.join(&item.path).join("Cargo.toml")
     };
     ensure!(manifest.is_file(), "{} source manifest missing at {}", item.name, manifest.display());
-    let toolchain = if picks_toolchain(checkout) { None } else { Some(rust_channel()?) };
+    let toolchain = if picks_toolchain(checkout) { None } else { Some(crate::setup::tool::rust_channel()?) };
     let locked = has_lockfile(checkout, &manifest, &path, toolchain.as_deref());
 
     let log_file = File::create(log).with_context(|| log.display().to_string())?;

@@ -74,8 +74,8 @@ msgid "Custom {preset}: some graphics settings differ from the preset."
 msgstr "自定义 {preset}：部分图形设置与预设不同。"
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "{preset} preset, from the Graphics page."
-msgstr "{preset} 预设，来自画质页面。"
+msgid "{preset} preset, from the Performance page."
+msgstr "{preset} 预设，来自性能页面。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Profile {name}"
@@ -606,7 +606,7 @@ msgid "No setting matches the search. Dev options adds the Profiling and Dev gro
 msgstr "没有匹配搜索条件的设置。开启“开发者选项”可显示性能分析与开发分组。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "CPU priority"
+msgid "CPU Priority"
 msgstr "CPU 优先级"
 
 #: crates/pengvin-gui/ui/app.slint
@@ -868,6 +868,10 @@ msgstr "所有程序将关闭，当前用户将注销。"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Log in again within 3 minutes to keep it until you restart. If the screen stays dark, wait: NVIDIA’s driver comes back by itself."
 msgstr "请在 3 分钟内重新登录，以保留该驱动直至重启。如果屏幕一直黑屏，请等待系统自动恢复 NVIDIA 驱动。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Your card may run slower if PengVIn can’t get the missing firmware for {folder}."
+msgstr "如果 PengVIn 无法获取 {folder} 中缺少的固件，显卡性能可能会下降。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Switch and log out"
@@ -8942,8 +8946,16 @@ msgid "A switch is still waiting for you to log in."
 msgstr "驱动切换仍在等待你登录。"
 
 #: apps/pengvin/src/run/nouveau.rs
-msgid "This PC has no login screen to come back to. Use “pengvin driver” from a console."
-msgstr "此电脑没有可返回的登录界面。请在控制台使用“pengvin driver”。"
+msgid "This PC has no login screen to come back to. Use “{command}” from a console."
+msgstr "此电脑没有可返回的登录界面。请在控制台使用“{command}”。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Preparing graphics firmware…"
+msgstr "正在准备显卡固件…"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "PengVIn couldn’t use the graphics firmware, so nothing changed."
+msgstr "PengVIn 无法使用显卡固件，未做任何更改。"
 
 #: apps/pengvin/src/run/nouveau.rs
 msgid "This desktop didn’t ask for your password."
@@ -9726,16 +9738,16 @@ msgid "Ray-Traced Reflections"
 msgstr "光追反射"
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray Tracing on Custom: reflections in glass, water and shiny surfaces."
-msgstr "光追为“自定义”时生效：玻璃、水面与光滑表面的反射。"
+msgid "Reflections in glass, water and shiny surfaces."
+msgstr "玻璃、水面与光滑表面的反射。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Ray-Traced Lighting"
 msgstr "光追光照"
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray Tracing on Custom: global illumination, light bouncing off nearby surfaces."
-msgstr "光追为“自定义”时生效：全局光照（光线在周围表面的反射）。"
+msgid "Global illumination, light bouncing off nearby surfaces."
+msgstr "全局光照（光线在周围表面的反射）。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Full-Resolution Reflections"
@@ -9758,8 +9770,8 @@ msgid "Ray-Traced Shadows"
 msgstr "光追阴影"
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray Tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."
-msgstr "光追为“自定义”时生效：太阳与光源的光线追踪阴影。"
+msgid "The sun's and lights' ray-traced shadows, where the title casts them."
+msgstr "太阳与光源的光线追踪阴影。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Sharp Sun Shadows"
@@ -10062,6 +10074,14 @@ msgid "Set to 0 to release the DualSense triggers."
 msgstr "设为 0 释放 DualSense 自适应扳机阻力。"
 
 #: apps/pengvin/src/settings.rs
+msgid "Accelerator Resistance Point"
+msgstr "油门阻力点"
+
+#: apps/pengvin/src/settings.rs
+msgid "Adds a resistance point partway through R2 while driving."
+msgstr "驾驶时在 R2 行程中段增加一个阻力点。"
+
+#: apps/pengvin/src/settings.rs
 msgid "Rumble Strength"
 msgstr "震动强度"
 
@@ -10078,12 +10098,12 @@ msgid "Use PengVIn’s rumble strength for detailed grip feedback over USB or th
 msgstr "通过 USB 或 Puck 连接时，使用 PengVIn 的振动强度设置提供细腻的握把反馈。"
 
 #: apps/pengvin/src/settings.rs
-msgid "USB Haptics Strength"
-msgstr "USB 触觉反馈强度"
+msgid "DualSense Haptics Strength"
+msgstr "DualSense 触觉反馈强度"
 
 #: apps/pengvin/src/settings.rs
-msgid "How strongly a wired DualSense's haptics play."
-msgstr "有线连接 DualSense 时的触觉反馈强度。"
+msgid "How strongly a DualSense's haptics play."
+msgstr "DualSense 的触觉反馈强度。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Light Bar Color"
@@ -12368,10 +12388,6 @@ msgid "Pauses {program} while you play."
 msgstr "游戏时会暂停 {program}。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Your card may run much slower: its firmware is missing from {folder}."
-msgstr "你的显卡可能会慢很多：{folder} 中缺少它的固件。"
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "Get newer firmware from NVIDIA?"
 msgstr "要从 NVIDIA 获取更新的固件吗？"
 
@@ -13915,10 +13931,6 @@ msgid ""
 "PengVIn couldn’t save the current driver for recovery, so nothing changed."
 msgstr "PengVIn 无法保存当前驱动以便恢复，因此没有做任何更改。"
 
-#: apps/pengvin/src/run/nouveau.rs
-msgid "PengVIn couldn’t use the newer firmware, so nothing changed."
-msgstr "PengVIn 无法使用更新的固件，因此没有做任何更改。"
-
 #: apps/pengvin/src/run/plan.rs
 msgid "DualSense speaker and Bluetooth haptics need a visible hidraw device."
 msgstr "DualSense 扬声器和蓝牙触觉反馈需要可见的 hidraw 设备。"
@@ -14319,3 +14331,287 @@ msgstr "性能测试帧率上限"
 #: apps/pengvin/src/setup/tool.rs
 msgid "NVIDIA cards need PengVIn's nvk package."
 msgstr "NVIDIA 显卡需要 PengVIn 的 nvk 包。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Keep this driver, or your PC restarts with NVIDIA’s."
+msgstr "请选择保留此驱动，否则电脑会重启并换回 NVIDIA 的驱动。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Go to {setting}"
+msgstr "前往“{setting}”"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "While playing"
+msgstr "游戏运行时"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Stay open"
+msgstr "保持打开"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Hide"
+msgstr "隐藏"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Hide, then quit"
+msgstr "隐藏后退出"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Click a result to open it in its place."
+msgstr "点击搜索结果即可跳转到对应位置。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Right-click a slider to type your own value."
+msgstr "右键点击滑块可手动输入数值。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Confirm the switch before and after you log in. If the screen stays dark, wait: your PC restarts with NVIDIA’s driver."
+msgstr "登录前后都需要确认切换。如果屏幕一直是黑的，请等待：电脑会重启并换回 NVIDIA 的驱动。"
+
+#: crates/pengvin-gui/ui/ask.slint
+msgid "Confirm driver switch"
+msgstr "确认切换驱动"
+
+#: crates/pengvin-gui/ui/ask.slint
+msgid "Do all your monitors have a picture?"
+msgstr "所有显示器都有画面吗？"
+
+#: crates/pengvin-gui/ui/ask.slint
+msgid "Your PC restarts with its old driver in {seconds} seconds."
+msgstr "{seconds} 秒后电脑将重启并换回原来的驱动。"
+
+#: crates/pengvin-gui/ui/kit.slint
+msgid "Preview"
+msgstr "预览"
+
+#: crates/pengvin-gui/ui/kit.slint
+msgid "Move over an option to see it here."
+msgstr "将鼠标移到选项上即可在此预览。"
+
+#: crates/pengvin-gui/ui/kit.slint
+msgid "No preview yet."
+msgstr "暂无预览。"
+
+#: crates/pengvin-gui/ui/kit.slint
+msgid "Your setting"
+msgstr "当前设置"
+
+#: crates/pengvin-gui/ui/kit.slint
+msgid "Yours: {value}"
+msgstr "当前：{value}"
+
+#: apps/pengvin/src/graphics_ui.rs
+msgid "The {preset} preset uses {value}."
+msgstr "“{preset}”预设使用 {value}。"
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "{count} more"
+msgstr "另外 {count} 项"
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "Apply {preset} to {count} settings across every graphics page?"
+msgstr "将“{preset}”应用到所有画质页面的 {count} 项设置吗？"
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "Enter a ratio wider than 16:9 and up to 32:9, such as 24:10."
+msgstr "请输入宽于 16:9 且不超过 32:9 的比例，例如 24:10。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Follow the title or choose a color. Right-click to type a color code."
+msgstr "可跟随游戏或自选颜色。右键点击可输入颜色代码。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Draws fewer pixels, then rebuilds the full picture."
+msgstr "先渲染较少的像素，再重建出完整画面。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Requires the PengVIn page in the pause menu."
+msgstr "需要暂停菜单中的 PengVIn 页面。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Lower is faster and blurrier."
+msgstr "数值越低，速度越快，画面越模糊。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Smoother motion, slightly more latency."
+msgstr "画面运动更流畅，延迟略有增加。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Shown frames for each rendered one."
+msgstr "每个渲染帧对应显示的帧数。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Linux is using a slow clock ({clock}), which lowers the frame rate."
+msgstr "Linux 正在使用较慢的时钟源（{clock}），会降低帧率。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "System Clock"
+msgstr "系统时钟"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Crashed"
+msgstr "已崩溃"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Ended itself after an error"
+msgstr "出错后自行退出"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "an upscaler"
+msgstr "一种超分辨率技术"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Use {upscaler}"
+msgstr "使用 {upscaler}"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Turn it off"
+msgstr "将其关闭"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Raise it"
+msgstr "调高此项"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Can download over 1 GB"
+msgstr "下载量可能超过 1 GB"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "From Apex Compute"
+msgstr "来自 Apex Compute"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "1 to 1000, or 0 for no limit"
+msgstr "1 到 1000，0 表示不限制"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "{low} to {high}"
+msgstr "{low} 到 {high}"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Width x height, e.g. 2560x1440"
+msgstr "宽 x 高，例如 2560x1440"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Color code, e.g. #ff8800"
+msgstr "颜色代码，例如 #ff8800"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Adjust it in Graphics settings."
+msgstr "请在画质设置中调整。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The desktop can’t find your distribution’s NVK driver: its nouveau_icd file is missing from /usr/share/vulkan/icd.d."
+msgstr "桌面环境找不到发行版的 NVK 驱动：/usr/share/vulkan/icd.d 中缺少它的 nouveau_icd 文件。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Your desktop can’t use your graphics card: NVK’s nouveau_icd file is missing from /usr/share/vulkan/icd.d."
+msgstr "桌面环境无法使用你的显卡：/usr/share/vulkan/icd.d 中缺少 NVK 的 nouveau_icd 文件。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Close {programs} or restart, then switch the driver."
+msgstr "请关闭 {programs} 或重启电脑，然后再切换驱动。"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Sound"
+msgstr "声音"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "VSync and Latency"
+msgstr "垂直同步与延迟"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Frame Rate Limits"
+msgstr "帧率限制"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Engine"
+msgstr "引擎"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Behavior"
+msgstr "行为"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Weather and Picture"
+msgstr "天气与画面"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Glass, Paint and Water"
+msgstr "玻璃、车漆和水面"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Camera & HUD"
+msgstr "镜头与 HUD"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Camera"
+msgstr "镜头"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "HUD"
+msgstr "HUD"
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Startup and Menu"
+msgstr "启动与菜单"
+
+#: apps/pengvin/src/settings.rs
+msgid "Bluetooth Speaker Gain (dB)"
+msgstr "蓝牙扬声器增益 (dB)"
+
+#: apps/pengvin/src/settings.rs
+msgid "USB keeps its usual volume."
+msgstr "USB 连接时音量保持不变。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Play new dispatch calls through the controller speaker."
+msgstr "通过手柄扬声器播放新的警方调度呼叫。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Police Radio"
+msgstr "警用电台"
+
+#: apps/pengvin/src/settings.rs
+msgid "Play nearby police chatter through the controller speaker."
+msgstr "通过手柄扬声器播放附近警察的通话。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Police Scanner"
+msgstr "警用扫描仪"
+
+#: apps/pengvin/src/settings.rs
+msgid "Audio Haptics"
+msgstr "音频触觉反馈"
+
+#: apps/pengvin/src/settings.rs
+msgid "Turn off to use ordinary rumble on a DualSense."
+msgstr "关闭后，DualSense 使用普通震动。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Mix Rumble with Audio Haptics"
+msgstr "震动与音频触觉反馈混合"
+
+#: apps/pengvin/src/settings.rs
+msgid "Add the title’s rumble while DualSense haptics play."
+msgstr "在 DualSense 触觉反馈播放时叠加游戏的震动。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Bluetooth Haptics Gain (dB)"
+msgstr "蓝牙触觉反馈增益 (dB)"
+
+#: apps/pengvin/src/settings.rs
+msgid "Lower this to soften feedback without changing USB strength."
+msgstr "调低可减弱反馈，不影响 USB 连接时的强度。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Memory reserved for other applications."
+msgstr "为其他应用保留的内存。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Memory reserved for other applications while shaders compile before the title starts, as for a benchmark or an experiment."
+msgstr "游戏启动前编译着色器时（例如基准测试或实验）为其他应用保留的内存。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Maximum swap usage."
+msgstr "交换空间的最大用量。"

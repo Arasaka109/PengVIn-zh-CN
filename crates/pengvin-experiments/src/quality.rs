@@ -93,10 +93,10 @@ impl Trace {
             return Some("The gameplay camera was not verified".into());
         }
         if kind == Scene::RushHour {
-            use pengvin_core::measurement::rush_hour::DURATION;
+            use pengvin_core::measurement::rush_hour::{DURATION, lasted};
             let seconds = DURATION as usize;
             if self.markers_us.as_slice() != [start, end]
-                || (end - start).abs_diff(seconds as u64 * 1_000_000) > 500_000
+                || !lasted(std::time::Duration::from_micros(end - start))
                 || self.views.len() != seconds
                 || reference.views.len() != seconds
             {
@@ -104,7 +104,8 @@ impl Trace {
             }
             for (second, (view, other)) in self.views.iter().zip(&reference.views).enumerate() {
                 let expected = start.saturating_add(second as u64 * 1_000_000);
-                if view.at_us.abs_diff(expected) > 500_000
+                // The route runs on the title's clock, which falls behind below 15 FPS.
+                if view.at_us.saturating_add(500_000) < expected
                     || distance(view.player, other.player) > 8.
                     || distance(view.camera, other.camera) > 10.
                     || dot(view.forward, other.forward) < 35f32.to_radians().cos()

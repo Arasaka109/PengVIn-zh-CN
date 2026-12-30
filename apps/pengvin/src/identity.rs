@@ -1,5 +1,7 @@
 use std::net::{Ipv4Addr, Ipv6Addr};
 
+pub(crate) use pengvin_core::identity::without_home;
+
 pub(crate) const WITHHELD: char = '\0';
 
 /// The kernel log without the network's traffic, addresses, serial numbers and the names of the user and the PC.

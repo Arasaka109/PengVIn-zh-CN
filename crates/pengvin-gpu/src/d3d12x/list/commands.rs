@@ -1267,6 +1267,7 @@ impl CommandList {
             compareOp: func - 1,
             wide: u32::from(wide),
         };
+        crate::um::arena::card_waits();
         self.own(*b"WAIT", 0);
         self.plainly(|list| match vk.ctx.cmd_wait_memory(list.cmd, wait) {
             Ok(_) => {

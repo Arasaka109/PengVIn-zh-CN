@@ -2600,6 +2600,7 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
     if let Some(&target) = TRANSLATED_FOR.get() {
         return target;
     }
+    let settled = initialized().is_some() && crate::host_rt::settled();
     let target = match get() {
         Some(vk) => vk.shader_target,
         None => pengvin_shader::Target {
@@ -2638,13 +2639,14 @@ pub(crate) fn shader_target() -> pengvin_shader::Target {
         lane_textures: (target.nvidia_shapes || target.nvk_ir) && LANE_TEXTURES.on(),
         ..target
     };
-    pengvin_shader::Target {
+    let target = pengvin_shader::Target {
         ray_nodes: crate::host_rt::ray_nodes_now(target.ray_nodes),
         ray_lanes: (target.nvidia_shapes || target.nvk_ir) && crate::host_rt::ray_lanes_now(),
         ray_triangles: (target.nvidia_shapes || target.nvk_ir) && crate::host_rt::ray_triangles_now(),
         ray_traversal_primitive_culling: get().is_some_and(|vk| vk.ctx.extensions.ray_traversal_primitive_culling),
         ..target
-    }
+    };
+    if settled { *TRANSLATED_FOR.get_or_init(|| target) } else { target }
 }
 
 pub(super) fn shader_options(code: &[u8], stage: HwStage, input: &StageInputs) -> ShaderOptions {
@@ -2864,6 +2866,9 @@ pub(super) fn present_planes(
     if crate::frame::first_presented(&FIRST, presented) {
         pengvin_linux::crash::external::presented();
         tracing::info!("first frame presented");
+        if let Some(tell) = crate::d3d12x::ON_FIRST_PRESENT.get() {
+            tell();
+        }
     }
     if presented && accepted_present_reaches_limit(&ACCEPTED_PRESENTS, crate::frame::present_limit()) {
         stop_at_present_limit();

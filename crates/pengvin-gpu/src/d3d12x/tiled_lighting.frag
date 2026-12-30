@@ -1162,8 +1162,8 @@ vec2 split(float packed) {
 float seenBySun(ivec2 pixel, float raw, float own) {
     uint masks = sceneImage(0xbe0u);
     uint depths = sceneImage(0xdc0u);
-    vec2 wide = 1.0 / vec2(moduleSize(DIM_2D, masks, 0).xy);
-    vec2 deep = 1.0 / vec2(moduleSize(DIM_2D, depths, 0).xy);
+    vec2 wide = 1.0 / vec2(moduleSize(DIM_2D | PLACED, masks, 0).xy);
+    vec2 deep = 1.0 / vec2(moduleSize(DIM_2D | PLACED, depths, 0).xy);
     vec2 at = vec2(pixel);
     float far = abs(raw);
     float slack = bits(0x3b343958u) * far;

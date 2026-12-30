@@ -1132,16 +1132,16 @@ fn std_fd(handle: HANDLE) -> Option<RawFd> {
 
 /// Closes a file handle and returns a clone of its file, with the watchers' claims on it and
 /// whether it was opened from a mod overlay (`shown`). The claims outlive the handle, so each
-/// claim's `close` comes when the last of the handle and the returned claims is gone. None, with
-/// the handle left open, if it is not an open file or its file cannot be cloned.
+/// claim's `close` comes when the last of the handle and the returned claims is gone. None if it
+/// is not an open file, and, with the handle closed all the same, if its file cannot be cloned.
 pub fn take_std_file_claimed(handle: HANDLE) -> Option<(File, Option<Arc<file_hooks::Claims>>, bool)> {
     let arc = get_file(handle)?;
-    let cloned = arc.file.try_clone().ok()?;
+    let cloned = arc.file.try_clone();
     let claims = arc.claims.clone();
     let shown = arc.shown.is_some();
     drop(arc);
     crate::sync::CloseHandle(handle);
-    Some((cloned, claims, shown))
+    Some((cloned.ok()?, claims, shown))
 }
 
 pub struct Opened {

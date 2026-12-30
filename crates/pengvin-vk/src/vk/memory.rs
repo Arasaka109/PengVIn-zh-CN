@@ -3051,7 +3051,8 @@ impl Heap {
             } else {
                 pool.caller_min_block(false, device_local(self.ctx, kind), size)
             };
-            (whole, size.max(align).max(min_caller).next_multiple_of(self.granule(kind)))
+            let bytes = size.max(align).max(min_caller).next_multiple_of(self.granule(kind));
+            (whole && (kind != self.pages || size == bytes), bytes)
         };
         loop {
             let fitted = if targets && whole {

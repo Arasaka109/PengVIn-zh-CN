@@ -1201,6 +1201,14 @@ impl Controllers {
         icons::shown(named)
     }
 
+    /// No rumble is pending on this evdev connection, and either none ran or the host accepted
+    /// its stop. This says nothing about delivery over the air.
+    pub fn rumble_stopped(&self, id: u64) -> bool {
+        self.pads
+            .iter()
+            .any(|pad| pad.id == id && pad.pad.rumble_stopped())
+    }
+
     pub fn rumble(&mut self, id: u64, low: u16, high: u16) {
         if let Some(pad) = self.pads.iter_mut().find(|p| p.id == id) {
             pad.rumble(low, high);

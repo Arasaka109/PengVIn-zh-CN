@@ -43,9 +43,10 @@ impl Write {
     }
 }
 
-fn on(value: f32, [min, max, step]: [f32; 3]) -> f32 {
+pub(super) fn on(value: f32, [min, max, step]: [f32; 3]) -> f32 {
     let ticks = step.recip();
-    ((value * ticks).round() / ticks).clamp(min, max)
+    // Normalize a signed slider’s rounded -0.0 before displaying or saving it.
+    ((value * ticks).round() / ticks).clamp(min, max) + 0.0
 }
 
 pub const LOD_STEPS: [f32; 3] = [0.25, 3.0, 0.05];
@@ -249,7 +250,7 @@ impl<T> Labelled<T> {
 }
 
 /// The output rows of each Aspect Ratio row, made the first time that aspect is picked.
-static OUTPUT_ROWS: [OnceLock<Labelled<Option<Output>>>; AspectRatio::ALL.len()] = [const { OnceLock::new() }; AspectRatio::ALL.len()];
+static OUTPUT_ROWS: Mutex<Vec<(i32, &Labelled<Option<Output>>)>> = Mutex::new(Vec::new());
 
 /// The width over height the output rows are at: the Aspect Ratio row's, and the monitor's on Auto.
 fn output_aspect(aspect_row: i32) -> f32 {
@@ -259,9 +260,19 @@ fn output_aspect(aspect_row: i32) -> f32 {
     })
 }
 
+fn output_sizes(aspect_row: i32) -> Vec<(u32, u32)> {
+    shared::sizes(AspectRatio::at(aspect_row), output_aspect(aspect_row))
+}
+
 fn output_rows_at(aspect_row: i32) -> &'static Labelled<Option<Output>> {
     let configs = [crate::settings::get().display.output, inherited_settings().display.output];
-    OUTPUT_ROWS[aspect_row.clamp(0, LAST_ASPECT) as usize].get_or_init(|| Labelled::new(shared::output_rows(output_aspect(aspect_row), &configs)))
+    let mut made = OUTPUT_ROWS.lock().unwrap_or_else(|e| e.into_inner());
+    if let Some(&(_, rows)) = made.iter().find(|(row, _)| *row == aspect_row) {
+        return rows;
+    }
+    let rows = &*Box::leak(Box::new(Labelled::new(shared::output_rows(&output_sizes(aspect_row), &configs))));
+    made.push((aspect_row, rows));
+    rows
 }
 
 fn output_rows() -> &'static Labelled<Option<Output>> {
@@ -285,7 +296,7 @@ pub(super) fn seed() {
         store_frame_rate(of.frame_rate_interval());
         VSYNC_ENABLED.store(of.vsync_enabled(), Ordering::SeqCst);
         UPSCALER_BACKEND.store(display.upscaler as i32, Ordering::SeqCst);
-        UPSCALER_QUALITY.store(of.upscaler_quality(), Ordering::SeqCst);
+        store_quality(of.upscaler_quality());
         FG_BACKEND.store(display.frame_generation as i32, Ordering::SeqCst);
         FG_MODE.store(of.frame_gen_mode(), Ordering::SeqCst);
         NEURAL_MODEL.store(of.neural_model(), Ordering::SeqCst);
@@ -370,7 +381,7 @@ fn seed_picture(settings: &crate::settings::Settings) {
     }
     MINIMAP_ZOOM.store(of.minimap_zoom(), Ordering::SeqCst);
     tree_lod::set(of.tree_lod_distance());
-    ASPECT_RATIO.store(display.aspect_ratio.row(), Ordering::SeqCst);
+    store_aspect(display.aspect_ratio.row());
     VERBOSE_LOGGING.store(of.verbose_logging(), Ordering::SeqCst);
     OVERRIDES.fetch_or(fields, Ordering::Release);
 }
@@ -502,7 +513,27 @@ fn set_window_mode(v: i32, write: Write) {
     super::display::apply_live(c);
 }
 
-pub const LAST_ASPECT: i32 = AspectRatio::ALL.len() as i32 - 1;
+const LAST_ASPECT: i32 = AspectRatio::ALL.len() as i32 - 1;
+
+/// The ratio the player typed, also while a named one is picked. 0 without one.
+static OWN_ASPECT: AtomicI32 = AtomicI32::new(0);
+
+fn store_aspect(row: i32) -> i32 {
+    if row > LAST_ASPECT {
+        OWN_ASPECT.store(row, Ordering::Relaxed);
+    }
+    ASPECT_RATIO.swap(row, Ordering::SeqCst)
+}
+
+/// The pause menu's list, where the player's own ratio comes after the named ones.
+pub fn aspect_last() -> i32 {
+    LAST_ASPECT + i32::from(OWN_ASPECT.load(Ordering::Relaxed) != 0)
+}
+pub fn aspect_place() -> i32 { aspect_ratio().min(aspect_last()) }
+pub fn aspect_at(place: i32) -> i32 {
+    if place > LAST_ASPECT { OWN_ASPECT.load(Ordering::Relaxed) } else { place }
+}
+pub fn set_aspect_place(place: i32) { set_aspect_ratio(aspect_at(place)); }
 
 pub fn aspect_ratio() -> i32 { ASPECT_RATIO.load(Ordering::Relaxed) }
 pub fn set_aspect_ratio(v: i32) {
@@ -510,9 +541,9 @@ pub fn set_aspect_ratio(v: i32) {
 }
 
 fn edit_aspect_ratio(v: i32, reset: bool) {
-    let aspect = v.clamp(0, LAST_ASPECT);
+    let aspect = v.max(0);
     let mut output = OUTPUT.lock().unwrap_or_else(|e| e.into_inner());
-    let old = ASPECT_RATIO.swap(aspect, Ordering::SeqCst);
+    let old = store_aspect(aspect);
     output.reset_aspect = reset;
     if old == aspect {
         return;
@@ -521,25 +552,17 @@ fn edit_aspect_ratio(v: i32, reset: bool) {
     let target = output_aspect(aspect);
     if let Some(Output::Size(w, h)) = output.selected()
         && w as f32 / h as f32 != target
-        && let Some(moved) = shared::nearest_size(h, target)
+        && let Some(moved) = shared::nearest_size(h, &output_sizes(aspect))
         && moved != Output::Size(w, h)
     {
         output.edit = OutputEdit::Pick(Some(moved));
     }
 }
-pub fn aspect_ratio_name(v: i32) -> &'static str {
-    AspectRatio::ALL.get(v as usize).unwrap_or(&AspectRatio::Auto).label()
+pub fn aspect_ratio_name(v: i32) -> String {
+    AspectRatio::at(v).label()
 }
 pub fn aspect_ratio_value(v: i32) -> Option<f32> {
-    Some(match AspectRatio::ALL.get(v as usize)? {
-        AspectRatio::Auto => return None,
-        AspectRatio::Wide => 16.0 / 9.0,
-        AspectRatio::Sixteen => 16.0 / 10.0,
-        AspectRatio::Ultrawide => 21.0 / 9.0,
-        AspectRatio::SuperUltrawide => 32.0 / 9.0,
-        AspectRatio::Square => 4.0 / 3.0,
-        AspectRatio::Laptop => 3.0 / 2.0,
-    })
+    AspectRatio::at(v).value()
 }
 
 pub fn output_res_preset() -> i32 {
@@ -672,9 +695,6 @@ pub fn hud_scale() -> f32 { f32::from_bits(HUD_SCALE_BITS.load(Ordering::Relaxed
 fn set_hud_scale(v: f32, write: Write) {
     let snapped = write.adjust(v, |v| on(v, crate::settings::HudScale::STEPS));
     HUD_SCALE_BITS.store(snapped.to_bits(), Ordering::SeqCst);
-    if !super::boot_state().is_some_and(|st| st.use_vi_ultrawide) {
-        super::ultrawide::apply_hud_scale(snapped);
-    }
     write.save(shared::HUD_SCALE, crate::settings::HudScale::new(snapped).ok());
 }
 
@@ -708,10 +728,27 @@ fn quality_limit(backend: i32) -> i32 {
     if backend == Upscaler::Title as i32 { 4 } else { 5 }
 }
 
-pub fn upscaler_quality() -> i32 { UPSCALER_QUALITY.load(Ordering::Relaxed).clamp(0, quality_limit(upscaler_backend())) }
+/// The quality `backend` runs for `quality`: the built-in upscaler takes only the named ones, down to 50%.
+fn quality_for(backend: i32, quality: i32) -> i32 {
+    let quality = shared::quality_of(quality);
+    let on_title = backend == Upscaler::Title as i32;
+    shared::quality_index(if on_title { quality.named() } else { quality }).min(if on_title { quality_limit(backend) } else { i32::MAX })
+}
+
+/// The percentage the player typed, also while a named quality is picked. 0 without one.
+static OWN_QUALITY: AtomicI32 = AtomicI32::new(0);
+
+fn store_quality(quality: i32) {
+    if quality > quality_limit(Upscaler::Off as i32) {
+        OWN_QUALITY.store(quality, Ordering::Relaxed);
+    }
+    UPSCALER_QUALITY.store(quality, Ordering::SeqCst);
+}
+
+pub fn upscaler_quality() -> i32 { quality_for(upscaler_backend(), UPSCALER_QUALITY.load(Ordering::Relaxed)) }
 fn set_upscaler_quality(v: i32, write: Write) {
-    let c = write.adjust(v, |v| v.clamp(0, quality_limit(upscaler_backend())));
-    UPSCALER_QUALITY.store(c, Ordering::SeqCst);
+    let c = write.adjust(v, |v| quality_for(upscaler_backend(), v));
+    store_quality(c);
     write.save(shared::UPSCALER_QUALITY, Some(shared::quality_of(c)));
 }
 pub fn upscaler_quality_name(v: i32) -> &'static str {
@@ -995,10 +1032,10 @@ fn set_perf_hud_background(v: f32, write: Write) {
 fn to_step(v: f32) -> f64 { (f64::from(v) * 100.0).round() / 100.0 }
 
 macro_rules! live {
-    ($($key:ident: $field:ident, $set:ident, $ty:ty $(as $domain:ty)?, $read:expr, $decode:expr, $apply:expr;)+) => {$(
+    ($($key:ident: $field:ident, $set:ident $(($target:ident: $context:ty))?, $ty:ty $(as $domain:ty)?, $read:expr, $decode:expr, $apply:expr;)+) => {$(
         pub fn $field() -> $ty { $read }
 
-        fn $set(value: $ty, write: Write) {
+        fn $set(value: $ty, write: Write $(, $target: &mut $context)?) {
             let value = ($decode)(write.adjust(value, |value| { $(let value = on(value, <$domain>::STEPS);)? value }));
             if let Some(effect) = value {
                 ($apply)(effect);
@@ -1110,16 +1147,18 @@ live! {
     TRIGGER_STRENGTH: trigger_strength, set_trigger_strength,
         f32 as pad_effects::TriggerStrength, pad_effects::trigger_strength().get(), |v| pad_effects::TriggerStrength::new(v).ok(),
         pad_effects::set_trigger_strength;
+    THROTTLE_NOTCH: throttle_notch, set_throttle_notch,
+        bool, pad_effects::throttle_notch(), Some, pad_effects::set_throttle_notch;
     RUMBLE_STRENGTH: rumble_strength, set_rumble_strength,
         f32 as pengvin_hle::settings::RumbleStrength, pengvin_hle::modules::rumble_strength().get(), |v| pengvin_hle::settings::RumbleStrength::new(v).ok(),
         pengvin_hle::modules::set_rumble_strength;
     STEAM_HAPTICS: steam_haptics, set_steam_haptics,
         bool, pengvin_linux::input::steam::grips::enabled(), Some, pengvin_linux::input::steam::grips::set_enabled;
-    HAPTICS_STRENGTH: haptics_strength, set_haptics_strength,
-        f32 as haptics::HapticsStrength, haptics::haptics_strength().get(), |v| haptics::HapticsStrength::new(v).ok(),
-        haptics::set_haptics_strength;
+    HAPTICS_STRENGTH: haptics_strength, set_haptics_strength(pad: haptics::Actuators),
+        f32 as haptics::HapticsStrength, haptics::actuators().strength.get(), |v| haptics::HapticsStrength::new(v).ok(),
+        |v| pad.strength = v;
     LIGHT_BAR_COLOR: light_bar_color, set_light_bar_color,
-        i32, pad_effects::light_bar_color() as i32, |v| pad_effects::LightBarColor::ALL.get(v as usize).copied(),
+        i32, pad_effects::light_bar_color().row(), pad_effects::LightBarColor::at,
         pad_effects::set_light_bar_color;
     LIGHT_BAR_LEVEL: light_bar_level, set_light_bar_level,
         i32, pad_effects::light_bar_level() as i32, |v| pad_effects::LightBarLevel::ALL.get(v as usize).copied(),
@@ -1128,6 +1167,20 @@ live! {
         f32 as pad_effects::LightBarBrightness, pad_effects::light_bar_brightness().get(), |v| pad_effects::LightBarBrightness::new(v).ok(), pad_effects::set_light_bar_brightness;
     CONTROLLER_SPEAKER: controller_speaker, set_controller_speaker,
         bool, haptics::controller_speaker(), Some, haptics::set_controller_speaker;
+    SPEAKER_GAIN_DB: speaker_gain_db, set_speaker_gain_db,
+        f32 as haptics::SpeakerGain, haptics::speaker_gain_db().get(), |v| haptics::SpeakerGain::new(v).ok(),
+        haptics::set_speaker_gain_db;
+    POLICE_RADIO: police_radio, set_police_radio,
+        bool, haptics::police_radio(), Some, haptics::set_police_radio;
+    POLICE_SCANNER: police_scanner, set_police_scanner,
+        bool, haptics::police_scanner(), Some, haptics::set_police_scanner;
+    CONTROLLER_HAPTICS: controller_haptics, set_controller_haptics(pad: haptics::Actuators),
+        bool, haptics::actuators().enabled, Some, |v| pad.enabled = v;
+    MIX_RUMBLE: mix_rumble, set_mix_rumble(pad: haptics::Actuators),
+        bool, haptics::actuators().mix, Some, |v| pad.mix = v;
+    HAPTICS_GAIN_DB: haptics_gain_db, set_haptics_gain_db(pad: haptics::Actuators),
+        f32 as haptics::HapticsGain, haptics::actuators().gain.get(), |v| haptics::HapticsGain::new(v).ok(),
+        |v| pad.gain = v;
     TEXTURE_DETAIL: texture_detail, set_texture_detail,
         i32, i32::from(crate::mips::texture_detail()), |v| Some(TextureDetail::at(v)), |detail: TextureDetail| crate::mips::set_texture_detail(detail.drop());
     RAY_TRACING: ray_tracing, set_ray_tracing,

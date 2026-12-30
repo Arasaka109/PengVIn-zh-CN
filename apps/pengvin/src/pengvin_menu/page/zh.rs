@@ -17,8 +17,6 @@ fn line(s: &str) -> String {
         "Frame generation is paused here." => "帧生成在此处暂停。".into(),
         "NO" => "否".into(),
         "PRESET" => "预设".into(),
-        "LIGHTING" => "光照".into(),
-        "SHADOWS" => "阴影".into(),
         "RAY TRACING QUALITY" => "光线追踪质量".into(),
         "TEXTURES" => "纹理".into(),
         "WORLD" => "世界".into(),
@@ -29,7 +27,6 @@ fn line(s: &str) -> String {
         "CAMERA AND HUD" => "视角与 HUD".into(),
         "CONTROLLER" => "手柄".into(),
         "CONTROLLER BUTTONS" => "手柄按键".into(),
-        "CONTROLS" => "控制".into(),
         "DETAIL" => "细节".into(),
         "EFFECTS" => "特效".into(),
         "MOUSE" => "鼠标".into(),
@@ -37,11 +34,20 @@ fn line(s: &str) -> String {
         "PICTURE" => "画面".into(),
         "SHADERS" => "着色器".into(),
         "WINDOW" => "窗口".into(),
+        "BEHAVIOR" => "行为".into(),
+        "ENGINE" => "引擎".into(),
+        "FRAME RATE LIMITS" => "帧率限制".into(),
+        "GLASS, PAINT AND WATER" => "玻璃、车漆和水面".into(),
+        "KEYBOARD" => "键盘".into(),
+        "PHONE" => "手机".into(),
+        "SOUND" => "声音".into(),
+        "STARTUP AND MENU" => "启动与菜单".into(),
+        "VSYNC AND LATENCY" => "垂直同步与延迟".into(),
+        "WEATHER AND PICTURE" => "天气与画面".into(),
         "Phone Extras" => "手机扩展功能".into(),
         "Lets you turn the phone on its side, make app folders, set a wallpaper, and look around on foot while it is out." => {
             "可以横置手机、创建应用文件夹、设置壁纸，并在步行使用手机时环顾四周。".into()
         }
-        "Changes apply on the next launch." => "更改将在下次启动时生效。".into(),
         "Change the setting to see the difference here." => "更改此设置即可在此查看差异。".into(),
         "Third-Person FOV on Foot" => "步行第三人称视野".into(),
         "Third-Person FOV in Vehicles" => "载具第三人称视野".into(),
@@ -62,7 +68,9 @@ fn line(s: &str) -> String {
         "Advanced" => "高级".into(),
         "APPLY PRESET" => "应用预设".into(),
         "Accelerated Grading" => "加速调色".into(),
+        "Accelerator Resistance Point" => "油门阻力点".into(),
         "Adaptive Triggers" => "自适应扳机".into(),
+        "Adds a resistance point partway through R2 while driving." => "驾驶时在 R2 行程中段增加一个阻力点。".into(),
         "Adds a generated frame between rendered frames. Disabled during benchmarks." => {
             "在渲染帧之间插入生成帧。基准测试期间禁用。".into()
         }
@@ -92,7 +100,12 @@ fn line(s: &str) -> String {
         "Bottom Left" => "左下".into(),
         "Bottom Right" => "右下".into(),
         "Build" => "构建版本".into(),
-        "Camera and HUD" => "镜头与 HUD".into(),
+        "ALL RAY TRACING" => "全部光线追踪".into(),
+        "REFLECTIONS" => "反射".into(),
+        "LIGHTING" => "光照".into(),
+        "SHADOWS" => "阴影".into(),
+        "CAMERA" => "镜头".into(),
+        "FRAME RATE AND LATENCY" => "帧率与延迟".into(),
         "CANCEL" => "取消".into(),
         "Captures" => "性能捕获".into(),
         "CONFIRM" => "确认".into(),
@@ -171,7 +184,10 @@ fn line(s: &str) -> String {
             "降低输入延迟。试试哪个选项最适合你的电脑。".into()
         }
         "GRAPHICS" => "画质".into(),
-        "ADVANCED GRAPHICS" => "高级画质".into(),
+        "QUALITY OF LIFE" => "体验优化".into(),
+        "PERFORMANCE" => "性能".into(),
+        "DETAIL & EFFECTS" => "细节与效果".into(),
+        "CAMERA & HUD" => "镜头与 HUD".into(),
         "CUSTOM GRAPHICS" => "自定义画质".into(),
         "Gamma" => "伽马值".into(),
         "Graphics Device" => "显卡".into(),
@@ -195,10 +211,8 @@ fn line(s: &str) -> String {
             "设置建筑和物体保留精细模型的距离。降低此值能提高帧率并节省显存。".into()
         }
         "How much fast movement blurs." => "调整快速移动时的模糊程度。".into(),
-        "How strongly a wired DualSense's haptics play." => {
-            "有线连接 DualSense 时的触觉反馈强度。".into()
-        }
-        "INPUT" => "输入".into(),
+        "How strongly a DualSense's haptics play." => "DualSense 的触觉反馈强度。".into(),
+        "CONTROLS" => "控制".into(),
         "If you restart now, you will lose all progress since your last save." => {
             "立即重启会丢失上次保存后的所有进度。".into()
         }
@@ -278,8 +292,6 @@ fn line(s: &str) -> String {
         "No saves yet" => "暂无存档".into(),
         "No mod settings or hotkeys registered." => "暂无模组设置或快捷键。".into(),
         "Not applied with frame generation." => "开启帧生成时不生效。".into(),
-        "OVERLAYS" => "叠加层".into(),
-        "QUALITY OF LIFE" => "体验优化".into(),
         "Off" => "关".into(),
         "Off uses WASD and the left stick in mods' apps." => {
             "关闭时，在模组的应用中使用 WASD 和左摇杆。".into()
@@ -332,8 +344,8 @@ fn line(s: &str) -> String {
         "Removes the warm yellow-green tint." => "移除画面偏黄绿的暖色调滤镜。".into(),
         "Rename Playthrough" => "重命名周目".into(),
         "Renames this playthrough." => "修改当前周目的名称。".into(),
-        "Apply this preset across all three graphics pages? Distance and motion blur change when you close this menu. The rest apply on next launch." => {
-            "要将此预设应用于全部三个画质页面吗？距离和动态模糊会在关闭菜单后生效，其余设置将在下次启动时生效。"
+        "Apply this preset across every graphics page? Distance and motion blur change when you close this menu. The rest apply on next launch." => {
+            "要将此预设应用于所有画质页面吗？距离和动态模糊会在关闭菜单后生效，其余设置将在下次启动时生效。"
                 .into()
         }
         "Not used with AMD Ray Regeneration." => "开启 AMD 光线再生时不生效。".into(),
@@ -421,7 +433,7 @@ fn line(s: &str) -> String {
             "瞄准时的转向速度。下次启动时生效。".into()
         }
         "UPSCALING" => "超分辨率".into(),
-        "USB Haptics Strength" => "USB 触觉反馈强度".into(),
+        "DualSense Haptics Strength" => "DualSense 触觉反馈强度".into(),
         "Ultra" => "极高".into(),
         "Ultra Performance" => "极致性能".into(),
         "Upscaler" => "超分辨率技术".into(),

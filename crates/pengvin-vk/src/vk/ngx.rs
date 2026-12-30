@@ -6,6 +6,7 @@
 use std::collections::HashMap;
 use std::ffi::{CStr, CString, c_char, c_void};
 use std::marker::PhantomData;
+use std::os::fd::{AsRawFd, OwnedFd};
 use std::path::{Path, PathBuf};
 use std::ptr::{null, null_mut};
 use std::sync::OnceLock;
@@ -253,7 +254,29 @@ impl<'a> ParamMap<'a> {
 const API_VERSION: u32 = 0x15;
 const SUPER_SAMPLING: i32 = 1;
 const RAY_RECONSTRUCTION: i32 = 13;
+const NOT_SUPPORTED: u32 = NGX_FAIL_BASE | 1;
 const NOT_IMPLEMENTED: u32 = NGX_FAIL_BASE | 18;
+
+/// The SDK's name of a result, for those that starting a feature can give.
+fn result_name(result: u32) -> &'static str {
+    if ngx_succeeded(result) {
+        return "Success";
+    }
+    match result.wrapping_sub(NGX_FAIL_BASE) {
+        1 => "FeatureNotSupported",
+        2 => "PlatformError",
+        4 => "FeatureNotFound",
+        5 => "InvalidParameter",
+        7 => "NotInitialized",
+        11 => "UnableToInitializeFeature",
+        12 => "OutOfDate",
+        13 => "OutOfGPUMemory",
+        15 => "UnableToWriteToAppDataPath",
+        17 => "Denied",
+        18 => "NotImplemented",
+        _ => "unnamed",
+    }
+}
 const PROJECT: NgxProjectIdDescription = NgxProjectIdDescription {
     project_id: c"861fba18-e931-4a37-a881-8aa9d324adf3".as_ptr(),
     engine_type: 0,
@@ -321,6 +344,14 @@ fn core(own: Option<&Path>) -> Result<(*mut c_void, PathBuf), String> {
     found.ok_or_else(|| missing.unwrap_or_default())
 }
 
+/// The file a function was loaded from, without links: NVIDIA's have their version in the name.
+fn file_of(function: *const c_void) -> Option<PathBuf> {
+    let mut info: libc::Dl_info = unsafe { std::mem::zeroed() };
+    // SAFETY: `dladdr` only looks the address up, and gives a C string of a library that stays loaded.
+    let name = unsafe { (libc::dladdr(function, &mut info) != 0 && !info.dli_fname.is_null()).then(|| CStr::from_ptr(info.dli_fname)) }?;
+    std::fs::canonicalize(name.to_str().ok()?).ok()
+}
+
 fn api(own: Option<&Path>) -> Result<&'static Api, String> {
     static API: OnceLock<Api> = OnceLock::new();
     match API.get() {
@@ -340,7 +371,7 @@ impl Api {
         // SAFETY: Linux NGX core exports, with the C signatures above. The loader keeps lib open.
         unsafe {
             Ok(Self {
-                place,
+                place: symbol(lib, c"NVSDK_NGX_VULKAN_Shutdown1").ok().and_then(file_of).unwrap_or(place),
                 instance: symbol(
                     lib,
                     c"NVSDK_NGX_VULKAN_GetFeatureInstanceExtensionRequirements",
@@ -370,25 +401,98 @@ fn lock() -> MutexGuard<'static, ()> {
     NGX.lock().unwrap_or_else(|e| e.into_inner())
 }
 
-fn check(call: &str, result: u32) -> Result<(), String> {
-    if ngx_succeeded(result) {
-        Ok(())
-    } else {
-        Err(format!("NGX {call} failed ({result:#x})"))
+/// What stopped DLSS, as far as the player can do something about it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cause {
+    /// Installing DLSS again can help.
+    Files,
+    /// The card or driver lacks something.
+    Device,
+    Other,
+}
+
+impl Cause {
+    fn of(result: u32) -> Self {
+        // Setup compared the files before NGX was loaded, so installing them again changes nothing.
+        if result == NOT_SUPPORTED { Self::Device } else { Self::Other }
     }
 }
 
-fn optional<T>(result: Result<T, String>) -> Option<T> {
+/// Why DLSS did not start.
+#[derive(Clone, Debug)]
+pub struct Refused {
+    pub why: String,
+    pub cause: Cause,
+}
+
+impl Refused {
+    pub fn device(why: String) -> Self {
+        Self { why, cause: Cause::Device }
+    }
+
+    pub fn files(why: String) -> Self {
+        Self { why, cause: Cause::Files }
+    }
+}
+
+impl From<String> for Refused {
+    fn from(why: String) -> Self {
+        Self { why, cause: Cause::Other }
+    }
+}
+
+impl From<&str> for Refused {
+    fn from(why: &str) -> Self {
+        why.to_owned().into()
+    }
+}
+
+impl From<Refused> for String {
+    fn from(refused: Refused) -> Self {
+        refused.why
+    }
+}
+
+impl std::fmt::Display for Refused {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.why)
+    }
+}
+
+static STOPPED: Mutex<Option<Refused>> = Mutex::new(None);
+
+/// What stopped NGX.
+pub fn stopped() -> Option<Refused> {
+    STOPPED.lock().unwrap_or_else(|e| e.into_inner()).clone()
+}
+
+pub(super) fn stop(refused: Refused) {
+    *STOPPED.lock().unwrap_or_else(|e| e.into_inner()) = Some(refused);
+}
+
+fn check(call: &str, result: u32) -> Result<(), Refused> {
+    if ngx_succeeded(result) {
+        Ok(())
+    } else {
+        let why = format!("NGX {call} failed ({result:#x} {})", result_name(result));
+        Err(Refused { why, cause: Cause::of(result) })
+    }
+}
+
+fn optional<T>(result: Result<T, Refused>) -> Option<T> {
     result
-        .inspect_err(|why| tracing::warn!(%why, "Native DLSS unavailable"))
+        .inspect_err(|refused| {
+            tracing::warn!(why = %refused, "Native DLSS unavailable");
+            stop(refused.clone());
+        })
         .ok()
 }
 
 fn extension_names(
     result: u32,
-    legacy: impl FnOnce() -> Result<Vec<CString>, String>,
+    legacy: impl FnOnce() -> Result<Vec<CString>, Refused>,
     feature: impl FnOnce() -> Vec<CString>,
-) -> Result<Vec<CString>, String> {
+) -> Result<Vec<CString>, Refused> {
     if result == NOT_IMPLEMENTED {
         return legacy();
     }
@@ -442,6 +546,7 @@ pub(super) struct Discovery {
     nvml: Option<Nvml>,
     api: &'static Api,
     folder: Vec<u32>,
+    open_folder: Option<OwnedFd>,
     data: Vec<u32>,
     names: Vec<CString>,
     device_name: String,
@@ -452,6 +557,40 @@ fn wide(path: &Path) -> Result<Vec<u32>, String> {
     Ok(path.chars().map(u32::from).chain([0]).collect())
 }
 
+const OPEN_FOLDERS: &str = "/proc/self/fd/";
+
+/// `folder` as NGX can read it. It follows links and converts paths in the C locale, whatever the process's own, so it
+/// finds nothing in a folder with a letter outside ASCII. Such a one gets the name of its descriptor, good for as long
+/// as that is open.
+fn readable(folder: &Path) -> Result<(PathBuf, Option<OwnedFd>), String> {
+    if folder.as_os_str().is_ascii() && !folder.canonicalize().is_ok_and(|real| !real.as_os_str().is_ascii()) {
+        return Ok((folder.to_owned(), None));
+    }
+    let open = std::fs::File::open(folder).map_err(|why| format!("{}: {why}", folder.display()))?;
+    // SAFETY: `realpath` has the signature of the C library's, and NGX has not started.
+    unsafe { super::dlssg::nvml::redirect(core(Some(folder))?.0, c"realpath", realpath as *const ()) }?;
+    Ok((format!("{OPEN_FOLDERS}{}", open.as_raw_fd()).into(), Some(open.into())))
+}
+
+/// NGX's `realpath`, which would turn the name from [`readable`] back into the folder's own.
+unsafe extern "C" fn realpath(path: *const c_char, resolved: *mut c_char) -> *mut c_char {
+    let ours = !path.is_null() && {
+        let asked = unsafe { CStr::from_ptr(path) }.to_bytes_with_nul();
+        asked.starts_with(OPEN_FOLDERS.as_bytes()) && asked.len() <= libc::PATH_MAX as usize
+    };
+    // SAFETY: the caller's arguments: a C string, and null or room for `PATH_MAX` bytes. Null asks for memory from
+    // `malloc`, which the caller frees.
+    unsafe {
+        if !ours || libc::access(path, libc::F_OK) != 0 {
+            libc::realpath(path, resolved)
+        } else if resolved.is_null() {
+            libc::strdup(path)
+        } else {
+            libc::strcpy(resolved, path)
+        }
+    }
+}
+
 impl Discovery {
     pub(super) fn instance(
         available: &HashMap<String, u32>,
@@ -460,15 +599,18 @@ impl Discovery {
         let settings = crate::settings::settings();
         let libraries = settings.ngx.as_ref()?;
         let data = settings.cache.join("ngx");
-        optional((|| {
+        optional((|| -> Result<_, Refused> {
             // first, so that its place is known: once loaded, the core is also found by its bare name.
             let api = api(Some(&libraries.folder))?;
             let nvml = libraries.nvml.then(|| Nvml::load(&libraries.folder)).transpose()?;
+            let (folder, open_folder) = readable(&libraries.folder)?;
             tracing::info!(library = %api.place.display(), "NGX library loaded");
-            std::fs::create_dir_all(&data).map_err(|why| format!("{}: {why}", data.display()))?;
+            std::fs::create_dir_all(&data)
+                .map_err(|why| format!("{}: {why}", data.display()))?;
             let mut sr = Self {
                 api,
-                folder: wide(&libraries.folder)?,
+                folder: wide(&folder)?,
+                open_folder,
                 reconstruction: libraries.reconstruction,
                 nvml,
                 data: wide(&data)?,
@@ -499,7 +641,7 @@ impl Discovery {
         enabled: &[*const c_char],
     ) -> Option<Self> {
         if let Some(nvml) = &self.nvml {
-            optional(nvml.describe(device_name, uuid))?;
+            optional(nvml.describe(device_name, uuid).map_err(Refused::device))?;
         }
         self.device_name = device_name.to_owned();
         optional(self.extensions(Some((instance, physical)), available, enabled))?;
@@ -543,7 +685,7 @@ impl Discovery {
         device: Option<(VkInstance, VkPhysicalDevice)>,
         available: &HashMap<String, u32>,
         enabled: &[*const c_char],
-    ) -> Result<(), String> {
+    ) -> Result<(), Refused> {
         self.names = self.feature_extensions(SUPER_SAMPLING, device, available, enabled)?;
         if self.reconstruction {
             match self.feature_extensions(RAY_RECONSTRUCTION, device, available, enabled) {
@@ -569,7 +711,7 @@ impl Discovery {
         device: Option<(VkInstance, VkPhysicalDevice)>,
         available: &HashMap<String, u32>,
         enabled: &[*const c_char],
-    ) -> Result<Vec<CString>, String> {
+    ) -> Result<Vec<CString>, Refused> {
         let _lock = lock();
         let mut count = 0;
         let mut props = null_mut();
@@ -578,11 +720,10 @@ impl Discovery {
                 let mut req = NgxFeatureRequirement::default();
                 let status = (self.api.requirements)(instance, physical, info, &mut req);
                 // CheckNotPresent and NotImplemented still permit a capability query after initialization.
-                const DRIVER_ADAPTER_OR_OS_UNSUPPORTED: u32 = 2 | 4 | 8;
-                if ngx_succeeded(status)
-                    && req.feature_supported & DRIVER_ADAPTER_OR_OS_UNSUPPORTED != 0
-                {
-                    return Err(format!("NGX unsupported: {:#x}", req.feature_supported));
+                const UNSUPPORTED: [(u32, &str); 3] = [(2, "driver version"), (4, "card"), (8, "system version")];
+                let why: Vec<_> = UNSUPPORTED.iter().filter(|(bit, _)| req.feature_supported & bit != 0).map(|(_, what)| *what).collect();
+                if ngx_succeeded(status) && !why.is_empty() {
+                    return Err(Refused::device(format!("NGX does not support this {}", why.join(", "))));
                 }
                 Ok((self.api.device)(
                     instance, physical, info, &mut count, &mut props,
@@ -622,7 +763,7 @@ impl Discovery {
         names.retain(|name| name.as_c_str() != c"VK_EXT_buffer_device_address");
         for name in &names {
             if !available.contains_key(name.to_str().unwrap_or_default()) {
-                return Err(format!("missing NGX extension {name:?}"));
+                return Err(Refused::device(format!("missing NGX extension {name:?}")));
             }
         }
         // The base extensions are static Vulkan names.
@@ -644,7 +785,7 @@ impl Discovery {
     ) -> Option<Device> {
         let api = self.api;
         let (gipa, gdpa) = if self.nvml.is_some() {
-            optional(cuda::through_nvk((gipa, gdpa), device, &self.device_name))?
+            optional(cuda::through_nvk((gipa, gdpa), device, &self.device_name).map_err(Refused::device))?
         } else {
             (gipa, gdpa)
         };
@@ -670,12 +811,27 @@ impl Discovery {
             device,
             reconstruction: false,
             capabilities: None,
+            _open_folder: self.open_folder,
         };
         let caps = optional(sr.parameters(api.capabilities))?;
         let _lock = lock();
         let p = caps.map();
         if p.get_i32(c"SuperSampling.Available") != Some(1) {
-            tracing::warn!("NGX does not offer DLSS Super Resolution");
+            let result = p.get_i32(c"SuperSampling.FeatureInitResult").map(|result| result as u32);
+            let needs_updated_driver = p.get_i32(c"SuperSampling.NeedsUpdatedDriver");
+            tracing::warn!(
+                result = result.map(|result| format!("{result:#x} {}", result_name(result))),
+                needs_updated_driver,
+                min_driver_major = p.get_u32(c"SuperSampling.MinDriverVersionMajor"),
+                min_driver_minor = p.get_u32(c"SuperSampling.MinDriverVersionMinor"),
+                "NGX does not offer DLSS Super Resolution"
+            );
+            let (why, cause) = match result {
+                _ if needs_updated_driver == Some(1) => ("NGX needs a newer driver".into(), Cause::Device),
+                Some(result) => (format!("NGX does not offer DLSS ({result:#x} {})", result_name(result)), Cause::of(result)),
+                None => ("NGX does not offer DLSS".into(), Cause::Other),
+            };
+            stop(Refused { why, cause });
             return None;
         }
         sr.reconstruction = self.reconstruction
@@ -695,6 +851,8 @@ pub struct Device {
     api: &'static Api,
     device: VkDevice,
     capabilities: Option<Parameters>,
+    /// Closed after NGX has shut down.
+    _open_folder: Option<OwnedFd>,
 }
 
 impl Drop for Device {
@@ -806,7 +964,7 @@ impl Drop for Feature {
 }
 
 impl Device {
-    fn parameters(&self, get: GetParams) -> Result<Parameters, String> {
+    fn parameters(&self, get: GetParams) -> Result<Parameters, Refused> {
         let _lock = lock();
         let mut raw = null_mut();
         check("get parameters", unsafe { get(&mut raw) })?;
@@ -963,7 +1121,8 @@ impl Feature {
         p.set_u32(c"DLSS.Render.Subrect.Dimensions.Height", frame.render[1]);
         check("EvaluateFeature", unsafe {
             (self.device.api.evaluate)(super::tape::driver(cmd), self.handle, self.params.raw, null())
-        })
+        })?;
+        Ok(())
     }
 }
 

@@ -32,7 +32,8 @@ pub fn on_ended(tell: fn(&Ended)) {
 /// The lane translator counts the turns of compute shaders only.
 pub(crate) fn of(target: &pengvin_shader::Target, stage: HwStage, program: u32) -> Option<LoopCap> {
     let covered = !target.lane_ir || target.nvk_ir && stage == HwStage::Cs;
-    (LOOP_CAP.on() && target.indexed_nvidia() && covered).then_some(LoopCap { ring: RING, program })
+    let translated = target.indexed_nvidia() || target.nir && target.native_lanes() && !target.recodes();
+    (LOOP_CAP.on() && translated && covered).then_some(LoopCap { ring: RING, program })
 }
 
 pub(crate) fn start() {

@@ -315,11 +315,18 @@ fn startup_error<E>(step: StartupStep) -> impl FnOnce(&E) {
     }
 }
 
-pub fn run(exe: &Path, mode: Mode) -> Result<()> {
+pub fn run(exe: &Path, mode: Mode, timed_compute: &[u32]) -> Result<()> {
     let discovery = discover(exe, mode)?;
     let (plan, bytes) = resolve(discovery).inspect_err(startup_error(StartupStep::TitleSettings))?;
     match prepare(plan, bytes)? {
-        Some(session) => play(session),
+        Some(session) => {
+            // Preparation installs the shadow policies that determine the bound compute bytecode.
+            if !timed_compute.is_empty() {
+                let game = exe.parent().ok_or_else(|| anyhow::anyhow!("missing title path"))?;
+                pengvin_gpu::d3d12x::dispatch_time::select(game, timed_compute).map_err(anyhow::Error::msg)?;
+            }
+            play(session)
+        }
         None => Ok(()),
     }
 }
@@ -500,10 +507,10 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     let temp = data_subdir(format!("{:08X}/temp", title.id))?;
     pengvin_hle::modules::files::mount_at('T', &temp);
     if execute {
-        pengvin_loader::log_crashes_to(temp.with_file_name("crashes.log"))
-            .map_err(anyhow::Error::msg)?;
         pengvin_win32::psm::hold_instance(&temp.with_file_name("instance.lock"))
             .map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Instance))?;
+        pengvin_loader::log_crashes_to(temp.with_file_name("crashes.log"))
+            .map_err(anyhow::Error::msg)?;
         pengvin_win32::psm::after_suspend(finish_play);
         pengvin_win32::psm::end_on_signals().map_err(anyhow::Error::msg)?;
         let run = &settings.run;
@@ -752,7 +759,6 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         }
         _ => None,
     }.unwrap_or_else(|| unsafe { resolution::apply_asked(base, size, output, plan.memory.series_s) });
-    let ultrawide = applied.ultrawide();
     let applied_output = applied.size;
     unsafe { pengvin_game::resolution::apply_even_render_size(base, size, applied_output) };
     unsafe { pengvin_game::resolution::apply_reset_order(base, size) };
@@ -780,7 +786,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     };
     let MemoryPlan { local_vram_mib, integrated, heavy_graphics, series_s, series_s_heavy_graphics, .. } = plan.memory;
     let slot2_hooks = hooks.and_then(|h| h.slot2.as_ref());
-    let pools = (!ultrawide).then(|| pengvin_game::pool_sizes::BootSizing {
+    let pools = (!applied.sized_heaps()).then(|| pengvin_game::pool_sizes::BootSizing {
         output, render, boot_render, heavy_graphics, series_s_heavy_graphics, series_s,
     }.plan());
     let needs_64bit_pool2 = pools.as_ref().is_some_and(|p| p.requires_demand());
@@ -822,6 +828,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         pengvin_game::async_job_pool::install(base, size);
         pengvin_game::event_pool::install(base, size);
         pengvin_game::vehicle_lod_distances::install(base, size);
+        pengvin_game::wheel_turn::install(base, size);
         if display.planar_car_mirrors() {
             pengvin_game::planar_mirror::apply(base, size, pengvin_gpu::planar_mirror::record_for_hook);
         }
@@ -1048,6 +1055,8 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
                 )
             }?;
             if let Some(plan) = &crate::settings::get().dev.cuts {
+                // The plan sets the bits that decide whether the arena gets allocated.
+                pengvin_gpu::um::arena::register_cuts();
                 pengvin_core::cuts::announce();
                 if let Err(error) = pengvin_core::cuts::arrange(plan) {
                     tracing::warn!(error, "cuts");
@@ -1438,7 +1447,7 @@ fn play(Prepared { title, graphics: _graphics, services }: Prepared) -> Result<(
                     println!("attached       {name}");
                 }
                 if let Some(rr_dir) = rr_dir {
-                    pengvin_gpu::external::rr::filter_scale(crate::settings::get().display.regeneration_quality.scale());
+                    pengvin_gpu::external::rr::filter_scale(crate::settings::get().display.regeneration_quality.named().scale());
                     if let Err(why) = pengvin_hle::modules::fidelityfx::rr::attach(&rr_dir) {
                         if require_rr {
                             anyhow::bail!("AMD Ray Regeneration unavailable: {why}");

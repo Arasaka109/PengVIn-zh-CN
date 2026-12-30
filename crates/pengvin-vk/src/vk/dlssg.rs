@@ -730,7 +730,7 @@ fn load(ctx: &'static VkContext, folder: &Path) -> Result<Library, String> {
             .map(PathBuf::from)
             .is_some_and(|cache| cache.join("scalar").join(ctx.host().card.device.to_string()).is_file())
     {
-        return Err(format!("DLSS-G needs scalar kernels for {}; run pengvin setup dlssg", ctx.device_name));
+        return Err(format!("DLSS-G needs scalar kernels for {}; run `{} setup dlssg`", ctx.device_name, pengvin_core::paths::program()));
     }
     let nvml_path = folder.join(NVML);
     let separate_nvml = ctx.properties.vendor_id == pengvin_core::gpu::NVIDIA && STAND_IN.on();
@@ -2748,6 +2748,7 @@ pub(crate) struct Generator {
     async_fsr: Option<AsyncFsr>,
     unsubmitted: bool,
     backbuffer: Option<OwnImage>,
+    direct_scene: bool,
     outputs: Vec<OwnImage>,
     /// Acquire semaphores, `frames` per presenter slot.
     acquire: Vec<VkSemaphore>,
@@ -2830,6 +2831,7 @@ impl Generator {
             async_fsr,
             unsubmitted: false,
             backbuffer: None,
+            direct_scene: false,
             outputs: Vec::new(),
             acquire,
             done_timeline,
@@ -3041,10 +3043,18 @@ impl Generator {
     fn ready(&mut self, size: [u32; 2], picture: [u32; 2], format: VkFormat, render: [u32; 2], flags: u32, pq: bool, surface: VkFormat) -> Result<Option<bool>, VkError> {
         // Match the composer's attachment format for the two sampled XeFG inputs.
         // Generated storage images and capture files still use the library format.
-        let scene = self.scene_format(surface).unwrap_or(format);
-        let drawn_into = self.scene_format(surface).is_some();
+        // The frame count excludes the real frame. Higher multipliers showed inconsistent tail times in 4K replay.
+        let drawn_into = self.mode == Mode::Xefg && self.capture.is_none() && match surface {
+            VK_FORMAT_B8G8R8A8_UNORM => matches!(self.frames, 1 | 2),
+            // Keep HDR10 2× on the copy path until its pacing is checked under motion as it was for 3×.
+            VK_FORMAT_A2B10G10R10_UNORM_PACK32 => pq && self.frames == 2,
+            _ => false,
+        };
+        let scene = if drawn_into { surface } else { format };
         let outputs = if self.mode == Mode::Fsr { self.frames.max(1) } else { 1 };
+        // Both HDR channel orders use the same XeFG format, but only the matching one needs attachment usage.
         let images_fit = !self.unsubmitted
+            && self.direct_scene == drawn_into
             && self.backbuffer.as_ref().is_some_and(|b| b.fits(size, scene))
             && self.outputs.len() == outputs && self.outputs.iter().all(|o| o.fits(size, format));
         if images_fit && self.backend.as_ref().is_some_and(|b| b.fits(size, picture, format, render, flags, pq)) {
@@ -3069,6 +3079,7 @@ impl Generator {
         drain_retired();
         if !images_fit {
             self.backbuffer = None;
+            self.direct_scene = false;
             self.outputs.clear();
             if self.defer_ngx(false) {
                 return Ok(None);
@@ -3079,6 +3090,7 @@ impl Generator {
             } else {
                 OwnImage::new(self.ctx, size, format, usage, VK_IMAGE_ASPECT_COLOR_BIT, "backbuffer copy").map_err(VkError::Unsupported)?
             });
+            self.direct_scene = drawn_into;
             let drawn = if self.mode == Mode::Apex { VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT } else { 0 };
             for _ in 0..outputs {
                 self.outputs.push(OwnImage::new(self.ctx, size, format, usage | VK_IMAGE_USAGE_STORAGE_BIT | drawn, VK_IMAGE_ASPECT_COLOR_BIT, "generated frame").map_err(VkError::Unsupported)?);
@@ -3114,16 +3126,13 @@ impl Generator {
         Ok(Some(true))
     }
 
-    fn scene_format(&self, surface: VkFormat) -> Option<VkFormat> {
-        // Higher multipliers showed inconsistent tail times in 4K replay.
-        (self.mode == Mode::Xefg && self.capture.is_none() && matches!(self.frames, 1 | 2)
-            && surface == VK_FORMAT_B8G8R8A8_UNORM).then_some(surface)
-    }
-
     /// The split compositor can draw the scene straight into this frame's XeFG input.
     /// It discards the old contents and finishes in GENERAL before the first sample.
     pub(crate) fn scene_target(&self, cmd: VkCommandBuffer, surface: VkFormat) -> Option<(VkImage, VkImageView)> {
-        self.backbuffer.as_ref()?.begin_scene(cmd, self.scene_format(surface)?)
+        if !self.direct_scene {
+            return None;
+        }
+        self.backbuffer.as_ref()?.begin_scene(cmd, surface)
     }
 
     fn fsr_copy_format(ctx: &VkContext, surface: VkFormat, pq: bool) -> bool {

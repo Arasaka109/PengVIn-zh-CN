@@ -264,7 +264,7 @@ pub(crate) fn virtual_alloc(
         pengvin_gpu::um::span(at as usize, size);
         }
     let backed = backed && !(boot_heap && window.is_none() && !at.is_null() && crate::start_heaps::takes(at as usize, asked_size));
-    if !at.is_null() && backed && !back(at as usize, asked_size.next_multiple_of(4096), combined) {
+    if !at.is_null() && backed && !back(at as usize, asked_size, combined) {
         tracing::warn!(size, "the card can neither read a heap from RAM nor hold it in the window: it goes below");
         if title_virtual_free(at, 0, MEM_RELEASE) == 0 {
             tracing::warn!(at = format_args!("{at:p}"), size, "a heap the card could not take was not given back: it is refused");
@@ -277,7 +277,10 @@ pub(crate) fn virtual_alloc(
         at = alloc(&mut parameter);
         if !at.is_null() {
             pengvin_gpu::um::span(at as usize, size);
-            back(at as usize, asked_size.next_multiple_of(4096), combined);
+            if !back(at as usize, asked_size, combined) {
+                title_virtual_free(at, 0, MEM_RELEASE);
+                return std::ptr::null_mut();
+            }
         }
     }
     if !at.is_null() && placeholder && combined {
@@ -370,9 +373,12 @@ fn combined_at(at: usize) -> bool {
         .is_some_and(|(&base, &size)| at - base < size)
 }
 
-/// False for a heap in the [`pengvin_gpu::um::host_window`] the card cannot reach there: its
-/// pool, if one was made, is gone, and the caller places it again.
+/// False for a heap in the [`pengvin_gpu::um::host_window`] the card cannot reach there, and for
+/// memory the title cannot use after a refusal: its pool, if one was made, is gone, and the
+/// caller places it again.
 fn back(at: usize, size: usize, combined: bool) -> bool {
+    // NVK on NVIDIA's kernel driver maps only whole 64 KiB pages; the reservation is whole cells.
+    let size = size.next_multiple_of(PAGE);
     let in_window = pengvin_gpu::um::host_window().is_some_and(|window| window.heaps.contains(&at));
     let Some((id, _)) = pengvin_gpu::um::pool(size as u64, combined, combined, pengvin_gpu::um::Origin::TitleCommitted) else {
         if in_window {
@@ -401,8 +407,17 @@ fn back(at: usize, size: usize, combined: bool) -> bool {
             size,
             "unified memory: committed graphics memory not shown by the driver; copies there as before"
         );
+        // The refusal may have taken the title's pages with the card's: it gets plain ones.
+        let given = pengvin_linux::mem::transact(|table| {
+            table.unmap(at, size)?;
+            table.commit(at, size, pengvin_linux::mem::Access::ReadWrite)
+        });
         pengvin_gpu::um::pool_gone(id);
         pengvin_gpu::um::refuse();
+        if let Err(refused) = given {
+            tracing::error!(at = format_args!("{at:#x}"), size, ?refused, "the title's memory was not given back after the refusal");
+            return false;
+        }
         return true;
     }
     BACKED.lock().unwrap_or_else(|e| e.into_inner()).insert(at, (size, id));
@@ -1770,7 +1785,10 @@ fn allocate_unified(size: usize, write_combined: bool) -> *mut c_void {
     if !at.is_null() {
         pengvin_gpu::um::span(at as usize, size.next_multiple_of(pengvin_gpu::um::CELL));
         pengvin_gpu::um::asked(at as usize, size, write_combined, false);
-        back(at as usize, size.next_multiple_of(4096), write_combined);
+        if !back(at as usize, size, write_combined) {
+            title_virtual_free(at, 0, MEM_RELEASE);
+            return std::ptr::null_mut();
+        }
     }
     at
 }

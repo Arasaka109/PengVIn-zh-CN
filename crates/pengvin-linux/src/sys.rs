@@ -376,6 +376,22 @@ pub fn exit_now(code: i32) -> ! {
     unsafe { libc::_exit(code) }
 }
 
+static STOP_TOLD: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
+
+/// Registers who hears why [`stop`] ends the process. `told` may not wait without a limit: the caller of [`stop`]
+/// can hold the lock of the title's memory table.
+pub fn on_stop(told: fn(&str)) {
+    let _ = STOP_TOLD.set(told);
+}
+
+/// Ends the process now with code 1, and passes on `why`.
+pub fn stop(why: &str) -> ! {
+    if let Some(told) = STOP_TOLD.get() {
+        told(why);
+    }
+    exit_now(1)
+}
+
 /// Flushes any registered log writer, then terminates the process with `abort(3)`.
 pub fn abort_now() -> ! {
     flush_before_exit();

@@ -56,6 +56,7 @@ impl Motion {
                 .ok()?;
             pool.images.push(Arc::new(Target { ctx, image, color }));
         }
+        pool.images[..count].iter().for_each(|target| target.image.note_use());
         Some(Self {
             images: pool.images[..count].to_vec(),
         })

@@ -178,6 +178,9 @@ Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds th
     Ask(gui::ask::Args),
     #[command(hide = true)]
     #[cfg(feature = "launcher")]
+    DriverConfirm { seconds: u32 },
+    #[command(hide = true)]
+    #[cfg(feature = "launcher")]
     ShadersProgress,
     #[command(hide = true)]
     #[cfg(feature = "launcher")]
@@ -256,6 +259,8 @@ fn main() -> ExitCode {
     let window = maps_the_title().then(|| pengvin_linux::mem::hold(pengvin_linux::mem::SPACE));
     let _logging = crate::logging::init();
     #[cfg(feature = "launcher")]
+    pengvin_core::paths::set_program(install::typed());
+    #[cfg(feature = "launcher")]
     if window.is_some() {
         let prefs = gui::preferences::Preferences::load().ok();
         let code = prefs.as_ref().map_or("", |p| p.language());
@@ -290,6 +295,12 @@ fn main() -> ExitCode {
 fn refused(why: &str) {
     if let Some(channel) = CHANNEL.get() {
         channel.send(&run::channel::Message::Failed { why: why.to_owned() });
+    }
+}
+
+fn stopped(why: &str) {
+    if let Some(channel) = CHANNEL.get() {
+        channel.send_within(&run::channel::Message::Failed { why: why.to_owned() }, std::time::Duration::from_millis(500));
     }
 }
 
@@ -401,6 +412,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         #[cfg(feature = "launcher")]
         Command::Ask(args) => return Ok(gui::ask::run(&args)),
         #[cfg(feature = "launcher")]
+        Command::DriverConfirm { seconds } => return Ok(gui::ask::driver(seconds)),
         #[cfg(feature = "launcher")]
         Command::ShadersProgress => return Ok(gui::shaders::window()),
         #[cfg(feature = "launcher")]
@@ -476,7 +488,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                 None => game(&resolved)?.exe(),
             };
             settings::install(&resolved.settings, &settings::Decided::outside_a_run(&resolved.settings.experiments));
-            title::run(&exe, title::Mode::Bind { imports })?;
+            title::run(&exe, title::Mode::Bind { imports }, &[])?;
         }
         Command::Inspect { file, imports, exports } => inspect::run(&file, imports, exports)?,
         Command::Census { config, paths, strict, missing, tsv } => {
@@ -492,6 +504,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
         Command::Title { handoff_fd, channel_fd, title_args } => {
             let handoff: run::TitleHandoff = run::channel::handoff(handoff_fd).map_err(anyhow::Error::msg)?;
             let _ = CHANNEL.set(run::channel::Channel::adopt(channel_fd));
+            pengvin_linux::sys::on_stop(stopped);
             if let Some(diagnostics) = handoff.diagnostics {
                 diagnostics.install();
             }
@@ -520,6 +533,11 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             }
             pengvin_gpu::d3d12x::on_device_lost(device_lost);
             pengvin_gpu::d3d12x::on_card_stopped(card_stopped);
+            pengvin_gpu::d3d12x::on_first_present(|| {
+                if let Some(channel) = CHANNEL.get() {
+                    channel.send(&run::channel::Message::FirstFrame);
+                }
+            });
             pengvin_gpu::d3d12x::on_lost_measured(lost_measured);
             pengvin_hle::modules::d3d12x::on_host_failure(refused);
             pengvin_loader::set_crash_supplement(pengvin_gpu::d3d12x::at_crash);
@@ -559,10 +577,6 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             settings::install_title(&handoff.settings, &handoff.decided, handoff.measurement);
             settings::install_written(handoff.written.clone());
             pengvin_gpu::d3d12x::dispatch_time::select_draw().map_err(anyhow::Error::msg)?;
-            if !handoff.compute.is_empty() {
-                let game = handoff.exe.parent().ok_or_else(|| anyhow::anyhow!("missing title path"))?;
-                pengvin_gpu::d3d12x::dispatch_time::select(game, &handoff.compute).map_err(anyhow::Error::msg)?;
-            }
             let play = handoff.benchmark.as_ref().is_none_or(|bench| bench.interactive);
             if play && !handoff.measurement && handoff.settings.dev.script.route.is_none() {
                 diagnostics::enable_marking();
@@ -610,7 +624,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             if handoff.shaders_beside {
                 pengvin_gpu::d3d12x::filled_beside();
             }
-            let execution = title::run(&handoff.exe, title::Mode::Execute { play, unattended });
+            let execution = title::run(&handoff.exe, title::Mode::Execute { play, unattended }, &handoff.compute);
             if let Some(channel) = CHANNEL.get() {
                 channel.flush_instruments();
             }

@@ -12,6 +12,7 @@ use pengvin_core::diagnostics::{
 use serde::{Deserialize, Serialize};
 
 use super::{Consent, Runtime, crash, environment, gpu, home, lost, marker, perf, storage};
+use crate::identity::without_home;
 use crate::run::{
     self, Session, TitleHandoff, channel::Message, child::Exit, driver::Gpu, failure::Failure,
     plan::Plan, spec::Spec,
@@ -576,6 +577,12 @@ impl Recorder {
         worker.join.join().ok().flatten()
     }
 
+    /// The title has shown a frame.
+    pub fn shown(&self) -> bool {
+        let counted = self.frames.as_ref().and_then(|frames| frames.first_frame_ms());
+        counted.or_else(|| self.crash.as_ref()?.first_frame_ms()).is_some()
+    }
+
     pub fn interrupted(&self, exit: Exit) -> Option<bool> {
         let Exit::Code(code) = exit else { return None };
         self.crash.as_ref()?.interrupted(code)
@@ -643,7 +650,7 @@ impl Recorder {
                     let save = || -> std::io::Result<()> {
                         use std::io::Write;
                         let mut out = tempfile::NamedTempFile::new_in(home().join("evidence"))?;
-                        out.write_all(details.detail.as_bytes())?;
+                        out.write_all(&without_home(details.detail.as_bytes()))?;
                         out.persist_noclobber(path.with_extension("txt"))?;
                         Ok(())
                     };
@@ -740,7 +747,7 @@ pub(super) fn add_notes(report: &mut Stability, notes: Vec<String>) {
 }
 
 fn give_reason(report: &mut Stability, why: &str) {
-    let why = safe::reason(why);
+    let why = safe::reason(&String::from_utf8_lossy(&without_home(why.as_bytes())));
     if !why.is_empty() {
         let crash = report.crash.get_or_insert_with(|| Crash {
             kind: Kind::Interrupted,

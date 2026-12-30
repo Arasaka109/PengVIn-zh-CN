@@ -23,7 +23,7 @@ use pengvin_linux::clock;
 use pengvin_linux::crash::external::{self, EVENTS, Host, Panicked, Reported, Watchdog};
 use pengvin_linux::thread::collect::{Syscall, syscall_name};
 
-use modules::{Code, File, Modules};
+use modules::{Code, File, Files, Modules};
 use process::{Region, Seen, Snapshot};
 
 const TITLE_FRAMES: usize = 4;
@@ -107,6 +107,7 @@ struct State {
 pub struct Collector {
     host: Host,
     options: Options,
+    files: Files,
     state: Mutex<State>,
 }
 
@@ -445,7 +446,7 @@ fn lines(modules: &Modules, threads: &mut [Walked]) {
     if wanted.is_empty() {
         return;
     }
-    let found = pengvin_profile::lines::lines(file.data, &wanted);
+    let found = pengvin_profile::lines::lines(file.data(), &wanted);
     for placed in threads
         .iter_mut()
         .flat_map(|thread| &mut thread.frames)
@@ -681,6 +682,7 @@ impl Collector {
         Ok(Self {
             host: Host::create(PATIENCE)?,
             options,
+            files: Files::default(),
             state: Mutex::default(),
         })
     }
@@ -790,7 +792,7 @@ impl Collector {
                 }
             });
         }
-        let modules = Modules::load(&regions, &snapshot.images, pid, &self.options);
+        let modules = Modules::load(&regions, &snapshot.images, pid, &self.options, &self.files);
         let frozen = match lead {
             Lead::Hang(_) => true,
             Lead::Event(_, event) => event.watchdog != Watchdog::None,
@@ -1013,7 +1015,7 @@ impl Collector {
     }
 
     fn build_id(&self) -> String {
-        File::of(&self.options.exe)
+        File::of(&self.files, &self.options.exe)
             .map(|file| {
                 file.build_id()
                     .iter()

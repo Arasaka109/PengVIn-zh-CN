@@ -93,7 +93,7 @@ impl Mixer {
         }
     }
 
-    pub(super) fn fill(&mut self, out: &mut [[f32; 4]], voice: bool, usb: bool) {
+    pub(super) fn fill(&mut self, out: &mut [[f32; 4]], voice: bool, usb: bool, gain: super::HapticsGain) {
         out.fill([0.; 4]);
         let ended = self.pending.seen != 0 && self.start.elapsed() >= Duration::from_millis(18);
         if ended {
@@ -105,11 +105,12 @@ impl Mixer {
         self.primed = true;
         let s = if voice {
             // Keep the existing USB speaker level and start the wireless speaker quietly.
-            if usb { 1.0 } else { 10f32.powf(-16.0 / 20.) }
+            if usb { 1.0 } else { 10f32.powf(super::speaker_gain_db().get() / 20.) }
         } else {
             0.
         };
-        let h = 10f32.powf(GAIN_DB / 20.);
+        let gain = if usb { GAIN_DB } else { gain.get() };
+        let h = 10f32.powf(gain / 20.);
         for (i, dest) in out.iter_mut().enumerate() {
             let Some(frame) = self.ready.front() else {
                 if i == 0 {
@@ -121,13 +122,8 @@ impl Mixer {
             let source = &frame.planes;
             for c in 0..2 {
                 dest[c] = (source[c + 2][at] * s).clamp(-1., 1.);
-                let actuator = source[c][at] * h;
-                // A wired pad's are clamped once their strength is applied.
-                dest[c + 2] = if usb {
-                    actuator
-                } else {
-                    actuator.clamp(-1., 1.)
-                };
+                // Held below full once their strength is applied.
+                dest[c + 2] = source[c][at] * h;
             }
             self.offset += 1;
             if self.offset == FRAME {

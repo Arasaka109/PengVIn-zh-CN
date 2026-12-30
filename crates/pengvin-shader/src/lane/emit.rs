@@ -2181,7 +2181,11 @@ impl<'a> Emit<'a> {
                 self.settled = false;
                 self.wait(MEM_SEM_ACQUIRE_RELEASE | MEM_SEM_WORKGROUP_MEMORY | MEM_SEM_UNIFORM_MEMORY | MEM_SEM_IMAGE_MEMORY);
             }
-            Op::Fence | Op::Reorder { .. } => {}
+            Op::Fence => {
+                let (scope, order) = (self.k(SCOPE_DEVICE), self.k(MEM_SEM_RELEASE | MEM_SEM_UNIFORM_MEMORY | MEM_SEM_IMAGE_MEMORY));
+                self.b.emit(OP_MEMORY_BARRIER, &[scope, order]);
+            }
+            Op::Reorder { .. } => {}
             Op::Color { .. } | Op::Depth | Op::Stencil | Op::Coverage => self.put(op, &ids),
             Op::Counts | Op::Position | Op::Distance { .. } | Op::Param { .. } | Op::Triangle => {
                 self.shapes.put(&mut self.b, self.opts, op, &ids)?;

@@ -4,7 +4,7 @@
 use std::path::Path;
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::{Duration, Instant};
 use pengvin_linux::input::pad::{self, Found, Kind, Plugged, SonyOutput};
 use pengvin_linux::input::report::{Output, Trigger};
@@ -13,6 +13,8 @@ use pengvin_linux::input::report::{Output, Trigger};
 pub(crate) struct Sony {
     state: Mutex<State>,
     changed: Condvar,
+    /// Published with the motor destination under the lock. The mixer must never wait for it.
+    playing: AtomicBool,
     /// How often the outputs went to another pad. Changed under the lock, and read without it where nothing may wait.
     handoffs: AtomicUsize,
     /// Whether the player holds the pad that has the outputs. Changed and read as `handoffs`. The high half is how often
@@ -27,6 +29,9 @@ struct State {
     asked: usize,
     /// The pad that has the outputs. One of another brand has them too, and no use for them.
     holder: Option<Arc<Plugged>>,
+    /// The audio stream that is playing on this holder, if any.
+    motors: Option<AudioMotors>,
+    resume: Option<Resume>,
     /// The player used the holder. Otherwise it was only the one that could be meant.
     used: bool,
     /// [`Target::sole`] as it was last answered. A pad that joins later does not change it.
@@ -34,10 +39,11 @@ struct State {
 }
 
 /// What a pad shows now, and the handoffs up to then.
-#[derive(Clone, Copy, PartialEq)]
+#[derive(Clone, PartialEq)]
 struct Shown {
     out: Output,
     handoffs: usize,
+    resume: Option<Resume>,
 }
 
 /// The Sony pad that has the outputs, as a scan found it.
@@ -58,14 +64,104 @@ pub(crate) static SONY: Sony = Sony {
         },
         asked: 0,
         holder: None,
+        motors: None,
+        resume: None,
         used: false,
         sole: false,
     }),
     changed: Condvar::new(),
+    playing: AtomicBool::new(false),
     handoffs: AtomicUsize::new(0),
     hold: AtomicU64::new(0),
 };
 const RESCAN: Duration = Duration::from_secs(2);
+
+/// The kernel's last motor report may still be on its way. Ask for haptics again after a short
+/// interval, even if the light bar and triggers do not change. Only accepted writes count.
+#[derive(Clone, PartialEq)]
+struct Resume {
+    session: AudioMotors,
+    at: Instant,
+    again: bool,
+    failures: u8,
+}
+
+impl Resume {
+    fn after(&self, sent: bool, now: Instant) -> Option<Self> {
+        let failures = if sent { 0 } else { self.failures + 1 };
+        if (sent && !self.again) || failures >= 3 {
+            return None;
+        }
+        Some(Self {
+            session: self.session.clone(),
+            at: now + Duration::from_millis(50),
+            again: self.again && !sent,
+            failures,
+        })
+    }
+}
+
+/// One audio session's motor input. An old request can update only that session, even on a quick switch back.
+#[derive(Clone, Default)]
+pub struct AudioMotors(Arc<Levels>);
+
+/// The two sources change independently. Publish both sides of each request together.
+#[derive(Default)]
+struct Levels {
+    title: AtomicU64,
+    mods: AtomicU32,
+}
+
+impl PartialEq for AudioMotors {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl AudioMotors {
+    /// Keep the original requests. A strength change can reach the audio worker before the input poll.
+    pub fn set(&self, (heavy, light): (f32, f32), mods: (u16, u16)) {
+        let title = u64::from(heavy.to_bits()) << 32 | u64::from(light.to_bits());
+        self.0.title.store(title, Ordering::Release);
+        self.0.mods.store(u32::from(mods.0) << 16 | u32::from(mods.1), Ordering::Release);
+    }
+
+    /// The host accepted the stop, or no ordinary motor was running on this connection.
+    pub fn resume_haptics(&self) {
+        let mut state = SONY.state();
+        if state.motors.as_ref() == Some(self) && state.resume.is_none() {
+            state.resume = Some(Resume {
+                session: self.clone(),
+                at: Instant::now(),
+                again: true,
+                failures: 0,
+            });
+            SONY.changed.notify_all();
+        }
+    }
+
+    pub(crate) fn levels(&self, title: bool) -> [f32; 2] {
+        let request = if title { self.0.title.load(Ordering::Acquire) } else { 0 };
+        let mods = self.0.mods.load(Ordering::Acquire);
+        let strength = crate::pad_effects::rumble_strength().get();
+        // The same single conversion as on the ordinary motor path.
+        [1, 0].map(|i| {
+            let asked = f32::from_bits((request >> (i * 32)) as u32);
+            let level = (asked * strength * f32::from(u16::MAX)) as u16;
+            let pulse = (f32::from((mods >> (i * 16)) as u16) * strength) as u16;
+            f32::from(level.max(pulse)) / f32::from(u16::MAX)
+        })
+    }
+}
+
+/// Whether `pad` plays its motor levels with its haptics. Sent to the pad, they would replace those.
+pub fn audio_motors(pad: &Plugged) -> Option<AudioMotors> {
+    if !SONY.playing() {
+        return None;
+    }
+    let state = SONY.state();
+    state.motors.as_ref().filter(|_| state.holder.as_deref() == Some(pad)).cloned()
+}
 
 pub(crate) fn show(out: Output) {
     let mut state = SONY.state();
@@ -160,7 +256,36 @@ impl Sony {
         }
     }
 
+    /// Only the audio worker starts and closes sessions. A handoff can end one before the worker notices.
+    pub(crate) fn start_audio(&self, handoffs: usize) -> Option<AudioMotors> {
+        let mut state = self.state();
+        if self.handoffs() != handoffs {
+            return None;
+        }
+        let motors = AudioMotors::default();
+        state.motors = Some(motors.clone());
+        self.playing.store(true, Ordering::Release);
+        Some(motors)
+    }
+
+    pub(crate) fn playing(&self) -> bool {
+        self.playing.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn close_audio(&self) {
+        self.stop_audio(&mut self.state());
+    }
+
+    fn stop_audio(&self, state: &mut State) {
+        self.playing.store(false, Ordering::Release);
+        state.motors = None;
+        if state.resume.take().is_some() {
+            self.changed.notify_all();
+        }
+    }
+
     fn hand_over(&self, state: &mut State, to: Plugged) {
+        self.stop_audio(state);
         state.holder = Some(Arc::new(to));
         // First, so that nobody who sees the handoff takes the hold on the pad before for one on this.
         self.set_hold(None);
@@ -239,7 +364,7 @@ impl Sony {
         if !self.in_hand() || state.asked != handoffs {
             out.triggers = freed(out.triggers);
         }
-        Shown { out, handoffs }
+        Shown { out, handoffs, resume: state.resume.clone() }
     }
 
     /// Waits for a handoff after `handoffs`. False if there is none for as long as `patience`.
@@ -316,20 +441,36 @@ fn run() {
             shown = SONY.shown(&SONY.state());
         }
 
-        if shown.out != Output::default()
-            && let Some(pad) = device.as_mut()
-            && let Err(error) = pad.set_outputs(&shown.out)
-        {
-            tracing::warn!(%error, "Sony pad: output write failed");
-            device = None;
+        let repeat = shown.resume.as_ref().is_some_and(|r| r.at <= Instant::now());
+        if (repeat || shown.out != Output::default()) && let Some(pad) = device.as_mut() {
+            let result = pad.set_outputs(&shown.out, repeat);
+            if repeat {
+                let mut state = SONY.state();
+                // Do not credit an old write to a new session, even on the same connection.
+                if state.resume == shown.resume {
+                    state.resume = shown.resume.as_ref().and_then(|r| r.after(result.is_ok(), Instant::now()));
+                    shown.resume = state.resume.clone();
+                }
+            }
+            if let Err(error) = result {
+                tracing::warn!(%error, "Sony pad: output write failed");
+                if !repeat || error.kind() != std::io::ErrorKind::WouldBlock || shown.resume.is_none() {
+                    device = None;
+                }
+            }
         }
 
+        // Without a handle keep the request for the next scan. An overdue repeat must not spin.
+        let mut wake = next_scan;
+        if device.is_some() && let Some(request) = &shown.resume {
+            wake = wake.min(request.at);
+        }
         // Release the lock during the wait, and never hold it across device I/O.
         let _wait = SONY
             .changed
             .wait_timeout_while(
                 SONY.state(),
-                next_scan.saturating_duration_since(Instant::now()),
+                wake.saturating_duration_since(Instant::now()),
                 |state| SONY.shown(state) == shown,
             )
             .unwrap_or_else(|e| e.into_inner());

@@ -62,7 +62,7 @@ msgid "Output display"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Display"
+msgid "Graphics"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -78,15 +78,7 @@ msgid "Console Hardware"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "System"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "Graphics Preset"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Graphics"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -258,7 +250,7 @@ msgid "Needs a driver update."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "NVIDIA’s driver comes back in 3 minutes."
+msgid "Keep this driver, or your PC restarts with NVIDIA’s."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -438,6 +430,14 @@ msgid "Refresh"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Apply"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Go to {setting}"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Reset to default"
 msgstr ""
 
@@ -451,10 +451,6 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Import key bindings"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Apply"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -510,38 +506,6 @@ msgid "Appearance"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Import and export"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Controls"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Configuration"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Search results"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Find optimized settings (Alpha)"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Reset all"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Reset every {group} setting to default?"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Reset"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "Language"
 msgstr ""
 
@@ -578,6 +542,22 @@ msgid "The title opens with the Christmas logo."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "While playing"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Stay open"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Hide"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Hide, then quit"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Application menu"
 msgstr ""
 
@@ -591,6 +571,46 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Add shortcut"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Click a result to open it in its place."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Right-click a slider to type your own value."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Import and export"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Controls"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Configuration"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Search results"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Find optimized settings (Alpha)"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Reset all"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Reset every {group} setting to default?"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Reset"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -674,7 +694,7 @@ msgid "No setting matches the search. Dev options adds the Profiling and Dev gro
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "CPU priority"
+msgid "CPU Priority"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -934,11 +954,11 @@ msgid "Your programs close and you are logged out."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Log in again within 3 minutes to keep it until you restart. If the screen stays dark, wait: NVIDIA’s driver comes back by itself."
+msgid "Confirm the switch before and after you log in. If the screen stays dark, wait: your PC restarts with NVIDIA’s driver."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Your card may run much slower: its firmware is missing from {folder}."
+msgid "Your card may run slower if PengVIn can’t get the missing firmware for {folder}."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1063,6 +1083,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Graphics Card"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Display"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1869,6 +1893,18 @@ msgstr ""
 msgid "OK"
 msgstr ""
 
+#: crates/pengvin-gui/ui/ask.slint
+msgid "Confirm driver switch"
+msgstr ""
+
+#: crates/pengvin-gui/ui/ask.slint
+msgid "Do all your monitors have a picture?"
+msgstr ""
+
+#: crates/pengvin-gui/ui/ask.slint
+msgid "Your PC restarts with its old driver in {seconds} seconds."
+msgstr ""
+
 #: crates/pengvin-gui/ui/details.slint
 msgid "Frame time"
 msgstr ""
@@ -1947,6 +1983,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/details.slint
 msgid "Measured work"
+msgstr ""
+
+#: crates/pengvin-gui/ui/details.slint
+msgid "System"
 msgstr ""
 
 #: crates/pengvin-gui/ui/experiment-controls.slint
@@ -2263,6 +2303,26 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/kit.slint
 msgid "About {setting}"
+msgstr ""
+
+#: crates/pengvin-gui/ui/kit.slint
+msgid "Preview"
+msgstr ""
+
+#: crates/pengvin-gui/ui/kit.slint
+msgid "Move over an option to see it here."
+msgstr ""
+
+#: crates/pengvin-gui/ui/kit.slint
+msgid "No preview yet."
+msgstr ""
+
+#: crates/pengvin-gui/ui/kit.slint
+msgid "Your setting"
+msgstr ""
+
+#: crates/pengvin-gui/ui/kit.slint
+msgid "Yours: {value}"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
@@ -5490,6 +5550,10 @@ msgid "* From the {preset} preset."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui.rs
+msgid "The {preset} preset uses {value}."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui.rs
 msgid "{value} (experimental)"
 msgstr ""
 
@@ -7570,6 +7634,14 @@ msgid "Debug"
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
+msgid "Unset"
+msgstr ""
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "{count} more"
+msgstr ""
+
+#: apps/pengvin/src/gui/mod.rs
 msgid "Integrated graphics"
 msgstr ""
 
@@ -7578,7 +7650,7 @@ msgid "Custom {preset}: some graphics settings differ from the preset."
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "{preset} preset, from the Graphics page."
+msgid "{preset} preset, from the Performance page."
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
@@ -7790,7 +7862,7 @@ msgid "An unexpected error occurred."
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "Apply {preset} to {count} settings across all three graphics pages?"
+msgid "Apply {preset} to {count} settings across every graphics page?"
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
@@ -7803,6 +7875,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Preset not applied. Reopen the profile and try again."
+msgstr ""
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "Enter a ratio wider than 16:9 and up to 32:9, such as 24:10."
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
@@ -7898,7 +7974,7 @@ msgid "The benchmark ended without FPS results."
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "Nobody kept the driver within 3 minutes, so NVIDIA’s came back."
+msgid "The switch failed, so NVIDIA’s driver came back."
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
@@ -8191,10 +8267,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
 msgid "Match Monitor ({width} × {height})"
-msgstr ""
-
-#: apps/pengvin/src/gui/optimizer/mod.rs
-msgid "Ultra Performance (unavailable)"
 msgstr ""
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
@@ -9418,27 +9490,11 @@ msgid "The figures stay as opaque as the overlay."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "XeSS installs before launch."
+msgid "Follow the title or choose a color. Right-click to type a color code."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Intel XeSS on Vulkan."
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
-msgid "DLSS installs before launch."
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
-msgid "Missing models install before launch. The first download can exceed 1 GB."
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
-msgid "AMD FSR installs before launch."
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
-msgid "Renders lower, then upscales. FSR 4 needs RDNA 2+. DLSS and XeSS install from Graphics Components."
+msgid "Draws fewer pixels, then rebuilds the full picture."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -9450,39 +9506,19 @@ msgid "Fallback DLSS Preset"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Requires upscaling."
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
 msgid "Overridden by Render Scale."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Requires the PengVIn page in the pause menu (General)."
+msgid "Requires the PengVIn page in the pause menu."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Choose FSR, DLSS or XeSS upscaling."
+msgid "Lower is faster and blurrier."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Downloads Apex NR FG Beta from Apex Compute before launch."
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
-msgid "Intel XeFG installs before launch."
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
-msgid "FSR frame generation installs before launch."
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
-msgid "DLSS Frame Generation installs before launch."
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
-msgid "Smoother motion, slightly more latency. Lite is cheaper than Full. Needs an upscaler."
+msgid "Smoother motion, slightly more latency."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -9490,15 +9526,7 @@ msgid "Multiplier"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "FSR Multi-Frame Generation installs before launch."
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
-msgid "Includes the rendered frame. The screen shows at most its refresh rate."
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
-msgid "Includes the rendered frame. Limited by the driver and swapchain."
+msgid "Shown frames for each rendered one."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -9539,10 +9567,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Level default"
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
-msgid "Unset"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -9723,6 +9747,14 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Experiment: NVK on NVIDIA’s kernel driver. Slower than on Nouveau so far."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Linux is using a slow clock ({clock}), which lowers the frame rate."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "System Clock"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -9934,6 +9966,14 @@ msgid "GPU device lost"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
+msgid "Crashed"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Ended itself after an error"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Stopped"
 msgstr ""
 
@@ -9950,10 +9990,6 @@ msgid "Logs"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Needs {setting}"
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
 msgid "Not with {setting}"
 msgstr ""
 
@@ -9962,7 +9998,55 @@ msgid "Needs higher {setting}"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Adjust it in Quality of Life settings."
+msgid "an upscaler"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Needs {setting}"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Use {upscaler}"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Turn it off"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Raise it"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Installs before launch"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Can download over 1 GB"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "From Apex Compute"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "1 to 1000, or 0 for no limit"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "{low} to {high}"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Width x height, e.g. 2560x1440"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Color code, e.g. #ff8800"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Adjust it in Graphics settings."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -9979,10 +10063,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Needs setup for these settings"
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
-msgid "Installs before launch"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -10410,6 +10490,10 @@ msgid "The desktop needs your distribution’s NVK driver first: install vulkan-
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
+msgid "The desktop can’t find your distribution’s NVK driver: its nouveau_icd file is missing from /usr/share/vulkan/icd.d."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
 msgid "Secure Boot needs a key enrolled on this PC to sign PengVIn’s module. Without one, turn it off in the BIOS."
 msgstr ""
 
@@ -10419,6 +10503,10 @@ msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
 msgid "The kernel module did not build. The log is /var/lib/pengvin/nouveau/build.log."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Your desktop can’t use your graphics card: NVK’s nouveau_icd file is missing from /usr/share/vulkan/icd.d."
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
@@ -10434,11 +10522,15 @@ msgid "Your desktop can’t use your graphics card, so the processor draws it sl
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
+msgid "Preparing graphics firmware…"
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
 msgid "A switch is still waiting for you to log in."
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
-msgid "This PC has no login screen to come back to. Use “pengvin driver” from a console."
+msgid "This PC has no login screen to come back to. Use “{command}” from a console."
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
@@ -10462,6 +10554,10 @@ msgid "Your previous driver didn’t start, so NVIDIA’s is running."
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
+msgid "Close {programs} or restart, then switch the driver."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
 msgid "Restart your PC, then switch the driver."
 msgstr ""
 
@@ -10470,11 +10566,7 @@ msgid "PengVIn couldn’t save the current driver for recovery, so nothing chang
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
-msgid "PengVIn couldn’t use the newer firmware, so nothing changed."
-msgstr ""
-
-#: apps/pengvin/src/run/nouveau.rs
-msgid "The switch failed, so NVIDIA’s driver came back."
+msgid "PengVIn couldn’t use the graphics firmware, so nothing changed."
 msgstr ""
 
 #: apps/pengvin/src/run/plan.rs
@@ -10562,11 +10654,19 @@ msgid "General"
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Window"
+msgid "Paths"
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Picture"
+msgid "Sound"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Captures"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Window"
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
@@ -10582,6 +10682,14 @@ msgid "Frame Generation"
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
+msgid "VSync and Latency"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Frame Rate Limits"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
 msgid "Ray Tracing"
 msgstr ""
 
@@ -10590,23 +10698,51 @@ msgid "Effects"
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Quality of Life"
-msgstr ""
-
-#: apps/pengvin/src/settings/layout.rs
-msgid "Camera and HUD"
-msgstr ""
-
-#: apps/pengvin/src/settings/layout.rs
 msgid "Neural Rendering"
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Advanced Graphics"
+msgid "Engine"
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Input"
+msgid "Memory"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Quality of Life"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Behavior"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Weather and Picture"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Glass, Paint and Water"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Camera & HUD"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Camera"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "HUD"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "Performance Overlay"
+msgstr ""
+
+#: apps/pengvin/src/settings/layout.rs
+msgid "MangoHud"
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
@@ -10622,31 +10758,15 @@ msgid "Controller Buttons"
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Overlays"
+msgid "PengVIn"
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
-msgid "Performance Overlay"
-msgstr ""
-
-#: apps/pengvin/src/settings/layout.rs
-msgid "MangoHud"
-msgstr ""
-
-#: apps/pengvin/src/settings/layout.rs
-msgid "Memory"
-msgstr ""
-
-#: apps/pengvin/src/settings/layout.rs
-msgid "Captures"
+msgid "Startup and Menu"
 msgstr ""
 
 #: apps/pengvin/src/settings/layout.rs
 msgid "Discord"
-msgstr ""
-
-#: apps/pengvin/src/settings/layout.rs
-msgid "Paths"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -10783,10 +10903,6 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Loads native Linux mods from this folder."
-msgstr ""
-
-#: apps/pengvin/src/settings.rs
-msgid "PengVIn"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11090,6 +11206,10 @@ msgid "Higher is crisper. Too high adds halos."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Smoother motion, slightly more latency. Lite is cheaper than Full. Needs an upscaler."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Pause Below 30 Base FPS"
 msgstr ""
 
@@ -11350,7 +11470,7 @@ msgid "Ray-Traced Reflections"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray Tracing on Custom: reflections in glass, water and shiny surfaces."
+msgid "Reflections in glass, water and shiny surfaces."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11358,7 +11478,7 @@ msgid "Ray-Traced Lighting"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray Tracing on Custom: global illumination, light bouncing off nearby surfaces."
+msgid "Global illumination, light bouncing off nearby surfaces."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11414,7 +11534,7 @@ msgid "Ray-Traced Shadows"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray Tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."
+msgid "The sun's and lights' ray-traced shadows, where the title casts them."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11642,6 +11762,54 @@ msgid "Play voices over USB or Bluetooth, with the main output as a fallback."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Bluetooth Speaker Gain (dB)"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "USB keeps its usual volume."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Play new dispatch calls through the controller speaker."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Police Radio"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Play nearby police chatter through the controller speaker."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Police Scanner"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Audio Haptics"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Turn off to use ordinary rumble on a DualSense."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Mix Rumble with Audio Haptics"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Add the title’s rumble while DualSense haptics play."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Bluetooth Haptics Gain (dB)"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Lower this to soften feedback without changing USB strength."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Speakers"
 msgstr ""
 
@@ -11663,6 +11831,10 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Steam Controller"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Input"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11766,6 +11938,14 @@ msgid "Set to 0 to release the DualSense triggers."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Accelerator Resistance Point"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Adds a resistance point partway through R2 while driving."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Rumble Strength"
 msgstr ""
 
@@ -11782,11 +11962,11 @@ msgid "Use PengVIn’s rumble strength for detailed grip feedback over USB or th
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "USB Haptics Strength"
+msgid "DualSense Haptics Strength"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "How strongly a wired DualSense's haptics play."
+msgid "How strongly a DualSense's haptics play."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -12050,7 +12230,7 @@ msgid "Reserved RAM"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Memory reserved for other applications, e.g. 8G."
+msgid "Memory reserved for other applications."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -12058,7 +12238,7 @@ msgid "Reserved RAM While Compiling"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Memory reserved for other applications while shaders compile before the title starts, as for a benchmark or an experiment, e.g. 2G."
+msgid "Memory reserved for other applications while shaders compile before the title starts, as for a benchmark or an experiment."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -12066,7 +12246,7 @@ msgid "Swap Limit"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Maximum swap usage, e.g. 2G."
+msgid "Maximum swap usage."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs

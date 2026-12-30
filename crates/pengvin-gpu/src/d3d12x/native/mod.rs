@@ -143,7 +143,6 @@ mod prop_foliage_deferred_mesh_gfx103;
 mod radix_scatter;
 mod ray_bin_offsets;
 mod s13;
-mod shadow_dilate;
 mod temporal_resolve;
 mod terrain_material;
 mod tiled_lighting;

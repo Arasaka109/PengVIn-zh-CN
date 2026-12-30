@@ -114,6 +114,8 @@ pub enum Said {
     /// English with `{name}` for `name`; `rest` follows it as it is.
     Progress { stage: String, name: String, rest: String },
     Event(Event),
+    /// The title's window has its first picture.
+    FirstFrame,
     Output(Vec<u8>),
 }
 
@@ -198,6 +200,12 @@ impl Reporter {
     pub fn progress(&self, stage: &str, name: &str, rest: &str) {
         if let Sink::Listener(listener) = &self.sink {
             listener(Said::Progress { stage: stage.to_owned(), name: name.to_owned(), rest: rest.to_owned() });
+        }
+    }
+
+    pub fn first_frame(&self) {
+        if let Sink::Listener(listener) = &self.sink {
+            listener(Said::FirstFrame);
         }
     }
 

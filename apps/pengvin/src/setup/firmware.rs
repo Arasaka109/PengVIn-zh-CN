@@ -1,4 +1,4 @@
-//! The newer firmware for a small RTX 50 card (GB206, GB207) that does not start on the one Nouveau asks for.
+//! Nouveau firmware for the driver switch, including the newer version for GB206 and GB207.
 
 use std::fs::File;
 use std::io::{Read, Seek, SeekFrom};
@@ -24,6 +24,104 @@ pub const FILES: [(&str, &str); 3] = [
 const GSP: &str = "gsp-580.196.11.bin";
 const BOOTLOADER: &str = "bootloader-580.196.11.bin";
 const FMC: &str = "fmc-580.196.11.bin";
+
+const LINUX_FIRMWARE: &str = "https://gitlab.com/kernel-firmware/linux-firmware/-/raw/20261124";
+const LICENCE_SHA: &str = "bc5225a57f49c5249dcf238e4ae6437811677a2a8a7f579c3d839e058653ee44";
+
+pub struct Blob {
+    pub name: &'static str,
+    source: &'static str,
+    pub sha256: &'static str,
+}
+
+// linux-firmware 20261124 WHENCE links several chips to the same GSP image, but their booters
+// differ. nvkm_gsp_load_fw still requests every file under the actual chip and version.
+const AD102_BOOTER_LOAD: Blob = Blob {
+    name: "booter_load",
+    source: "nvidia/ad102/gsp/booter_load-570.144.bin",
+    sha256: "8b293e19b637c5e22c87a2428d1c71bb13e0904e8a88ac6b3c6c1f2679c6e37a",
+};
+const AD102_BOOTER_UNLOAD: Blob = Blob {
+    name: "booter_unload",
+    source: "nvidia/ad102/gsp/booter_unload-570.144.bin",
+    sha256: "975b85a14ded8e430d30f000c3c1afdd55c15dee04f35ff9dfd876acd7e67186",
+};
+const AD102_BOOTLOADER: Blob = Blob {
+    name: "bootloader",
+    source: "nvidia/ad102/gsp/bootloader-570.144.bin",
+    sha256: "65ab2e6b6e0fca95365c4deac79a34582abcfeb15b6ae234138f22e7183118a8",
+};
+const GA102_BOOTER_LOAD: Blob = Blob {
+    name: "booter_load",
+    source: "nvidia/ga102/gsp/booter_load-570.144.bin",
+    sha256: "4497e3eff7e95c774b8a569d17b27c08c9650158d10b229d2be81cdcad9a085b",
+};
+const GA102_BOOTER_UNLOAD: Blob = Blob {
+    name: "booter_unload",
+    source: "nvidia/ga102/gsp/booter_unload-570.144.bin",
+    sha256: "8e63db5b78d7d3e349f20a2d11099c3d7109081393cb09ffc0a28133324ae009",
+};
+const GA102_BOOTLOADER: Blob = Blob {
+    name: "bootloader",
+    source: "nvidia/ga102/gsp/bootloader-570.144.bin",
+    sha256: "82428f532240727e95bb3083fbaaba9b2cc7b937314323f2d546ce7245f27fad",
+};
+const GA102_GSP: Blob = Blob {
+    name: "gsp",
+    source: "nvidia/ga102/gsp/gsp-570.144.bin",
+    sha256: "a8c3ebeed280323aedb51c061f321e73379cce7a9ae643a33dd03915df027f7f",
+};
+const GB202_BOOTLOADER: Blob = Blob {
+    name: "bootloader",
+    source: "nvidia/gb202/gsp/bootloader-570.144.bin",
+    sha256: "d40b48e431d1707dc77af3605db358ed7a32ebfc2830eb74de2eddb4d3025071",
+};
+const GB202_FMC: Blob = Blob {
+    name: "fmc",
+    source: "nvidia/gb202/gsp/fmc-570.144.bin",
+    sha256: "cb59a35c1d4bd1274d7267fd10243c29f843ff41c851b9cbd59f5af2ddd7fece",
+};
+const TU102_BOOTER_LOAD: Blob = Blob {
+    name: "booter_load",
+    source: "nvidia/tu102/gsp/booter_load-570.144.bin",
+    sha256: "7bb181f544a942299bbf4642da6d9bb58bfed8459725094e2ace56647cd3ec8c",
+};
+const TU102_BOOTER_UNLOAD: Blob = Blob {
+    name: "booter_unload",
+    source: "nvidia/tu102/gsp/booter_unload-570.144.bin",
+    sha256: "5c7f1aa37d045cc20bb81584a830e8dfa4483f1cd63943de83a58c4be19a1782",
+};
+const TU102_BOOTLOADER: Blob = Blob {
+    name: "bootloader",
+    source: "nvidia/tu102/gsp/bootloader-535.113.01.bin",
+    sha256: "12e987b636c2f00fa40f42fd95097515c0817b158119c584049a37faf38f8f96",
+};
+const TU102_GSP: Blob = Blob {
+    name: "gsp",
+    source: "nvidia/tu102/gsp/gsp-570.144.bin",
+    sha256: "3052aee2872182a14d8d7c069e3a14fe4642405894b24692c4aca4101dfb1809",
+};
+const TU116_BOOTER_LOAD: Blob = Blob {
+    name: "booter_load",
+    source: "nvidia/tu116/gsp/booter_load-570.144.bin",
+    sha256: "9bd01804b4b91d92904e7735b025e07a3c935bc6fb92e3833e85c297546025b9",
+};
+const TU116_BOOTER_UNLOAD: Blob = Blob {
+    name: "booter_unload",
+    source: "nvidia/tu116/gsp/booter_unload-570.144.bin",
+    sha256: "bf4a2b778722dde57850839bb9f7651ae29592ce85d6df4160d2d228ff430156",
+};
+
+pub fn standard(chip: &str) -> Option<&'static [Blob]> {
+    Some(match chip {
+        "tu102" | "tu104" | "tu106" => &[TU102_GSP, TU102_BOOTLOADER, TU102_BOOTER_LOAD, TU102_BOOTER_UNLOAD],
+        "tu116" | "tu117" => &[TU102_GSP, TU102_BOOTLOADER, TU116_BOOTER_LOAD, TU116_BOOTER_UNLOAD],
+        "ga102" | "ga103" | "ga104" | "ga106" | "ga107" => &[GA102_GSP, GA102_BOOTLOADER, GA102_BOOTER_LOAD, GA102_BOOTER_UNLOAD],
+        "ad102" | "ad103" | "ad104" | "ad106" | "ad107" => &[GA102_GSP, AD102_BOOTLOADER, AD102_BOOTER_LOAD, AD102_BOOTER_UNLOAD],
+        "gb202" | "gb203" | "gb205" | "gb206" | "gb207" => &[GA102_GSP, GB202_BOOTLOADER, GB202_FMC],
+        _ => return None,
+    })
+}
 
 pub const LICENSE: &str = "https://www.nvidia.com/en-us/drivers/nvidia-license/";
 const PACKAGE: &str = "https://us.download.nvidia.com/XFree86/Linux-x86_64/580.196.11/NVIDIA-Linux-x86_64-580.196.11.run";
@@ -97,6 +195,32 @@ impl Firmware {
         FILES.iter().all(|(name, sha256)| sdk::verified(&self.folder().join(name), sha256))
     }
 
+    pub fn supply(&self, files: &[Blob], reporter: &Reporter) -> Result<(), Failure> {
+        let cache = self.folder().join("linux-firmware");
+        std::fs::create_dir_all(&cache).at(cache.display())?;
+        let temp = tempfile::tempdir_in(&cache).at(cache.display())?;
+        let host = tool::host().join("lib/firmware");
+        for file in files {
+            let target = cache.join(file.sha256);
+            if sdk::verified(&target, file.sha256) {
+                continue;
+            }
+            let source = host.join(file.source);
+            let part = temp.path().join(source.file_name().unwrap());
+            if !local_blob(&source, &part, file.sha256) {
+                let license = cache.join("LICENCE.nvidia");
+                if !sdk::verified(&license, LICENCE_SHA) {
+                    let copy = temp.path().join("LICENCE.nvidia");
+                    sdk::fetch(&format!("{LINUX_FIRMWARE}/LICENSES/LICENCE.nvidia"), LICENCE_SHA, &copy, reporter)?;
+                    std::fs::rename(copy, &license).at(license.display())?;
+                }
+                sdk::fetch(&format!("{LINUX_FIRMWARE}/{}", file.source), file.sha256, &part, reporter)?;
+            }
+            std::fs::rename(&part, &target).at(target.display())?;
+        }
+        Ok(())
+    }
+
     pub fn fetch(&self, reporter: &Reporter) -> Result<(), Failure> {
         if self.present() {
             return Ok(());
@@ -126,6 +250,21 @@ impl Firmware {
         }
         Ok(())
     }
+}
+
+// A broken chip link can leave the original linux-firmware file intact. Use its uncompressed
+// bytes because _request_firmware skips compressed files after ENOTDIR in the system folder.
+fn local_blob(source: &Path, part: &Path, digest: &str) -> bool {
+    if sdk::verified(source, digest) && std::fs::copy(source, part).is_ok() && sdk::verified(part, digest) {
+        return true;
+    }
+    let unpack = || -> std::io::Result<()> {
+        let file = File::open(source.with_extension("bin.zst"))?;
+        let mut reader = zstd::stream::read::Decoder::new(file)?.take(100 << 20);
+        std::io::copy(&mut reader, &mut File::create(part)?)?;
+        Ok(())
+    };
+    unpack().is_ok() && sdk::verified(part, digest)
 }
 
 fn gsp(package: &Path, to: &Path) -> std::io::Result<()> {

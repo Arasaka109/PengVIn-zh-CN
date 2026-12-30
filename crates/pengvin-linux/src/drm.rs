@@ -338,6 +338,8 @@ pub struct ConnectorInfo {
     pub mode: Option<ActiveMode>,
     /// PCI vendor ID of the DRM card owning this connector (e.g. `0x10de` for NVIDIA), when readable from sysfs.
     pub vendor_id: Option<u16>,
+    /// PCI device ID of that card, when readable from sysfs.
+    pub device_id: Option<u16>,
 }
 
 fn connector_name(connector_type: u32, type_id: u32) -> Option<String> {
@@ -439,14 +441,15 @@ fn encoder_mode(fd: libc::c_int, encoder_id: u32) -> Option<ActiveMode> {
     })
 }
 
-fn card_vendor_id(card_path: &Path) -> Option<u16> {
+/// `id` is `"vendor"` or `"device"`.
+fn card_pci_id(card_path: &Path, id: &str) -> Option<u16> {
     let name = card_path.file_name()?.to_str()?;
-    let raw = std::fs::read_to_string(Path::new("/sys/class/drm").join(name).join("device/vendor")).ok()?;
+    let raw = std::fs::read_to_string(Path::new("/sys/class/drm").join(name).join("device").join(id)).ok()?;
     let hex = raw.trim().strip_prefix("0x").or_else(|| raw.trim().strip_prefix("0X"))?;
     u16::from_str_radix(hex, 16).ok()
 }
 
-fn card_connectors(file: &File, vendor_id: Option<u16>, out: &mut Vec<ConnectorInfo>) {
+fn card_connectors(file: &File, [vendor_id, device_id]: [Option<u16>; 2], out: &mut Vec<ConnectorInfo>) {
     let fd = file.as_raw_fd();
     let mut res = DrmModeCardRes::default();
     // SAFETY: `fd` is an open DRM card node and `res` matches `struct drm_mode_card_res`.
@@ -497,7 +500,7 @@ fn card_connectors(file: &File, vendor_id: Option<u16>, out: &mut Vec<ConnectorI
         let vrr_capable = connector_vrr_capable(fd, connector_id);
         let mode = encoder_mode(fd, conn.encoder_id);
         let refresh_hz = mode.map(|m| m.refresh_hz);
-        out.push(ConnectorInfo { name, vrr_capable, refresh_hz, mode, vendor_id });
+        out.push(ConnectorInfo { name, vrr_capable, refresh_hz, mode, vendor_id, device_id });
     }
 }
 
@@ -591,7 +594,7 @@ pub fn connected_connectors() -> Vec<ConnectorInfo> {
     let mut out = Vec::new();
     for card in cards {
         if let Ok(file) = File::open(&card) {
-            card_connectors(&file, card_vendor_id(&card), &mut out);
+            card_connectors(&file, ["vendor", "device"].map(|id| card_pci_id(&card, id)), &mut out);
         }
     }
     out

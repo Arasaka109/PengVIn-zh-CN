@@ -11,6 +11,7 @@ use super::{Activity, App, Snapshot, post, said};
 use crate::diagnostics;
 use crate::install::Channel;
 use crate::run::clock;
+use crate::run::{Reporter, Said};
 use crate::run::nouveau::{self, Asked};
 use crate::run::preview::{self, Stage, Trouble};
 use crate::setup::Step;
@@ -24,9 +25,19 @@ fn building() {
 const NVIDIA_VENDOR_ID: u16 = 0x10de;
 /// Nouveau has no HDMI 2.1 FRL support; HDMI 2.0 TMDS caps at 600 MHz pixel clock.
 const NOUVEAU_HDMI_MAX_CLOCK_KHZ: u32 = 600_000;
-/// Nouveau has no DisplayPort DSC support; uncompressed DP 1.4 HBR3 (25.92 Gbps) caps at 864 MHz at 10 bpc / HDR
-/// (and 1080 MHz at 8 bpc, which 4K 120 Hz at ~1188 MHz also exceeds).
-const NOUVEAU_DP_MAX_CLOCK_KHZ: u32 = 864_000;
+
+/// The fastest DisplayPort mode Nouveau has for a card with this PCI device ID.
+fn nouveau_dp_max_clock_khz(device: Option<u16>) -> u32 {
+    match device {
+        // GTX 16 and RTX 20 to 40: two heads with DSC, 1340 MHz each. That's enough for 4K 240 Hz.
+        Some(0x1e00..=0x28ff) => 2_680_000,
+        // The bigger RTX 50: one head with DSC. Small ones may run the newer firmware, which is still without it.
+        Some(0x2b00..=0x2cff | 0x2f00..=0x2fff) => 2_147_000,
+        // No DSC: DP 1.4 HBR3 (25.92 Gbps) caps at 864 MHz at 10 bpc / HDR (and 1080 MHz at 8 bpc, which 4K 120 Hz at
+        // ~1188 MHz also exceeds).
+        _ => 864_000,
+    }
+}
 
 fn mode_exceeds_nouveau(connector: &ConnectorInfo) -> Option<ActiveMode> {
     if connector.vendor_id.is_some_and(|vendor| vendor != NVIDIA_VENDOR_ID) {
@@ -39,7 +50,8 @@ fn mode_exceeds_nouveau(connector: &ConnectorInfo) -> Option<ActiveMode> {
     let limit = if connector.name.starts_with("HDMI-") {
         NOUVEAU_HDMI_MAX_CLOCK_KHZ
     } else if connector.name.starts_with("DP-") || connector.name.starts_with("eDP-") {
-        NOUVEAU_DP_MAX_CLOCK_KHZ
+        // By default, Nouveau leaves DSC off on a laptop's own screen.
+        nouveau_dp_max_clock_khz(connector.device_id.filter(|_| connector.name.starts_with("DP-")))
     } else {
         return None;
     };
@@ -109,7 +121,11 @@ impl App {
         app.set_preview_trouble(s(trouble.unwrap_or_default()));
         let slower = snapshot.loaded.as_ref().ok().and_then(|loaded| loaded.slower_without.as_deref());
         app.set_driver_switch_slower(s(slower.unwrap_or_default()));
-        app.set_preview_undone(s(nouveau::undone(stage == Some(Stage::Switch)).unwrap_or_default()));
+        let undone = nouveau::undone(stage == Some(Stage::Switch)).map(|(text, programs)| match programs.as_str() {
+            "" => text.to_owned(),
+            programs => said(text, &[("programs", programs)]),
+        });
+        app.set_preview_undone(s(undone.unwrap_or_default()));
         let warning = driver_switch_mode_warning(&snapshot.connectors, &self.state.borrow().monitor_names);
         app.set_driver_switch_mode_warning(s(warning));
     }
@@ -208,10 +224,15 @@ impl App {
             Some(Module::of(&loaded.resolved.settings))
         });
         let firmware = self.firmware();
+        let reporter = Reporter::to(|event| {
+            if let Said::Installing { stage, .. } = event {
+                post(move |app| app.app().set_message(s(said(&stage, &[]))));
+            }
+        });
         match module {
             Some(None) => {}
-            Some(module) => self.ask_driver(move || nouveau::ask(module.as_ref(), firmware.as_ref(), building)),
-            None => self.ask_driver(move || nouveau::ask(None, firmware.as_ref(), || {})),
+            Some(module) => self.ask_driver(move || nouveau::ask(module.as_ref(), firmware.as_ref(), &reporter, building)),
+            None => self.ask_driver(move || nouveau::ask(None, firmware.as_ref(), &reporter, || {})),
         }
     }
 
@@ -224,10 +245,18 @@ impl App {
             let asked = ask();
             post(move |app| {
                 app.app().set_driver_asking(false);
-                if let Asked::Failed(why) = asked {
+                let failed = match asked {
+                    Asked::Failed(why) => Some((said(&why, &[]), why)),
+                    Asked::Console(text, command) => {
+                        let values = [("command", command.as_str())];
+                        Some((said(text, &values), pengvin_gui::locale::fill(text, "command", &command)))
+                    }
+                    Asked::Done | Asked::Dismissed => None,
+                };
+                if let Some((shown, why)) = failed {
                     let log = format!("{}\n{why}\n{}", nouveau::machine(), nouveau::build_log(&why));
                     app.desk.borrow_mut().failed(Report::switch(clock::now() as u64, &log));
-                    app.app().set_message(s(said(en("Could not switch the driver: {why}"), &[("why", &said(&why, &[]))])));
+                    app.app().set_message(s(said(en("Could not switch the driver: {why}"), &[("why", &shown)])));
                 }
                 app.refresh();
             });

@@ -90,6 +90,11 @@ pub fn submit(left: &[f32], right: &[f32]) {
     }
 }
 
+/// Whether the IDs Steam reports for a slot can belong to a controller with grip haptics.
+pub fn matches_ids(ids: (u16, u16)) -> bool {
+    matches!(ids, (0x28de, 0x1302..=0x1305))
+}
+
 // Steam describes the real controller behind each 28de:11ff virtual pad.
 // Its PID can be 1302 even through a receiver. It does not identify which
 // Puck interface to write, so also require exactly one reporting interface.
@@ -102,8 +107,7 @@ fn matches_slot(info: &str, wanted: u32) -> bool {
                 u16::from_str_radix(value.strip_prefix("0x")?, 16).ok()
             })
         };
-        (id("VID=") == Some(0x28de) && matches!(id("PID="), Some(0x1302..=0x1305)))
-            .then_some(number)
+        matches_ids((id("VID=")?, id("PID=")?)).then_some(number)
     });
     slots
         .next()

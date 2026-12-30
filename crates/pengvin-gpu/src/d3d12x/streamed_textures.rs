@@ -735,12 +735,23 @@ impl<T, U, D: Default> Streamed<T, U, D> {
     /// shown is never written. Refused (false; texture and upload dropped after the lock) unless
     /// the handle is a mip range that shows a texture from `first` and has no change.
     pub fn restage(&self, handle: u64, first: u32, texture: Arc<T>, upload: U) -> bool {
+        self.restage_kind(handle, first, texture, upload, false)
+    }
+
+    pub(super) fn restage_picture(&self, handle: u64, texture: Arc<T>, upload: U) -> bool {
+        self.restage_kind(handle, 0, texture, upload, true)
+    }
+
+    fn restage_kind(&self, handle: u64, first: u32, texture: Arc<T>, upload: U, loaded: bool) -> bool {
         let mut texture = Some(texture);
         let mut upload = Some(upload);
         let done = self.with_shard(handle, |h| {
-            let Ok(r) = self.mip_record(&mut h.slots, handle) else {
+            let Ok(r) = h.slots.get(handle) else {
                 return false;
             };
+            if (r.range.kind == Kind::Loaded) != loaded {
+                return false;
+            }
             if !r.changes.is_empty() || r.shown.as_ref().is_none_or(|(f, _)| *f != first) {
                 return false;
             }

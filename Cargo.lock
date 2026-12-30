@@ -4663,6 +4663,7 @@ name = "pengvin-core"
 version = "0.3.3"
 dependencies = [
  "libc",
+ "memchr",
  "pengvin-probe",
  "schemars",
  "serde",

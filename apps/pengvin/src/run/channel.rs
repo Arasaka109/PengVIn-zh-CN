@@ -79,7 +79,8 @@ pub enum Message {
     BenchmarkStartupTimedOut,
     BenchmarkAbandoned,
     BenchmarkMenu { graphics: crate::benchmark::provenance::MenuGraphics },
-    Started,
+    /// The title's first frame is on its way to the screen.
+    FirstFrame,
     Progress(Progress),
     Checkpoint,
     /// The title completed a close requested for a fresh launch.
@@ -164,6 +165,22 @@ impl Channel {
 
     pub fn write(&self, message: &Message) -> std::io::Result<()> {
         self.deliver(message).1
+    }
+
+    /// [`Channel::send`], but gives up when another thread keeps the channel for longer than `limit`.
+    pub fn send_within(&self, message: &Message, limit: Duration) {
+        let Ok(mut line) = serde_json::to_string(message) else { return };
+        line.push('\n');
+        let until = Instant::now() + limit;
+        let mut file = loop {
+            match self.0.try_lock() {
+                Ok(file) => break file,
+                Err(std::sync::TryLockError::Poisoned(file)) => break file.into_inner(),
+                Err(std::sync::TryLockError::WouldBlock) if Instant::now() >= until => return,
+                Err(std::sync::TryLockError::WouldBlock) => std::thread::sleep(Duration::from_millis(1)),
+            }
+        };
+        let _ = write_line(&mut *file, line.as_bytes());
     }
 
     /// Writes one message line and says how much of it reached the channel.

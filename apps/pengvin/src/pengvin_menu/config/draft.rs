@@ -2,6 +2,7 @@ use super::{Interval, Write, shared};
 use crate::pengvin_menu::{engine, gpu_caps, ultrawide};
 use crate::settings::{FrameGeneration, Settings};
 use pengvin_core::hud::Level;
+use pengvin_game::haptics::{self, HapticsStrength};
 use pengvin_game::resolution::Upscaler;
 use pengvin_probe::Mutex;
 
@@ -68,8 +69,9 @@ impl<T> Control<T> {
 
 macro_rules! rows {
     (
+        $pad:ident;
         [$($own:ident = $own_number:literal;)+]
-        $($id:ident = $number:literal: $field:ident, $set:ident, $ty:ident, [$($key:ident),+] $settings:ident => $of:expr;)+
+        $($id:ident = $number:literal: $field:ident, $set:ident $(($target:ident))?, $ty:ident, [$($key:ident),+] $settings:ident => $of:expr;)+
     ) => {
         pub mod ids {
             $(pub const $own: u32 = $own_number;)+
@@ -136,7 +138,11 @@ macro_rules! rows {
                 }
             }
 
-            fn apply(self) {
+            fn apply(mut self) {
+                // Stop the speaker before applying changes meant for the next call.
+                if goes_off(self.controller_speaker, || inherited().controller_speaker()) {
+                    self.controller_speaker();
+                }
                 if self.sr.is_some() || self.rr.is_some() {
                     super::set_dlss_parts(self.sr, self.rr);
                 }
@@ -147,24 +153,46 @@ macro_rules! rows {
                         Edit::Reset => super::set_ray_traced(i, inherited_ray_traced(i), Write::Inherit),
                     }
                 }
-                $(match self.$field {
-                    Edit::Keep => (),
-                    // Explicit opacity can equal the current level's default but must survive a level change.
-                    Edit::Set(value) if value == super::$field()
-                        && (ids::$id != ids::SID_PERF_ALPHA || pengvin_gpu::hud::look().alpha.is_some()) => (),
-                    Edit::Set(value) => {
-                        super::$set(value, Write::Pick);
+                // The four actuator rows share one live value. Publish it only after the whole edit.
+                let current = haptics::actuators();
+                let mut $pad = current;
+                let rumble = std::mem::take(&mut self.rumble_strength);
+                $(self.$field($(&mut $target)?);)+
+                self.rumble_strength = rumble;
+                if $pad != current {
+                    // Apply the motor level before letting the title's rumble through, or after
+                    // turning it off. This also covers the switch to and from rumble alone.
+                    if $pad.plays_title_motors() {
+                        self.rumble_strength();
                     }
-                    Edit::Reset => {
-                        super::$set(inherited().$field(), Write::Inherit);
-                    }
-                })+
+                    haptics::set_actuators($pad);
+                }
+                self.rumble_strength();
             }
+
+            $(
+                /// Applies the edit of this row, once.
+                fn $field(&mut self $(, $target: &mut haptics::Actuators)?) {
+                    match std::mem::take(&mut self.$field) {
+                        Edit::Keep => (),
+                        // Explicit opacity can equal the current level's default but must survive a level change.
+                        Edit::Set(value) if value == super::$field()
+                            && (ids::$id != ids::SID_PERF_ALPHA || pengvin_gpu::hud::look().alpha.is_some()) => (),
+                        Edit::Set(value) => {
+                            super::$set(value, Write::Pick $(, $target)?);
+                        }
+                        Edit::Reset => {
+                            super::$set(inherited().$field(), Write::Inherit $(, $target)?);
+                        }
+                    }
+                }
+            )+
         }
     };
 }
 
 rows! {
+    pad;
     [
         SID_OUT_RES = 2;
         SID_ASPECT_RATIO = 8;
@@ -226,15 +254,23 @@ rows! {
     SID_PHONE_WALK = 47: phone_walk, set_phone_walk, bool, [PHONE_WALK] s => s.input.phone_walk;
     SID_ADAPTIVE_TRIGGERS = 58: adaptive_triggers, set_adaptive_triggers, bool, [ADAPTIVE_TRIGGERS] s => s.input.adaptive_triggers;
     SID_TRIGGER_STRENGTH = 74: trigger_strength, set_trigger_strength, f32, [TRIGGER_STRENGTH] s => s.input.trigger_strength.get();
+    SID_THROTTLE_NOTCH = 77: throttle_notch, set_throttle_notch, bool, [THROTTLE_NOTCH] s => s.input.throttle_notch;
     SID_RUMBLE_STRENGTH = 75: rumble_strength, set_rumble_strength, f32, [RUMBLE_STRENGTH] s => s.input.rumble_strength.get();
     SID_STEAM_HAPTICS = 6: steam_haptics, set_steam_haptics, bool, [STEAM_HAPTICS] s => s.input.steam_haptics;
-    SID_HAPTICS_STRENGTH = 76: haptics_strength, set_haptics_strength, f32, [HAPTICS_STRENGTH] s => s.input.haptics_strength.get();
     SID_MOUSE_SENSITIVITY = 78: mouse_sensitivity, set_mouse_sensitivity, f32, [MOUSE_SENSITIVITY] s => s.input.mouse_sensitivity.get();
     SID_AIM_SENSITIVITY = 79: aim_sensitivity, set_aim_sensitivity, f32, [AIM_SENSITIVITY] s => s.input.mouse_aim_sensitivity.get();
-    SID_LIGHT_BAR_COLOR = 80: light_bar_color, set_light_bar_color, i32, [LIGHT_BAR_COLOR] s => s.input.light_bar_color as i32;
+    SID_LIGHT_BAR_COLOR = 80: light_bar_color, set_light_bar_color, i32, [LIGHT_BAR_COLOR] s => s.input.light_bar_color.row();
     SID_LIGHT_BAR_LEVEL = 81: light_bar_level, set_light_bar_level, i32, [LIGHT_BAR_LEVEL] s => s.input.light_bar_level as i32;
     SID_LIGHT_BAR_BRIGHTNESS = 67: light_bar_brightness, set_light_bar_brightness, f32, [LIGHT_BAR_BRIGHTNESS] s => s.input.light_bar_brightness.get();
+    // Apply routes and gains before enabling an output. A new voice can start as soon as the speaker is on.
+    SID_SPEAKER_GAIN_DB = 41: speaker_gain_db, set_speaker_gain_db, f32, [SPEAKER_GAIN_DB] s => s.audio.speaker_gain_db.get();
+    SID_POLICE_RADIO = 38: police_radio, set_police_radio, bool, [POLICE_RADIO] s => s.audio.police_radio;
+    SID_POLICE_SCANNER = 39: police_scanner, set_police_scanner, bool, [POLICE_SCANNER] s => s.audio.police_scanner;
     SID_CONTROLLER_SPEAKER = 66: controller_speaker, set_controller_speaker, bool, [CONTROLLER_SPEAKER] s => s.audio.controller_speaker;
+    SID_MIX_RUMBLE = 40: mix_rumble, set_mix_rumble(pad), bool, [MIX_RUMBLE] s => s.audio.mix_rumble;
+    SID_HAPTICS_GAIN_DB = 37: haptics_gain_db, set_haptics_gain_db(pad), f32, [HAPTICS_GAIN_DB] s => s.audio.haptics_gain_db.get();
+    SID_HAPTICS_STRENGTH = 76: haptics_strength, set_haptics_strength(pad), f32, [HAPTICS_STRENGTH] s => s.input.haptics_strength.get();
+    SID_CONTROLLER_HAPTICS = 42: controller_haptics, set_controller_haptics(pad), bool, [CONTROLLER_HAPTICS] s => s.audio.controller_haptics;
     SID_VERBOSE = 46: verbose_logging, set_verbose_logging, bool, [MENU_VERBOSE] s => s.dev.menu_verbose;
     SID_VIGNETTE = 48: vignette, set_vignette, bool, [VIGNETTE] s => s.display.vignette;
     SID_COLOUR_FILTER = 82: colour_filter, set_colour_filter, bool, [COLOUR_FILTER] s => s.display.colour_filter;
@@ -245,13 +281,35 @@ rows! {
     SID_WINDOW_GLASS_DISTANCE = 43: window_glass_distance, set_window_glass_distance, f32, [WINDOW_GLASS_DISTANCE] s => s.display.window_glass_distance.get();
     SID_FOG_SMOOTHING = 44: fog_smoothing, set_fog_smoothing, i32, [FOG_SMOOTHING] s => s.display.fog_smoothing as i32;
     SID_RAY_REGENERATION = 24: ray_regeneration, set_ray_regeneration, bool, [RAY_REGENERATION] s => s.display.ray_regeneration;
-    SID_REGENERATION_QUALITY = 25: regeneration_quality, set_regeneration_quality, i32, [REGENERATION_QUALITY] s => shared::quality_index(s.display.regeneration_quality);
+    SID_REGENERATION_QUALITY = 25: regeneration_quality, set_regeneration_quality, i32, [REGENERATION_QUALITY] s => shared::quality_index(s.display.regeneration_quality.named());
     SID_FULL_REFLECTIONS = 26: full_reflections, set_full_reflections, bool, [FULL_REFLECTIONS] s => s.display.full_reflections;
     SID_CAR_PAINT = 29: car_paint, set_car_paint, bool, [CAR_PAINT] s => s.display.car_paint;
     SID_CAR_PAINT_STRENGTH = 35: car_paint_strength, set_car_paint_strength, f32, [CAR_PAINT_STRENGTH] s => s.display.car_paint_strength.get();
     SID_DOF = 49: depth_of_field, set_depth_of_field, bool, [DEPTH_OF_FIELD] s => s.display.depth_of_field;
     SID_HEAT_HAZE = 51: heat_haze, set_heat_haze, bool, [HEAT_HAZE] s => s.display.heat_haze;
     SID_TREE_LOD = 72: tree_lod_distance, set_tree_lod_distance, f32, [TREE_LOD] s => s.display.tree_lod_distance.get() as f32;
+}
+
+/// A slider can land just above zero. Round picks as the setter does, but leave
+/// file values alone, including inherited values between ticks.
+fn zero_strength(strength: Edit<f32>) -> bool {
+    match strength {
+        Edit::Keep => super::haptics_strength() == 0.0,
+        Edit::Set(value) => super::on(value, HapticsStrength::STEPS) == 0.0,
+        Edit::Reset => inherited().haptics_strength() == 0.0,
+    }
+}
+
+pub fn haptics_off() -> bool {
+    !controller_haptics() || zero_strength(read(|draft| draft.haptics_strength))
+}
+
+fn goes_off(edit: Edit<bool>, inherited: impl FnOnce() -> bool) -> bool {
+    match edit {
+        Edit::Keep => false,
+        Edit::Set(on) => !on,
+        Edit::Reset => !inherited(),
+    }
 }
 
 fn fov(degrees: Option<crate::settings::Fov>) -> i32 {
@@ -333,12 +391,31 @@ pub fn multiplier() -> i32 {
     value.clamp(0, top)
 }
 
-pub fn quality_last() -> i32 {
-    super::quality_limit(upscaler_backend())
+pub fn quality() -> i32 {
+    super::quality_for(upscaler_backend(), upscaler_quality())
 }
 
-pub fn quality() -> i32 {
-    upscaler_quality().min(quality_last())
+fn own_quality() -> Option<i32> {
+    let named = super::quality_limit(Upscaler::Off as i32);
+    [quality(), super::OWN_QUALITY.load(super::Ordering::Relaxed)].into_iter().find(|&quality| quality > named)
+        .filter(|_| upscaler_backend() != Upscaler::Title as i32)
+}
+
+/// The last row of the qualities, where the player's own percentage comes after the named ones.
+pub fn quality_last() -> i32 {
+    super::quality_limit(upscaler_backend()) + i32::from(own_quality().is_some())
+}
+
+pub fn quality_row() -> i32 {
+    quality().min(quality_last())
+}
+
+pub fn quality_at(row: i32) -> i32 {
+    if row > super::quality_limit(upscaler_backend()) { own_quality().unwrap_or(row) } else { row }
+}
+
+pub fn set_quality_row(row: i32) {
+    set_upscaler_quality(quality_at(row));
 }
 
 impl Control<Interval> {
@@ -409,8 +486,8 @@ fn preview_light_bar() {
         Edit::Set(value) => LightBarBrightness::new(super::on(value, LightBarBrightness::STEPS)),
         _ => LightBarBrightness::new(light_bar_brightness()),
     };
-    if let (Some(&color), Some(&level), Ok(brightness)) = (
-        LightBarColor::ALL.get(light_bar_color() as usize),
+    if let (Some(color), Some(&level), Ok(brightness)) = (
+        LightBarColor::at(light_bar_color()),
         LightBarLevel::ALL.get(light_bar_level() as usize),
         brightness,
     ) {
@@ -490,7 +567,7 @@ pub fn needs_restart() -> bool {
         || (rate != super::frame_rate_interval() && !super::pinned(shared::FRAME_INTERVAL)
             && shared::rate_waits_for_restart(rate, boot.display.frame_interval))
         || (hud != super::hud_scale() && !super::pinned(shared::HUD_SCALE)
-            && crate::pengvin_menu::boot_state().is_some_and(|st| st.use_vi_ultrawide && hud != st.hud_scale))
+            && crate::pengvin_menu::boot_state().is_some_and(|st| hud != st.hud_scale))
 }
 
 pub fn finish() {

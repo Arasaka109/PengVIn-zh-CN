@@ -1418,7 +1418,7 @@ fn push_retired(item: Retired) {
         RETIRED_COUNT.store(retired.len(), Ordering::SeqCst);
         was_empty
     };
-    if was_empty {
+    if was_empty || !REAPER_THREAD.running() {
         wake_reaper();
     }
 }
@@ -1577,7 +1577,7 @@ pub(crate) fn retire_since<T: Send + 'static>(thing: T, born: u64) {
         PENDING_SINCE_COUNT.store(pending.len(), Ordering::SeqCst);
         was_empty
     };
-    if was_empty {
+    if was_empty || !REAPER_THREAD.running() {
         wake_reaper();
     }
 }
@@ -1853,25 +1853,21 @@ struct Reaper {
     wake: Condvar,
 }
 
-static REAPER: OnceLock<Option<Reaper>> = OnceLock::new();
+static REAPER: OnceLock<Reaper> = OnceLock::new();
+static REAPER_THREAD: crate::host_thread::Helper = crate::host_thread::Helper::new();
 
 fn reaper() -> Option<&'static Reaper> {
     clocks()?;
-    REAPER
-        .get_or_init(|| {
-            match crate::host_thread::spawn(pengvin_linux::thread::Class::Io, "pengvin-retire", reaper_loop) {
-                Ok(_) => Some(Reaper {
-                    parked: AtomicBool::new(false),
-                    lock: Mutex::new(true),
-                    wake: Condvar::new(),
-                }),
-                Err(error) => {
-                    tracing::error!(%error, "could not start the retirement reaper");
-                    None
-                }
-            }
+    let reaper = REAPER.get_or_init(|| Reaper {
+        parked: AtomicBool::new(false),
+        lock: Mutex::new(true),
+        wake: Condvar::new(),
+    });
+    REAPER_THREAD
+        .ensure("could not start the retirement reaper", || {
+            crate::host_thread::spawn(pengvin_linux::thread::Class::Io, "pengvin-retire", reaper_loop).map(drop)
         })
-        .as_ref()
+        .then_some(reaper)
 }
 
 fn wake_reaper() {
@@ -3303,6 +3299,7 @@ fn submit_inner(
     let Some(vk) = backend::get() else {
         return Ok(None);
     };
+    crate::um::arena::settled();
     let cmds = batch.cmds.as_slice();
     let has_signals = segments.iter().any(|s| !s.signals.is_empty());
     let clocks = &vk.clocks;

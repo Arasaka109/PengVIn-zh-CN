@@ -233,14 +233,14 @@ impl App {
         state.monitor_sizes.iter().copied().flatten().next()
     }
 
-    fn build_export_picks(&self, resolved: &Resolved, select: impl Fn(&str) -> bool) -> Vec<Pick> {
+    fn build_export_picks(&self, resolved: &Resolved) -> Vec<Pick> {
         let (all, listed) = (resolved.entries(), self.listed());
         let known = Known::new(all.iter().chain(&listed));
         let picks = transfer::exported(resolved)
             .into_iter()
             .map(|(key, value)| {
                 let group = known.group(&key);
-                let on = select(&group);
+                let on = transfer::default_share(&key);
                 Pick {
                     title: known.title(&key),
                     detail: known.label(&key, Some(&value)),
@@ -385,7 +385,7 @@ impl App {
             Ok(resolved) => resolved,
             Err(failure) => return self.app().set_message(s(failure.message())),
         };
-        let mut picks = self.build_export_picks(&resolved, transfer::default_share_group);
+        let mut picks = self.build_export_picks(&resolved);
         if !picks.iter().any(|pick| pick.on) {
             for pick in &mut picks {
                 pick.on = true;

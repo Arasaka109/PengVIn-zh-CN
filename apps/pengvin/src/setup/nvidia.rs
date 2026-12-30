@@ -61,8 +61,6 @@ const BUILD: &[tool::Need] = &[
     tool::header("vulkan/vulkan.h", "vulkan-headers", "vulkan-headers", "libvulkan-dev"),
 ];
 
-const RUSTC: tool::Need = tool("rustc", "rust", "rust", "rustc");
-
 fn binary(path: &Path) -> bool {
     use std::io::Read;
     let mut header = [0; 20];
@@ -243,21 +241,13 @@ fn nvml_ready(dir: &Path) -> bool {
 
 fn build_nvml(work: &Path, to: &Path, reporter: &Reporter) -> Result<(), Failure> {
     fs::write(work.join("nvml.rs"), SHIM).at("nvml.rs")?;
-    run(
-        Command::new("rustc")
-            .args([
-                "--crate-type=cdylib",
-                "--edition=2024",
-                "-O",
-                "-C",
-                "link-arg=-Wl,-soname,libnvidia-ml.so.1",
-                "nvml.rs",
-                "-o",
-            ])
-            .arg(to)
-            .current_dir(work),
-        reporter,
-    )
+    let mut rustc = Command::new("rustc");
+    tool::rust(reporter)?.apply(&mut rustc);
+    rustc
+        .args(["--crate-type=cdylib", "--edition=2024", "-O", "-C", "link-arg=-Wl,-soname,libnvidia-ml.so.1", "nvml.rs", "-o"])
+        .arg(to)
+        .current_dir(work);
+    run(&mut rustc, reporter)
 }
 
 pub fn dlss_ready(files: &Files) -> bool {
@@ -906,7 +896,7 @@ pub fn dlss(files: &Files, reporter: &Reporter) -> Result<(), Failure> {
             fs::rename(&path, dir.join(&file.name)).at(path.display())?;
         }
         if files.nvml && !nvml_ready(dir) {
-            tool::require("DLSS", &[RUSTC])?;
+            tool::require("DLSS", &[tool::RUSTC])?;
             let work = temp.path().canonicalize().at(dir.display())?;
             let built = work.join(NVML);
             build_nvml(&work, &built, reporter)?;
@@ -1039,7 +1029,7 @@ pub fn dlssg(dir: &Path, kernels: FrameGenerationKernels, reporter: &Reporter) -
         reporter.note("DLSS Frame Generation is up to date.");
         return Ok(());
     }
-    let mut needs = vec![RUSTC];
+    let mut needs = vec![tool::RUSTC];
     if kernels == FrameGenerationKernels::Nvxrt {
         needs.extend_from_slice(BUILD);
         needs.extend([tool("make", "make", "make", "make"), tool("spirv-val", "spirv-tools", "spirv-tools", "spirv-tools")]);

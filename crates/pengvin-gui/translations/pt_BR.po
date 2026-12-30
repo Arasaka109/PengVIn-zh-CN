@@ -69,8 +69,8 @@ msgid "Custom {preset}: some graphics settings differ from the preset."
 msgstr "{preset} personalizado: algumas configurações gráficas diferem da predefinição."
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "{preset} preset, from the Graphics page."
-msgstr "Predefinição {preset}, da página Gráficos."
+msgid "{preset} preset, from the Performance page."
+msgstr "Predefinição {preset}, da página Desempenho."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Profile {name}"
@@ -617,7 +617,7 @@ msgstr ""
 "adicionam os grupos Profiling e Dev."
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "CPU priority"
+msgid "CPU Priority"
 msgstr "Prioridade de CPU"
 
 #: crates/pengvin-gui/ui/app.slint
@@ -909,6 +909,10 @@ msgstr "Seus programas fecham e sua sessão é encerrada."
 #: crates/pengvin-gui/ui/app.slint
 msgid "Log in again within 3 minutes to keep it until you restart. If the screen stays dark, wait: NVIDIA’s driver comes back by itself."
 msgstr "Entre de novo em até 3 minutos para mantê-lo até reiniciar. Se a tela ficar escura, espere: o driver da NVIDIA volta sozinho."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Your card may run slower if PengVIn can’t get the missing firmware for {folder}."
+msgstr "Sua placa pode ficar mais lenta se o PengVIn não conseguir baixar o firmware que falta em {folder}."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Switch and log out"
@@ -9507,8 +9511,8 @@ msgid "A switch is still waiting for you to log in."
 msgstr "Uma troca ainda está esperando você entrar na sessão."
 
 #: apps/pengvin/src/run/nouveau.rs
-msgid "This PC has no login screen to come back to. Use “pengvin driver” from a console."
-msgstr "Este PC não tem tela de login para onde voltar. Use “pengvin driver” em um console."
+msgid "This PC has no login screen to come back to. Use “{command}” from a console."
+msgstr "Este PC não tem tela de login para onde voltar. Use “{command}” em um console."
 
 #: apps/pengvin/src/run/nouveau.rs
 msgid "This desktop didn’t ask for your password."
@@ -10399,7 +10403,7 @@ msgstr "Reflexos com ray tracing"
 msgid ""
 "With Ray tracing on Custom: reflections in glass, water and shiny surfaces."
 msgstr ""
-"Com o Ray tracing em Personalizado: reflexos em vidro, água e superfícies "
+"Reflexos em vidro, água e superfícies "
 "brilhantes."
 
 #: apps/pengvin/src/settings.rs
@@ -10411,7 +10415,7 @@ msgid ""
 "With Ray tracing on Custom: global illumination, light bouncing off nearby "
 "surfaces."
 msgstr ""
-"Com o Ray tracing em Personalizado: iluminação global, a luz rebatendo em "
+"Iluminação global, a luz rebatendo em "
 "superfícies próximas."
 
 #: apps/pengvin/src/settings.rs
@@ -10503,7 +10507,7 @@ msgid ""
 "With Ray tracing on Custom: the sun's and lights' ray-traced shadows, where "
 "the title casts them."
 msgstr ""
-"Com o Ray tracing em Personalizado: as sombras com ray tracing do sol e das "
+"As sombras com ray tracing do sol e das "
 "luzes, onde o jogo as projeta."
 
 #: apps/pengvin/src/settings.rs
@@ -10813,6 +10817,14 @@ msgid "Set to 0 to release the DualSense triggers."
 msgstr "Use 0 para liberar os gatilhos do DualSense."
 
 #: apps/pengvin/src/settings.rs
+msgid "Accelerator Resistance Point"
+msgstr "Ponto de resistência no acelerador"
+
+#: apps/pengvin/src/settings.rs
+msgid "Adds a resistance point partway through R2 while driving."
+msgstr "Adiciona um ponto de resistência no meio do R2 ao dirigir."
+
+#: apps/pengvin/src/settings.rs
 msgid "Rumble Strength"
 msgstr "Força da vibração"
 
@@ -10821,12 +10833,12 @@ msgid "Set to 0 to turn off rumble."
 msgstr "Use 0 para desligar a vibração."
 
 #: apps/pengvin/src/settings.rs
-msgid "USB Haptics Strength"
-msgstr "Força do háptico por USB"
+msgid "DualSense Haptics Strength"
+msgstr "Força do háptico do DualSense"
 
 #: apps/pengvin/src/settings.rs
-msgid "How strongly a wired DualSense's haptics play."
-msgstr "A intensidade do háptico de um DualSense com fio."
+msgid "How strongly a DualSense's haptics play."
+msgstr "A intensidade do háptico de um DualSense."
 
 #: apps/pengvin/src/settings.rs
 msgid "Light Bar Color"
@@ -13243,8 +13255,12 @@ msgid "Restart your PC, then switch the driver."
 msgstr "Reinicie o PC e depois troque o driver."
 
 #: apps/pengvin/src/run/nouveau.rs
-msgid "PengVIn couldn’t use the newer firmware, so nothing changed."
-msgstr "O PengVIn não conseguiu usar o firmware mais novo, então nada mudou."
+msgid "Preparing graphics firmware…"
+msgstr "Preparando o firmware da placa de vídeo…"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "PengVIn couldn’t use the graphics firmware, so nothing changed."
+msgstr "O PengVIn não conseguiu usar o firmware da placa de vídeo, então nada mudou."
 
 #: apps/pengvin/src/setup/firmware.rs
 msgid "Downloading NVIDIA’s firmware…"
@@ -13363,14 +13379,14 @@ msgstr "Com a iluminação com ray tracing ligada, melhora a cor e o detalhe da 
 msgid "Uses faster shaders designed to keep the same colors, lighting and effects."
 msgstr "Usa shaders mais rápidos, feitos para manter as mesmas cores, iluminação e efeitos."
 
-msgid "With Ray Tracing on Custom: reflections in glass, water and shiny surfaces."
-msgstr "Com o Ray tracing em Personalizado: reflexos em vidro, água e superfícies brilhantes."
+msgid "Reflections in glass, water and shiny surfaces."
+msgstr "Reflexos em vidro, água e superfícies brilhantes."
 
-msgid "With Ray Tracing on Custom: global illumination, light bouncing off nearby surfaces."
-msgstr "Com o Ray tracing em Personalizado: iluminação global, a luz rebatendo em superfícies próximas."
+msgid "Global illumination, light bouncing off nearby surfaces."
+msgstr "Iluminação global, a luz rebatendo em superfícies próximas."
 
-msgid "With Ray Tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."
-msgstr "Com o Ray tracing em Personalizado: as sombras com ray tracing do sol e das luzes, onde o jogo as projeta."
+msgid "The sun's and lights' ray-traced shadows, where the title casts them."
+msgstr "As sombras com ray tracing do sol e das luzes, onde o jogo as projeta."
 
 msgid "The quality of indirect lighting, which turns off with Ray Tracing on Minimal or Custom without lighting, or with Load Ray Tracing off."
 msgstr "A qualidade da iluminação indireta, que desliga com Ray tracing em Mínimo ou Personalizado sem iluminação, ou com Carregar ray tracing desligado."

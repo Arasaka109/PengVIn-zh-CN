@@ -506,6 +506,7 @@ macro_rules! shaders {
             println!("cargo:rerun-if-changed=src/d3d12x/typed_buffer_gfx12.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/texture_gfx12.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/nvk.glsl");
+            println!("cargo:rerun-if-changed=src/d3d12x/raw_images.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/lighting_nvk.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/meshlet_nvk.glsl");
             println!("cargo:rerun-if-changed=src/d3d12x/foliage_access.glsl");

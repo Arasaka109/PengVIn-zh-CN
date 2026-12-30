@@ -178,6 +178,7 @@ pub fn verified(path: &Path, digest: &str) -> bool {
         return false;
     };
     let matches = hash == digest;
+    hashes.retain(|path, _| path.exists());
     hashes.insert(path.to_owned(), (id, hash));
     matches
 }
@@ -453,7 +454,11 @@ pub fn apex(settings: &Settings, reporter: &Reporter) -> Result<(), Failure> {
     }
     let to = settings.paths.apex_package();
     if to.exists() {
-        return Err(Failure::Config(format!("Incomplete Apex NR installation. Move {} aside and run pengvin setup apex-nr again.", to.display())));
+        return Err(Failure::Config(format!(
+            "Incomplete Apex NR installation. Move {} aside and run `{} setup apex-nr` again.",
+            to.display(),
+            pengvin_core::paths::program()
+        )));
     }
     tool::require("Apex NR", &UNZIP)?;
     let parent = to.parent().unwrap();

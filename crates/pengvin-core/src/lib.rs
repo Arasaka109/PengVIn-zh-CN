@@ -8,6 +8,7 @@ pub mod cuts;
 pub mod takes;
 pub mod console_overlay;
 pub mod hud;
+pub mod identity;
 pub mod measurement;
 pub mod paths;
 pub mod picture;

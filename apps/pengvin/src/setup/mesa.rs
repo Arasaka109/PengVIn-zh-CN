@@ -111,7 +111,7 @@ fn requirements(driver: Driver) -> Vec<Need> {
     let mut needs = Vec::from(NEEDS);
     if driver == Driver::Nvk {
         needs.extend([
-            tool("rustc", "rust", "rust", "rustc"),
+            tool::RUSTC,
             module("libelf", "libelf", "elfutils-libelf-devel", "libelf-dev"),
         ]);
         needs.extend(NVK_NEEDS);
@@ -653,8 +653,7 @@ impl Mesa {
     fn interpreter(&self) -> Command {
         let bin = self.venv.join("bin");
         let mut command = Command::new(bin.join("python3"));
-        let path = std::env::var_os("PATH").unwrap_or_default();
-        if let Ok(path) = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&path))) {
+        if let Ok(path) = std::env::join_paths(std::iter::once(bin).chain(std::env::split_paths(&tool::search_path()))) {
             command.env("PATH", path);
         }
         command
@@ -690,13 +689,16 @@ impl Mesa {
         tool::logged(pip, log, "mesa", reporter).map_err(|why| Failure::Fetch(self.failed(why)))
     }
 
-    fn build(&self, log: &mut File, reporter: &Reporter, pkg: tool::PkgConfig) -> Result<(), Failure> {
+    fn build(&self, log: &mut File, reporter: &Reporter, pkg: tool::PkgConfig, rust: Option<&tool::Rust>) -> Result<(), Failure> {
         let id = self.build_id()?;
         let ours = self.configured().is_some_and(|configured| {
             same(&configured.source, &self.source) && same(&configured.build, &self.build) && same(&configured.prefix, &self.install)
         });
         let failed = |why: String| Failure::Build(self.failed(why));
         let mut meson = self.module(MESON);
+        if let Some(rust) = rust {
+            rust.apply(&mut meson);
+        }
         pkg.apply(&mut meson);
         if ours {
             let paths = serde_json::to_string(&pkg.paths()).map_err(|err| failed(err.to_string()))?;
@@ -712,6 +714,9 @@ impl Mesa {
         tool::logged(meson, log, "mesa", reporter).map_err(failed)?;
         reporter.note(&format!("mesa: building, log in {}", self.log.display()));
         let mut install = self.module(MESON);
+        if let Some(rust) = rust {
+            rust.apply(&mut install);
+        }
         pkg.apply(&mut install);
         install.arg("install").arg("-C").arg(&self.build);
         tool::logged(install, log, "mesa", reporter).map_err(failed)?;
@@ -761,10 +766,11 @@ impl Mesa {
         let source = self.source()?;
         let mut built = self.built();
         let (at, to) = (self.source.display(), self.install.display());
+        let mut doing = None;
         if built.is_some()
             && let Some(why) = self.load_failure()
         {
-            reporter.installing(match self.driver {
+            doing = Some(match self.driver {
                 Driver::Radv => en("Rebuilding Patched RADV after a system update…"),
                 Driver::Nvk => en("Rebuilding the graphics driver after a system update…"),
             });
@@ -774,13 +780,19 @@ impl Mesa {
                 std::fs::remove_dir_all(&self.build).at(self.build.display())?;
             }
         } else if built.as_ref().is_some_and(|built| built.outdated(self.driver, PATCH).is_some()) {
-            reporter.installing(match self.driver {
+            doing = Some(match self.driver {
                 Driver::Radv => en("Updating Patched RADV for this version…"),
                 Driver::Nvk => en("Updating the graphics driver for this version…"),
             });
         } else if built.is_none() && self.driver == Driver::Nvk {
-            reporter.installing(en("Building the graphics driver…"));
+            doing = Some(en("Building the graphics driver…"));
         }
+        let tell = || {
+            if let Some(doing) = doing {
+                reporter.installing(doing);
+            }
+        };
+        tell();
         match (&source, &built) {
             (Source::Patched(tree), Some(built)) if built.of(&source, self.driver, PATCH) => {
                 if built.pin.as_ref() != pins(self.driver, PATCH).first()
@@ -823,7 +835,13 @@ impl Mesa {
         };
         let mut log = File::create(&self.log).at(self.log.display())?;
         self.python(&mut log, reporter)?;
-        self.build(&mut log, reporter, pkg)?;
+        let rust = match self.driver {
+            Driver::Radv => None,
+            Driver::Nvk => Some(tool::rust(reporter)?),
+        };
+        // A download before this showed its own text.
+        tell();
+        self.build(&mut log, reporter, pkg, rust.as_ref())?;
         self.record(&tree, patched)?;
         reporter.note(&format!("mesa: installed in {to}"));
         Ok(())
@@ -882,8 +900,9 @@ pub fn probe_mismatch(settings: &Settings) -> Option<String> {
     let schema = mesa.built()?.probe_schema?;
     let expected = pengvin_probe::facts::digest();
     (schema != expected).then(|| format!(
-        "profiling: RADV uses probe schema {schema:016x}, expected {expected:016x}. GPU command times and counters will be missing. update the probe hooks in {} and run pengvin setup mesa",
-        mesa.source.display()
+        "profiling: RADV uses probe schema {schema:016x}, expected {expected:016x}. GPU command times and counters will be missing. update the probe hooks in {} and run `{} setup mesa`",
+        mesa.source.display(),
+        pengvin_core::paths::program()
     ))
 }
 

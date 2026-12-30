@@ -10,12 +10,13 @@ box=pengvin
 box_image=docker.io/library/archlinux:latest
 box_mark=/etc/pengvin-installer-box
 box_packages=(base-devel git python python-numpy rustup glslang ninja cmake unzip 7zip vulkan-headers vulkan-icd-loader
-  libxcb libx11 libxshmfence libxrandr wayland libpipewire libxcursor libxi libxss libxkbcommon-x11 fontconfig
+  libxcb libx11 libxshmfence libxrandr wayland libpipewire pipewire libxcursor libxi libxss libxkbcommon-x11 fontconfig
   alsa-lib libpulse mesa)
 export GIT_TERMINAL_PROMPT=0 GIT_NO_REPLACE_OBJECTS=1
 unset GIT_DIR GIT_WORK_TREE GIT_INDEX_FILE GIT_OBJECT_DIRECTORY GIT_ALTERNATE_OBJECT_DIRECTORIES GIT_COMMON_DIR GIT_NAMESPACE
 
 stop() {
+  stop_node
   printf '%s\n' "$1" >&2
   exit "${2:-12}"
 }
@@ -141,11 +142,23 @@ require_build_tools() {
 start_node() {
   [[ $sources == false && $started == false ]] || return 1
   started=true
+  local said code=0
   # The node outlives a switch of the graphics driver. If it inherits one of the driver's fences, the kernel crashes when it ends.
-  (
+  said=$(
     for file in /proc/"$BASHPID"/fd/*; do file=${file##*/}; ((file < 3)) || exec {file}>&-; done
-    exec setsid --wait timeout 30 "$rad" node start </dev/null >/dev/null 2>&1
-  )
+    exec setsid --wait timeout 30 "$rad" node start </dev/null 2>/dev/null
+  ) || code=$?
+  # It also succeeds when a node runs already, but names the process only of one it started.
+  [[ $code != 0 || $said != *'Node started'*'Process ID'* || ! ${said#*Process ID} =~ [0-9]+ ]] || own_node=${BASH_REMATCH[0]}
+  return "$code"
+}
+
+# Left alone, the node can keep a whole processor thread busy beside the title. The player's own is never stopped.
+stop_node() {
+  local node=${own_node:-}
+  own_node=
+  [[ -n $node && $(cat "/proc/$node/comm" 2>/dev/null) == radicle-node ]] || return 0
+  timeout -k 3 15 "$rad" node stop </dev/null >/dev/null 2>&1 || :
 }
 
 # A developer's own host instead of Radicle: its main and unstable branches are kept in a bare mirror, unsigned.
@@ -319,6 +332,7 @@ sync_release() {
     sleep 3
   done
   [[ $sources == false ]] || return 0
+  stop_node
   # A seed can be behind, so only a second source makes the release here the newest one.
   confirmed=false
   read_signed
@@ -602,9 +616,11 @@ installed_commit() {
 }
 
 record_channel() {
-  local folder
+  local folder channel=$branch
   folder=$(readlink -f "$data/current") || return 0
-  printf '%s %s\n' "$branch" "$release" >"$folder/.channel" && mv -f "$folder/.channel" "$folder/channel" || :
+  # Only Radicle's main is the signed stable release: the launcher keeps NVIDIA cards off that one alone.
+  [[ -z $host || $branch != main ]] || channel=host
+  printf '%s %s\n' "$channel" "$release" >"$folder/.channel" && mv -f "$folder/.channel" "$folder/channel" || :
 }
 
 installed() {

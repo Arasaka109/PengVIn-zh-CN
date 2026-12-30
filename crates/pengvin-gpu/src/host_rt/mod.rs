@@ -111,6 +111,10 @@ pub fn active() -> bool {
     STANDS_IN.get().unwrap_or(false)
 }
 
+pub(crate) fn settled() -> bool {
+    STANDS_IN.get().is_some()
+}
+
 /// Settles an unasked process on the console's builder: a later [`probe`] must not move the programs to the host's structures.
 pub fn settled_for_the_registry() -> bool {
     STANDS_IN.settle_on_the_console()

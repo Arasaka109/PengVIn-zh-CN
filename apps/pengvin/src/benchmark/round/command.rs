@@ -270,7 +270,8 @@ pub(crate) fn run(args: &Args) -> anyhow::Result<ExitCode> {
         println!("If your card stops, the screen can freeze for a few seconds, {} times at most.", args.losses);
     }
     if args.fps && host == Host::Nvidia && !dlss {
-        println!("DLSS is not installed, so 1440p is measured with FSR 3.1. Run ./pengvin setup dlss first to measure it with DLSS.");
+        let pengvin = pengvin_core::paths::program();
+        println!("DLSS is not installed, so 1440p is measured with FSR 3.1. Run `{pengvin} setup dlss` first to measure it with DLSS.");
     }
     let shown = AtomicU64::new(0);
     let options = Options {

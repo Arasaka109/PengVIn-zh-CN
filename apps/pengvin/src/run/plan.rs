@@ -318,6 +318,8 @@ pub enum Note {
     /// Resizable BAR is off on the card the run lands on.
     Rebar(String),
     PageTables(String),
+    /// Linux fell back to a slow hardware clocksource (`hpet` or `acpi_pm`) instead of `tsc`.
+    SlowClock(&'static str, String),
     /// The card runs a Nouveau module from another PengVIn version.
     Module(String),
     Files(usize, String),
@@ -458,6 +460,17 @@ fn gpu_dump_note() -> Option<Note> {
     (installed.as_deref() != Some(text.as_str())).then_some(Note::GpuDump(rule))
 }
 
+const CLOCKSOURCE: &str = "/sys/devices/system/clocksource/clocksource0/current_clocksource";
+
+fn slow_clocksource() -> Option<&'static str> {
+    let current = std::fs::read_to_string(CLOCKSOURCE).ok()?;
+    match current.trim() {
+        "hpet" => Some("hpet"),
+        "acpi_pm" => Some("acpi_pm"),
+        _ => None,
+    }
+}
+
 impl Note {
     /// The card's bus, with resizable BAR off.
     pub fn rebar(bus: &Bus) -> Self {
@@ -496,12 +509,23 @@ impl Note {
         ))
     }
 
-    fn module() -> Self {
-        Self::Module(
-            "nouveau: the card runs a module from another PengVIn version: get this one's with `pengvin setup nouveau`, \
-             then load it with `pengvin driver nouveau --patched`"
-                .to_owned(),
+    pub fn slow_clock(source: &'static str) -> Self {
+        Self::SlowClock(
+            source,
+            format!(
+                "clocksource={source}: Linux is using a slow hardware timer instead of the CPU's TSC, which costs frame \
+                 rate. Check `dmesg` for why TSC was marked unstable (often a BIOS update, sleep/resume, or a kernel \
+                 command-line flag such as clocksource={source} or tsc=unstable)"
+            ),
         )
+    }
+
+    fn module() -> Self {
+        let pengvin = pengvin_core::paths::program();
+        Self::Module(format!(
+            "nouveau: the card runs a module from another PengVIn version: get this one's with `{pengvin} setup nouveau`, \
+             then load it with `{pengvin} driver nouveau --patched`"
+        ))
     }
 
     pub fn files(game: &GameDir, lacking: &[String]) -> Self {
@@ -559,6 +583,7 @@ impl Note {
             | Self::Settings(text)
             | Self::Rebar(text)
             | Self::PageTables(text)
+            | Self::SlowClock(_, text)
             | Self::Module(text)
             | Self::Files(_, text)
             | Self::DamagedFiles(_, text)
@@ -934,6 +959,9 @@ impl Plan {
             && let Some(mode) = super::driver::cpu_page_tables()
         {
             notes.push(Note::page_tables(mode));
+        }
+        if let Some(source) = slow_clocksource() {
+            notes.push(Note::slow_clock(source));
         }
         if driver.selected_gpu(settings, &super::driver::gpus()).map(super::nouveau::of) == Some(super::nouveau::Module::Older) {
             notes.push(Note::module());

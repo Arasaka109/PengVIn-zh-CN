@@ -253,6 +253,9 @@ impl Row {
             } else if self.optional() {
                 notes.push(say(en("* From the {preset} preset."), &[("preset", &say(&self.preset_name(), &[]))]));
             }
+        } else if self.optional() && self.base.is_none() {
+            // In the place of the line above, so picking a value moves nothing.
+            notes.push(say(en("The {preset} preset uses {value}."), &[("preset", &say(&self.preset_name(), &[])), ("value", &say(&label(&self.entry, &self.inherited()), &[]))]));
         }
         notes.join(" ")
     }
@@ -368,6 +371,18 @@ fn defaults() -> &'static [Entry] {
 
 /// The graphics numbers that multiply a distance or a strength: shown, and listed, as percents.
 pub const PERCENT: [&str; 3] = ["graphics.lod_scale", "graphics.grass_lod", "graphics.motion_blur_scale"];
+
+/// The least and the most that a list offers for a number without choices of its own.
+pub fn ends(key: &str) -> Option<(f64, f64)> {
+    let (_, steps) = FLOAT_STEPS.iter().find(|(at, _)| *at == key && key.starts_with("graphics."))?;
+    Some((*steps.first()?, *steps.last()?))
+}
+
+/// The same for the whole numbers that only count something, so that any between them is as good.
+pub fn counts(key: &str) -> Option<(f64, f64)> {
+    let (_, steps) = INT_STEPS.iter().find(|(at, _)| *at == key && matches!(key, "graphics.vehicle_hd_count" | "graphics.max_tex_upgrades_per_frame"))?;
+    Some((*steps.first()? as f64, *steps.last()? as f64))
+}
 
 pub fn next_launch(key: &str) -> bool {
     use crate::settings::layout::{self, Applies};

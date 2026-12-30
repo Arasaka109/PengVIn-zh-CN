@@ -1,3 +1,6 @@
+# Off before Linux 7.4. Desktops need it for HDR and VRR, so nouveau_drm_device_init() leaves it out only if the driver offers neither on any monitor. With nouveau.edp=1, an eDP panel with VRR counts too.
+s/^static int nouveau_atomic = 0;$/static int nouveau_atomic = -1;/
+s/"Expose atomic ioctl (default: disabled)"/"Expose atomic ioctl (default: if a DisplayPort monitor can use HDR10 or VRR)"/
 # The driver's operations are a struct before Linux 7.4 and a macro after, so the fdinfo hook goes in here.
 s/^\(\t\.postclose = nouveau_drm_postclose,\)\( *\\\)\?$/&\n\t.show_fdinfo = nouveau_show_fdinfo,\2/
 # Linux 7.3.11 and 7.4 already wait like this, 7.2 doesn't.

@@ -44,7 +44,7 @@ pub fn unchanged(key: &str) -> bool {
     UNCHANGED.contains(&key)
 }
 
-fn of(key: &str) -> &'static [Picture] {
+pub fn of(key: &str) -> &'static [Picture] {
     PICTURES.iter().find(|(name, _)| *name == key).map_or(&[], |(_, pictures)| pictures)
 }
 
@@ -58,7 +58,8 @@ pub fn decoded(picture: &Picture) -> image::DynamicImage {
 
 /// The picture of `value`, or of the nearest number that has one.
 pub fn at(key: &str, value: &str) -> Option<&'static Picture> {
-    let number = |text: &str| match text.strip_suffix('%') {
+    // "Quality (67%)" is as near to 71% as 67% is.
+    let number = |text: &str| match text.rsplit_once('(').map_or(text, |(_, number)| number.trim_end_matches(')')).strip_suffix('%') {
         Some(percent) => percent.parse::<f64>().ok().map(|percent| percent / 100.0),
         None => text.parse().ok(),
     };

@@ -1614,7 +1614,11 @@ impl Homes {
                 handleType: VK_EXTERNAL_MEMORY_HANDLE_TYPE_OPAQUE_FD_BIT,
                 fd: fd.as_raw_fd(),
             };
-            self.mapped_home(kind, bytes, (&raw const import).cast(), Some(fd), Some(spots(bytes as usize)?))
+            let spots = spots(bytes as usize)?;
+            self.mapped_home(kind, bytes, (&raw const import).cast(), Some(fd), Some(spots)).inspect_err(|_| {
+                // SAFETY: `spots` reserved the range for this home alone, and no page of it has been given out.
+                unsafe { libc::munmap(spots as *mut std::ffi::c_void, bytes as usize) };
+            })
         });
         match second {
             Ok((second, spots)) => Ok(CardHome { memory, second, window, spots }),
@@ -2290,7 +2294,7 @@ impl Card for VkCard {
     fn refused(&mut self, why: &str) {
         if self.shared {
             tracing::error!("the card cannot read the title's memory from RAM, stopping: {why}");
-            pengvin_linux::sys::exit_now(1);
+            pengvin_linux::sys::stop(&format!("the card cannot read the title's memory from RAM: {why}"));
         }
     }
 

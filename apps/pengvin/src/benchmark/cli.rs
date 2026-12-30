@@ -20,12 +20,13 @@ use crate::run::precompile::{self, Passed};
 use crate::run::recording::{self, Recording, Sampling};
 use crate::run::report::{Event as Lifecycle, Phase as LifecyclePhase, Reporter, Stage as LifecycleStage};
 use crate::run::session::{
-    ResultsPresentation, RouteSelection, Session, Setup, export_directory, valid_run_id,
+    Asked, ResultsPresentation, RouteSelection, Session, Setup, export_directory, valid_run_id,
 };
-use crate::settings::{Flag, Precompile, Settings, SettingsLayer};
+use crate::settings::{Flag, FrameGeneration, Precompile, Settings, SettingsLayer};
 
 const DEFAULT_STARTUP: u32 = 180;
 
+use pengvin_core::config::Source;
 use pengvin_core::measurement::{self, Task};
 #[cfg(feature = "launcher")]
 use pengvin_core::mesa::Driver as Mesa;
@@ -252,6 +253,31 @@ pub(crate) fn run_with(cli: Cli, reporter: &Reporter) -> anyhow::Result<ExitCode
     Ok(result.unwrap_or_else(|failure| run::refused(reporter, &[failure])))
 }
 
+/// Refuses a run whose command line asks for frame generation without `--allow-fg`, which would measure without it,
+/// and says so when the frame generation it turns off comes from the saved settings.
+fn dropped_frame_generation(asked: &Asked, own_command: bool, reporter: &Reporter) -> Result<(), Failure> {
+    // A config that doesn't resolve fails when the session opens, with its own message.
+    let Ok(resolved) = asked.resolve() else { return Ok(()) };
+    let wanted = resolved.settings.display.frame_generation;
+    if wanted == FrameGeneration::Off {
+        return Ok(());
+    }
+    match resolved.origins.of(FrameGeneration::KEY) {
+        Source::Flag(flag) if own_command => Err(Failure::Config(format!(
+            "{flag} asks for frame generation ({}), which the benchmark only keeps with --allow-fg: add --allow-fg to measure with it",
+            wanted.label()
+        ))),
+        from if super::provenance::frame_generation(&resolved.settings) => {
+            reporter.note(&format!(
+                "Frame generation ({}, from {from}) is off for this benchmark; --allow-fg keeps it on.",
+                wanted.label()
+            ));
+            Ok(())
+        }
+        _ => Ok(()),
+    }
+}
+
 fn route_report(route: Option<&Path>, geometry: Option<&Path>) -> anyhow::Result<(bool, Vec<u8>)> {
     let (passes, mut bytes) = if let Some(route) = route {
         let report = flight_check::check_route(route, geometry)?;
@@ -305,7 +331,8 @@ pub(super) fn launch(
     let keep_fg = cli.allow_fg || cli.capture_fg.is_some();
     layer.dev.benchmark_allow_fg = Some(keep_fg);
     if !keep_fg {
-        layer.display.frame_generation = Some(crate::settings::FrameGeneration::Off);
+        dropped_frame_generation(&asked, cli.task.is_none(), reporter)?;
+        layer.display.frame_generation = Some(FrameGeneration::Off);
     }
     if let Some(capture_path) = &cli.capture_fg {
         layer.dev.fg_capture = Some(Some(pengvin_core::paths::Place::new(capture_path)));

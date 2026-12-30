@@ -89,7 +89,7 @@ pub(super) fn listed() -> &'static [&'static str] {
     static LISTED: std::sync::OnceLock<Vec<&'static str>> = std::sync::OnceLock::new();
     LISTED.get_or_init(|| {
         let rows = settings::layout::sections().flatten();
-        rows.filter(|row| row.ui == settings::layout::Ui::Both && !super::page::placed(row.key)).map(|row| row.key).collect()
+        rows.filter(|row| row.ui == settings::layout::Ui::Both && row.key != crate::graphics_ui::KEYS[0] && !super::page::placed(row.key)).map(|row| row.key).collect()
     })
 }
 
@@ -132,6 +132,7 @@ pub(super) fn waits(key: &str) -> Option<settings::needs::Blocked> {
     now.low_sun_shadows = picked_low("graphics.rt_directional_shadows");
     let display = &mut now.display;
     display.upscaler = super::gpu_caps::upscaler(draft::upscaler_backend());
+    display.frame_generation = settings::FrameGeneration::at(draft::frame_gen_backend());
     display.ray_regeneration = draft::ray_regeneration();
     display.full_reflections = draft::full_reflections();
     display.ray_tracing = settings::RayTracing::at(draft::ray_tracing());

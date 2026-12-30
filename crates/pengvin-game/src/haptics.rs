@@ -1,7 +1,7 @@
 use std::io;
 use std::path::Path;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
@@ -10,9 +10,12 @@ use pengvin_linux::input::audio::{Backend, Player, usb_card};
 use pengvin_linux::input::pad::Plugged;
 use pengvin_linux::input::steam::grips;
 
-use crate::sony_pad::{SONY, Target};
+use crate::sony_pad::{AudioMotors, SONY, Target};
 
+mod feel;
 mod mix;
+mod ps5;
+use feel::Feel;
 use mix::{Bus, Mixer};
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
@@ -37,19 +40,94 @@ const GROUP_CHANNELS: usize = 0x7d0;
 
 const FRAME: usize = 256;
 const RATE: u32 = 48_000;
-const GAIN_DB: f32 = 8.0;
+/// The PS5's own gain for the title's haptics, which this build leaves at nothing. [`Feel`] holds what goes past full.
+const GAIN_DB: f32 = 20.0;
 /// The chunks that may wait for the worker.
 const QUEUE: usize = 24;
 
 pengvin_core::bounded!(
-    /// Wired DualSense USB audio haptics strength: 0.0 mutes haptics, 1.0 is the default (+8 dB), up to 1.5.
+    /// DualSense haptics strength: 0.0 mutes haptics, 1.0 is the default (the PS5's), up to 1.5.
     pub struct HapticsStrength(f32) = 1.0,
     level if (0.0..=1.5).contains(&level),
     "a strength from 0.0 to 1.5",
     slider 0.0 ..= 1.5 by 0.05
 );
 
-static HAPTICS_STRENGTH: AtomicU32 = AtomicU32::new(1.0f32.to_bits());
+pengvin_core::bounded!(
+    /// How loud a DualSense's speaker plays over Bluetooth, in dB. A wired one keeps the title's level.
+    pub struct SpeakerGain(f32) = -16.0,
+    db if (-24.0..=4.0).contains(&db),
+    "a gain from -24 to 4 dB",
+    slider -24.0 ..= 4.0 by 1.0
+);
+
+pengvin_core::bounded!(
+    /// The title's gain over Bluetooth, before [`HapticsStrength`]. A wired pad keeps its usual gain.
+    pub struct HapticsGain(f32) = 20.0,
+    db if (0.0..=20.0).contains(&db),
+    "a gain from 0 to 20 dB",
+    slider 0.0 ..= 20.0 by 1.0
+);
+
+static SPEAKER_GAIN_DB: AtomicU32 = AtomicU32::new((-16.0f32).to_bits());
+static POLICE_RADIO: AtomicBool = AtomicBool::new(true);
+static POLICE_SCANNER: AtomicBool = AtomicBool::new(true);
+
+/// The gain and strength are applied to the same samples. Publish both with the switches so
+/// a block can never combine the previous gain with a newly enabled strength.
+#[derive(Clone, Copy, PartialEq)]
+pub struct Actuators {
+    pub enabled: bool,
+    pub mix: bool,
+    pub strength: HapticsStrength,
+    pub gain: HapticsGain,
+}
+
+// Both sliders are nonnegative. Use the sign bits for the switches, keeping the full precision
+// of file settings between ticks. A clear bit means the default, on.
+const DISABLED: u64 = 1 << 63;
+const UNMIXED: u64 = 1 << 31;
+static ACTUATORS: AtomicU64 = AtomicU64::new((1.0f32.to_bits() as u64) << 32 | GAIN_DB.to_bits() as u64);
+
+impl Actuators {
+    fn unpack(bits: u64) -> Self {
+        let strength = f32::from_bits((bits >> 32) as u32).abs();
+        let gain = f32::from_bits(bits as u32).abs();
+        Self {
+            enabled: bits & DISABLED == 0,
+            mix: bits & UNMIXED == 0,
+            strength: HapticsStrength::new(strength).unwrap_or_default(),
+            gain: HapticsGain::new(gain).unwrap_or_default(),
+        }
+    }
+
+    fn level(self) -> f32 {
+        if self.enabled { self.strength.get() } else { 0.0 }
+    }
+
+    /// The title's motor effects play on their own or together with its audio haptics.
+    pub fn plays_title_motors(self) -> bool {
+        self.level() == 0.0 || self.mix
+    }
+}
+
+pub fn actuators() -> Actuators {
+    Actuators::unpack(ACTUATORS.load(Ordering::Acquire))
+}
+
+pub fn set_actuators(next: Actuators) {
+    let mut bits = u64::from(next.strength.get().abs().to_bits()) << 32 | u64::from(next.gain.get().abs().to_bits());
+    if !next.enabled {
+        bits |= DISABLED;
+    }
+    if !next.mix {
+        bits |= UNMIXED;
+    }
+    let previous = Actuators::unpack(ACTUATORS.swap(bits, Ordering::AcqRel));
+    if next.level() == 0.0 && previous.level() != 0.0 {
+        invalidate(Bus::Actuator);
+    }
+}
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
 static TRAMPOLINE: AtomicUsize = AtomicUsize::new(0);
@@ -74,7 +152,6 @@ static GENERATION: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 static ROUTE: AtomicUsize = AtomicUsize::new(usize::MAX);
 static SPEAKER_ENABLED: AtomicBool = AtomicBool::new(true);
 static SPEAKER_INSTALLED: AtomicBool = AtomicBool::new(false);
-static PLAYING: AtomicBool = AtomicBool::new(false);
 static AUDIO_MUTED: AtomicBool = AtomicBool::new(false);
 
 fn invalidate(bus: Bus) {
@@ -101,12 +178,11 @@ pub(crate) fn voices_on_pad() -> bool {
 }
 
 fn enabled(bus: Bus) -> bool {
-    PLAYING.load(Ordering::Acquire)
-        && match bus {
-            Bus::Speaker => voices_on_pad(),
-            // The same as for the triggers. The speaker's settings are not about this.
-            Bus::Actuator => SONY.in_hand(),
-        }
+    match bus {
+        Bus::Speaker => SONY.playing() && voices_on_pad(),
+        // Keep muted samples out of the queue, even on a quick return to the previous level.
+        Bus::Actuator => felt(),
+    }
 }
 
 /// Whether voices may leave the main output: only for a pad that the player holds. That the title goes by a pad is not
@@ -139,23 +215,39 @@ pub fn set_audio_muted(muted: bool) {
     }
 }
 
-/// Wired DualSense USB audio haptics strength in `0.0..=1.5` (default `1.0`).
-pub fn haptics_strength() -> HapticsStrength {
-    let raw = f32::from_bits(HAPTICS_STRENGTH.load(Ordering::Relaxed)).clamp(0.0, 1.5);
-    HapticsStrength::new(raw).unwrap_or_default()
+pub fn speaker_gain_db() -> SpeakerGain {
+    let raw = f32::from_bits(SPEAKER_GAIN_DB.load(Ordering::Acquire));
+    SpeakerGain::new(raw).unwrap_or_default()
 }
 
-/// Sets wired DualSense USB audio haptics strength live.
-pub fn set_haptics_strength(strength: HapticsStrength) {
-    HAPTICS_STRENGTH.store(strength.get().to_bits(), Ordering::Relaxed);
+/// Sets the Bluetooth speaker's level live.
+pub fn set_speaker_gain_db(gain: SpeakerGain) {
+    SPEAKER_GAIN_DB.store(gain.get().to_bits(), Ordering::Release);
 }
 
-fn scale_haptics_channels(out: &mut [[f32; 4]], strength: f32) {
-    // The mixer leaves a wired pad's actuators unclamped, so that the strength counts first.
-    for frame in out {
-        frame[2] = (frame[2] * strength).clamp(-1.0, 1.0);
-        frame[3] = (frame[3] * strength).clamp(-1.0, 1.0);
-    }
+/// Whether dispatch calls go to the controller's speaker while voices do.
+pub fn police_radio() -> bool {
+    POLICE_RADIO.load(Ordering::Acquire)
+}
+
+/// Applies from the next call on. One that is playing stays where it is.
+pub fn set_police_radio(on: bool) {
+    POLICE_RADIO.store(on, Ordering::Release);
+}
+
+/// Whether the calls that a nearby scanner plays go to the controller's speaker while voices do.
+pub fn police_scanner() -> bool {
+    POLICE_SCANNER.load(Ordering::Acquire)
+}
+
+/// Applies from the next call on, as for the radio.
+pub fn set_police_scanner(on: bool) {
+    POLICE_SCANNER.store(on, Ordering::Release);
+}
+
+/// Whether the player feels the title's haptics now, on a DualSense in hand.
+fn felt() -> bool {
+    SONY.playing() && SONY.in_hand() && actuators().level() > 0.0 && !ps5::muted()
 }
 
 /// # Safety
@@ -180,7 +272,7 @@ unsafe extern "win64" fn output_step(group: usize) {
     let base = IMAGE.load(Ordering::Relaxed);
     // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
     unsafe {
-        let sony = PLAYING.load(Ordering::Acquire);
+        let sony = SONY.playing();
         let steam = grips::capturing();
         if sony || steam {
             if group_for(base, PAD_HAPTICS_ID) == Some(group) {
@@ -282,6 +374,8 @@ pub unsafe fn install_asked(base: usize, size: usize) {
         return;
     }
     // SAFETY: this is the same mapped and idle image.
+    unsafe { ps5::install(base, size) };
+    // SAFETY: as above.
     let speaker = unsafe { crate::pad_speaker::install(base, size) };
     SPEAKER_INSTALLED.store(speaker, Ordering::Release);
     let (tx, rx) = sync_channel(QUEUE);
@@ -335,6 +429,8 @@ struct Playback {
     generations: [usize; 2],
     /// The handoffs up to which the session's pad is known to have the outputs.
     handoffs: usize,
+    /// The heavy and the light motor's levels for this session only.
+    motors: Option<AudioMotors>,
     /// The session's pad lost them for good. It only has to come to rest.
     over: bool,
     /// The log says that the voices are on the pad.
@@ -346,9 +442,13 @@ struct Playback {
 impl Playback {
     /// Notices a handoff. `pad`, the session's, can have the outputs again by now.
     fn follow(&mut self, pad: &Plugged) {
-        if SONY.handoffs() != self.handoffs {
+        // A draining session must leave the next handoff for the restart loop.
+        if !self.over && SONY.handoffs() != self.handoffs {
             match SONY.held_by(pad) {
-                Some(handoffs) => self.handoffs = handoffs,
+                Some(handoffs) => {
+                    self.handoffs = handoffs;
+                    self.motors = None;
+                }
                 None => self.over = true,
             }
         }
@@ -358,6 +458,35 @@ impl Playback {
     /// that.
     fn ours(&self) -> bool {
         !self.over && SONY.handoffs() == self.handoffs
+    }
+
+    /// The motor levels for this pad. Once another pad has the outputs they are for that one, and with them this pad
+    /// would never come to rest. They are read first, so that a handoff in between counts as well.
+    fn motors(&self, title: bool) -> [f32; 2] {
+        let Some(motors) = &self.motors else { return [0.0; 2] };
+        // A key can end the hold and the player can pick up the same pad during this read.
+        let holds = SONY.holds();
+        let levels = motors.levels(title);
+        if self.ours() && SONY.in_hand() && holds == SONY.holds() && !crate::pad_effects::benchmark_controls_player() {
+            levels
+        } else {
+            [0.0; 2]
+        }
+    }
+
+    /// The Mix switch only affects the title's motor contribution while its haptics play.
+    /// Mods can still ask for a pulse. Without haptics the title retains ordinary rumble.
+    fn feedback(&self, feel: &mut Feel, out: &mut [[f32; 4]], controls: Actuators) {
+        let muted = ps5::muted();
+        let strength = if muted { 0.0 } else { controls.level() };
+        let title = !muted && controls.plays_title_motors();
+        let mut motors = self.motors(title);
+        // A live edit can turn Mix off and raise rumble while this block is being mixed.
+        // Never apply that new level to a title effect the same edit just excluded.
+        if title && !actuators().plays_title_motors() {
+            motors = self.motors(false);
+        }
+        feel.play(out, strength, motors);
     }
 
     /// Puts the voices on the pad once it is `ready` for them, or back on the main output. A pad shows that it is ready
@@ -384,28 +513,31 @@ impl Playback {
         }
     }
 
+    fn clear_if_changed(&mut self, bus: Bus) -> bool {
+        let saved = &mut self.generations[bus as usize];
+        let now = epoch(bus);
+        if *saved == now {
+            return false;
+        }
+        *saved = now;
+        match bus {
+            Bus::Speaker => self.mixer.clear_voice(),
+            Bus::Actuator => self.mixer.clear_actuators(),
+        }
+        true
+    }
+
     /// Mixes the next samples. True if the voices before them have ended since: nothing of them may be heard any more,
     /// also not out of an encoder.
-    fn fill(&mut self, rx: &Receiver<Chunk>, out: &mut [[f32; 4]]) -> bool {
-        let mut voices_ended = false;
-        for bus in [Bus::Speaker, Bus::Actuator] {
-            let i = bus as usize;
-            let now = epoch(bus);
-            if now != self.generations[i] {
-                self.generations[i] = now;
-                match bus {
-                    Bus::Speaker => {
-                        self.mixer.clear_voice();
-                        voices_ended = true;
-                    }
-                    Bus::Actuator => self.mixer.clear_actuators(),
-                }
-            }
-        }
+    fn fill(&mut self, rx: &Receiver<Chunk>, out: &mut [[f32; 4]], feel: &mut Feel) -> bool {
+        let mut voices_ended = self.clear_if_changed(Bus::Speaker);
+        self.clear_if_changed(Bus::Actuator);
         // Looked at after the epochs: what the title mixes for the next pad is not for this one.
         let ours = self.ours();
         if !ours {
             self.mixer.clear_voice();
+        }
+        if !ours || !felt() {
             self.mixer.clear_actuators();
         }
         for item in rx.try_iter().take(QUEUE) {
@@ -414,12 +546,22 @@ impl Playback {
                     .push_at(item.tick, item.bus, &item.left, &item.right);
             }
         }
-        self.mixer.fill(out, enabled(Bus::Speaker), self.usb);
-        if crate::pad_effects::benchmark_controls_player() {
-            for frame in out {
+        let controls = actuators();
+        self.mixer.fill(out, enabled(Bus::Speaker), self.usb, controls.gain);
+        // A handoff or a quick off and on can cross the mix. Discard just the old channels
+        // before encoding them or applying the new strength to them.
+        if self.clear_if_changed(Bus::Speaker) {
+            for frame in &mut *out {
+                frame[..2].fill(0.0);
+            }
+            voices_ended = true;
+        }
+        if self.clear_if_changed(Bus::Actuator) || crate::pad_effects::benchmark_controls_player() {
+            for frame in &mut *out {
                 frame[2..].fill(0.0);
             }
         }
+        self.feedback(feel, out, controls);
         voices_ended
     }
 }
@@ -436,9 +578,10 @@ fn play(rx: Receiver<Chunk>) {
         let result = target
             .ok_or_else(|| io::Error::other("no eligible DualSense audio output"))
             .and_then(|target| session(&target, &rx, &mut playback));
-        let was_live = PLAYING.swap(false, Ordering::AcqRel);
+        SONY.close_audio();
+        ps5::play_layers(false);
         playback.publish(false);
-        if was_live {
+        if playback.motors.is_some() {
             invalidate(Bus::Actuator);
             tracing::info!(
                 dropped = playback.mixer.dropped,
@@ -478,6 +621,7 @@ fn session(target: &Target, rx: &Receiver<Chunk>, playback: &mut Playback) -> io
         backend = Backend::load()?;
         stream = Some(target.open_card(&backend, card)?);
     }
+    let mut feel = Feel::default();
     let mut buffer = [[0.0; 4]; BLOCK];
     let mut next = Instant::now();
     let mut next_scan = next + Duration::from_millis(500);
@@ -497,6 +641,7 @@ fn session(target: &Target, rx: &Receiver<Chunk>, playback: &mut Playback) -> io
             next_scan = now + Duration::from_millis(500);
         }
         playback.follow(&target.plugged);
+        ps5::play_layers(felt() && playback.ours());
         // It is let go once its actuators are told to rest.
         if playback.over && link.as_ref().is_none_or(Link::settled) {
             return Ok(());
@@ -519,11 +664,12 @@ fn session(target: &Target, rx: &Receiver<Chunk>, playback: &mut Playback) -> io
         }
         if let Some(player) = stream.as_mut() {
             let written = player.play(&mut buffer[..FRAME], |out| {
-                playback.fill(rx, out);
-                scale_haptics_channels(out, haptics_strength().get());
+                playback.fill(rx, out, &mut feel);
             })?;
             if written == 0 {
-                if progress.elapsed() > Duration::from_millis(250) {
+                if player.reopening() {
+                    progress = Instant::now();
+                } else if progress.elapsed() > Duration::from_millis(250) {
                     return Err(io::Error::other("USB output clock stopped"));
                 }
                 std::thread::sleep(Duration::from_millis(2));
@@ -540,7 +686,7 @@ fn session(target: &Target, rx: &Receiver<Chunk>, playback: &mut Playback) -> io
                 .as_mut()
                 .ok_or_else(|| io::Error::other("missing Bluetooth link"))?;
             // What ended the voices since the last packet can be over by now, and then `route` saw nothing of it.
-            if playback.fill(rx, &mut buffer) {
+            if playback.fill(rx, &mut buffer, &mut feel) {
                 link.restart_voices()?;
             }
             match link.send(&buffer)? {
@@ -549,7 +695,10 @@ fn session(target: &Target, rx: &Receiver<Chunk>, playback: &mut Playback) -> io
                 _ => {}
             }
         }
-        if !PLAYING.swap(true, Ordering::AcqRel) {
+        if !playback.over && playback.motors.is_none()
+            && let Some(motors) = SONY.start_audio(playback.handoffs)
+        {
+            playback.motors = Some(motors);
             tracing::info!(
                 usb = pad.is_usb(),
                 path = %pad.event.display(),

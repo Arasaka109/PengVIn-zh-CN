@@ -19,6 +19,7 @@ mod preview;
 mod priority;
 mod privacy;
 mod reports;
+mod recall;
 mod replay;
 mod transfer;
 pub(crate) mod preferences;
@@ -50,13 +51,13 @@ use crate::graphics_ui::suggested::Suggested;
 use crate::install::{self, Channel, Updated};
 use crate::pengvin_menu::shared;
 use crate::run::failure::Failure;
-use crate::run::{self, Asked, Event, Phase, Reporter, Said, Stage, child, driver, nouveau};
+use crate::run::{self, Asked, Event, Outcome, Phase, Reporter, Said, Stage, child, driver, nouveau};
 use crate::settings;
 use crate::setup::{self, Step};
 use logs::Output;
 use notices::{Check, CheckMode, Notices};
 use pengvin_game::graphics_settings::Preset;
-use preferences::Preferences;
+use preferences::{Preferences, WhilePlaying};
 use pengvin_gpu::vk::context::{Adapter, parse_gpu};
 use pengvin_gpu::vk::cuda::Architecture;
 use view::{Snapshot, s, short, strings};
@@ -169,6 +170,8 @@ struct State {
     diagnostics: bool,
     /// The Settings search; while it holds a word, Settings lists the matching rows of every group.
     query: String,
+    /// Settings whose rows set in under them are shown.
+    unfolded: std::collections::HashSet<String>,
     /// The layer (the file or a profile) whose rows the Settings model holds.
     listed: Option<Source>,
     /// Incremented on write error so SettingRow clears its flipped/pick state.
@@ -198,6 +201,11 @@ struct State {
     /// The cards were looked for: an empty list then means there are none.
     gpus_read: bool,
     closing: bool,
+    away: Away,
+    /// The title that ran last crashed or was refused, so there is a reason to show.
+    title_failed: bool,
+    /// Another launcher reaches this one while its title runs.
+    recall: Option<recall::Recall>,
     confirming: Option<Confirmation>,
     achievements_filter: i32,
     revealed_achievements: std::collections::HashSet<String>,
@@ -209,6 +217,16 @@ struct State {
     /// Ignore batches decoded before a sync replaced files at the same paths.
     icon_generation: u64,
     space: space::Space,
+}
+
+/// The window while Play runs the title.
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Away {
+    #[default]
+    Shown,
+    Hidden,
+    /// Someone opened it during play, so it stays.
+    Recalled,
 }
 
 #[derive(Default)]
@@ -229,6 +247,9 @@ struct App {
     experiments: RefCell<Option<Arc<experiments::Session>>>,
     studio_data: RefCell<experiments::Studio>,
     settings: Rc<VecModel<SettingItem>>,
+    /// Rows of a settings page that just opened and aren't on screen yet.
+    later_rows: RefCell<std::collections::VecDeque<SettingItem>>,
+    rows_timer: slint::Timer,
     bindings: RefCell<Option<bindings::Editor>>,
     capture: RefCell<Option<Arc<crate::light::Capture>>>,
     replay: RefCell<replay::Session>,
@@ -244,6 +265,100 @@ thread_local! {
 
 /// A card as the picker names it: the model without its maker or driver. An integrated card's Vulkan name is often
 /// the processor's, so it takes the PCI database's name for it instead ("Radeon 610M"), else "Integrated graphics".
+
+/// The rows of a settings page that are there at once, and how many follow with each step.
+const FIRST_ROWS: usize = 12;
+const NEXT_ROWS: usize = 4;
+
+/// How many of the rows set in under a setting its preview names.
+const NAMED_ROWS: usize = 3;
+
+/// A row and its value in a few words.
+fn in_short(item: &SettingItem) -> String {
+    use pengvin_gui::SettingKind as Kind;
+    let value = match item.kind {
+        Kind::Toggle => said(if item.on { en("On") } else { en("Off") }, &[]),
+        _ => usize::try_from(item.chosen)
+            .ok()
+            .and_then(|at| item.choices.row_data(if at == 0 && item.inherited >= 0 { item.inherited as usize } else { at }))
+            .map_or_else(|| said(&item.shown, &[]), |choice| said(&choice, &[])),
+    };
+    let title = said(&item.title, &[]);
+    // A line never breaks inside it.
+    if value.is_empty() || value == said(en("Unset"), &[]) { title } else { format!("{title}: {value}") }.replace(' ', "\u{a0}").replace('-', "\u{2011}")
+}
+
+/// What a search finds the launcher's own look and language by.
+const APPEARANCE: &str = "appearance language theme original light dark christmas falling snow splash screen while playing stay open hide quit application menu shortcut";
+
+/// Puts each section that starts closed under a row of its own.
+fn close_sections(items: &mut Vec<SettingItem>) {
+    let mut at = 0;
+    while at < items.len() {
+        let section = items[at].section.clone();
+        let mut end = at + items[at..].iter().take_while(|item| item.section == section).count();
+        if end - at > 1 && crate::settings::layout::starts_closed(&items[at].key) {
+            for item in &mut items[at..end] {
+                item.depth += 1;
+            }
+            items.insert(at, SettingItem {
+                key: s(format!("section:{section}")),
+                title: section.clone(),
+                section,
+                section_note: items[at].section_note.clone(),
+                kind: pengvin_gui::SettingKind::Group,
+                suggested: -1,
+                inherited: -1,
+                chosen: -1,
+                ..Default::default()
+            });
+            end += 1;
+        }
+        at = end;
+    }
+}
+
+/// Leaves out the rows set in under a setting and says on it what they hold, unless they were asked for.
+fn fold(items: &mut Vec<SettingItem>, unfolded: &mut std::collections::HashSet<String>, focus: &str) {
+    close_sections(items);
+    let mut above: Vec<usize> = Vec::new();
+    let mut parents = Vec::with_capacity(items.len());
+    for (at, item) in items.iter().enumerate() {
+        above.retain(|&top| items[top].depth < item.depth);
+        // The setting it belongs to may not be listed.
+        parents.push(above.last().copied().filter(|&top| {
+            items[top].kind == pengvin_gui::SettingKind::Group && items[top].section == item.section
+                || crate::settings::layout::nested(&items[top].key).iter().any(|row| *row.key == *item.key)
+        }));
+        above.push(at);
+    }
+    let mut asked = items.iter().position(|item| item.key == focus).and_then(|at| parents[at]);
+    while let Some(at) = asked {
+        unfolded.insert(items[at].key.to_string());
+        asked = parents[at];
+    }
+    let mut names = vec![Vec::new(); items.len()];
+    let mut shown = vec![true; items.len()];
+    for at in 0..items.len() {
+        let Some(top) = parents[at] else { continue };
+        items[top].folds += 1;
+        if names[top].len() < NAMED_ROWS {
+            // A list of many says what is in it, a setting how those under it are set.
+            names[top].push(if items[top].kind == pengvin_gui::SettingKind::Group { said(&items[at].title, &[]) } else { in_short(&items[at]) });
+        }
+        shown[at] = shown[top] && unfolded.contains(items[top].key.as_str());
+    }
+    for (item, mut names) in items.iter_mut().zip(names) {
+        let more = (item.folds as usize).saturating_sub(NAMED_ROWS);
+        if more > 0 {
+            names.push(said(en("{count} more"), &[("count", &more.to_string())]).replace(' ', "\u{a0}"));
+        }
+        item.holds = s(names.join(", "));
+        item.unfolded = unfolded.contains(item.key.as_str());
+    }
+    let mut shown = shown.into_iter();
+    items.retain(|_| shown.next().unwrap_or(true));
+}
 
 /// Updates the rows in place: a row whose key stays keeps its element, others are dropped or inserted where they
 /// belong.
@@ -385,12 +500,15 @@ fn reporter(feed: &Arc<Feed>) -> Reporter {
 }
 
 fn open(path: &str) {
-    let _ = std::process::Command::new("xdg-open")
+    let spawned = std::process::Command::new("xdg-open")
         .arg(path)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
         .spawn();
+    if let Ok(mut child) = spawned {
+        let _ = std::thread::Builder::new().name("pengvin-open".to_owned()).spawn(move || child.wait());
+    }
 }
 
 /// The in-game screen's one-decimal frame rate, or the page's placeholder.
@@ -424,7 +542,7 @@ impl State {
     }
 
     /// The graphics preset Play will use, with the quick picks not written yet, and whether the profile's graphics
-    /// settings differ from it (the Graphics page's Custom).
+    /// settings differ from it (the Performance page's Custom).
     fn preset(&self) -> Option<(Preset, bool)> {
         let picked = self.pending_quick.get("graphics.preset").and_then(|v| v.as_ref()?.clone().try_into::<Preset>().ok());
         if let Some(preset) = picked {
@@ -619,7 +737,7 @@ impl App {
         let note = if custom {
             worded(&self.ui, en("Custom {preset}: some graphics settings differ from the preset."), &[("preset", &name)])
         } else if quick_preset_index(preset) < 0 {
-            worded(&self.ui, en("{preset} preset, from the Graphics page."), &[("preset", &name)])
+            worded(&self.ui, en("{preset} preset, from the Performance page."), &[("preset", &name)])
         } else {
             String::new()
         };
@@ -644,15 +762,6 @@ impl App {
 
     fn fill(&self) {
         let app = self.app();
-        // The notice and Requirements judge the card Play will use, which Home's picker can change from the one the
-        // settings name.
-        let picked = { let state = self.state.borrow(); state.gpus.get(state.gpu).map(|card| (card.vendor, card.device)) };
-        if let Some(card) = picked {
-            let bus = crate::run::bus::Bus::chosen(&crate::run::driver::gpus(), Some(card));
-            if let Some(loaded) = self.state.borrow_mut().snapshot.as_mut().and_then(|snapshot| snapshot.loaded.as_mut().ok()) {
-                loaded.bus = bus;
-            }
-        }
         {
             let state = self.state.borrow();
             let Some(snapshot) = &state.snapshot else { return };
@@ -909,7 +1018,7 @@ impl App {
             groups.first().copied().unwrap_or_default().to_owned()
         };
         let own = snapshot.own();
-        // Offered only where it changes a value; it still removes every key the group sets.
+        // Offered only where it changes a value; it still removes every key the page shows.
         app.set_group_reset(snapshot.loaded.as_ref().is_ok_and(|loaded| {
             snapshot.reset(&group).iter().any(|key| loaded.resettable.contains(key))
         }));
@@ -943,6 +1052,8 @@ impl App {
                     .and_then(|(_, hz)| *hz)
             },
         ));
+        // How deep the setting that is off sits, while the rows under it pass.
+        let off_at = std::cell::Cell::new(None::<i32>);
         let items: Vec<SettingItem> = view::rows(entries, &groups, &group, &state.query).into_iter().map(|(entry, section)| {
             let mut item = view::setting(entry, &section, &own);
             if let Ok(loaded) = &snapshot.loaded {
@@ -951,11 +1062,14 @@ impl App {
                     view::graphics(&mut item, row);
                 }
                 let display = &loaded.resolved.settings.display;
-                if entry.key == shared::RAY_TRACING && display.ray_tracing_parts_off() != 0 {
-                    item.problem = s(graphics_ui::EXPERIMENTAL);
-                }
+                item.note = s(loaded.installs.iter().find(|(key, _)| *key == entry.key).map_or("", |(_, note)| note));
                 item.unavailable = match entry.key.as_str() {
-                    "input.trigger_strength" => !loaded.resolved.settings.input.adaptive_triggers,
+                    "input.trigger_strength" | "input.throttle_notch" => !loaded.resolved.settings.input.adaptive_triggers,
+                    shared::HAPTICS_STRENGTH => !loaded.resolved.settings.audio.controller_haptics,
+                    shared::MIX_RUMBLE | shared::HAPTICS_GAIN_DB => {
+                        !loaded.resolved.settings.audio.controller_haptics || loaded.resolved.settings.input.haptics_strength.get() == 0.0
+                    }
+                    shared::SPEAKER_GAIN_DB | shared::POLICE_RADIO | shared::POLICE_SCANNER => !loaded.resolved.settings.audio.controller_speaker,
                     "input.light_bar_brightness" => loaded.resolved.settings.input.light_bar_level
                         != pengvin_game::pad_effects::LightBarLevel::Custom,
                     "input.mouse_tune" | "input.mouse_sensitivity" | "input.mouse_aim_sensitivity" | "input.mouse_invert_y" => !loaded.resolved.settings.input.keyboard_mouse,
@@ -965,8 +1079,6 @@ impl App {
                         }
                         !display.neural_rendering && neural_issue.is_some()
                     }
-                    "display.frame_generation" => display.fidelityfx().preset().is_none()
-                        && display.frame_generation == crate::settings::FrameGeneration::Off,
                     "display.render_scale" => display.upscaler != pengvin_game::resolution::Upscaler::Title,
                     "display.hdr_peak" | "display.hdr_ui_white" => !display.hdr,
                     "display.perf_hud_scale" | "display.perf_hud_alpha" | "display.perf_hud_corner" => {
@@ -977,26 +1089,41 @@ impl App {
                         matches!(display.perf_hud, pengvin_core::hud::Level::Off | pengvin_core::hud::Level::Mini)
                     }
                     "display.hud_config" => !display.hud,
-                    key @ ("display.ray_traced_reflections" | "display.ray_traced_lighting" | "display.ray_traced_shadows") => {
-                        view::ray_tracing_unavailable(key, display.ray_tracing)
-                    }
                     "display.upscaler_quality" => match display.upscaler {
-                        pengvin_game::resolution::Upscaler::Off => true,
                         pengvin_game::resolution::Upscaler::Title => display.render_scale.is_some() || !loaded.resolved.settings.title.menu,
                         _ => false,
                     },
                     _ => false,
                 };
+                // Under a mode that isn't Custom, a part shows what the mode does.
+                item.on = view::traced(&entry.key, display).unwrap_or(item.on);
+                let (steps, all) = loaded.now.steps(&entry.key);
+                if !steps.is_empty() {
+                    item.unavailable = true;
+                    item.needs = s(view::needs(&steps));
+                    if all && steps.iter().all(|step| snapshot.meets(*step).is_some()) {
+                        item.fix = s(view::fix(&steps));
+                    }
+                }
             }
-            if let Ok(loaded) = &snapshot.loaded
-                && let Err(settings::needs::Blocked::Needs(need)) = loaded.now.check(&entry.key)
-            {
-                item.unavailable = true;
-                item.needs = s(view::need(need));
-                item.needs_key = s(need.key());
+            if !view::searching(&state.query) {
+                item.depth = crate::settings::layout::find(&entry.key).map_or(0, |(row, _)| row.depth.into());
+            }
+            let is_off = match item.kind {
+                pengvin_gui::SettingKind::Toggle => !item.on,
+                _ => entry.value.as_ref().and_then(toml::Value::as_str) == Some("off"),
+            };
+            if off_at.get().is_none_or(|off| item.depth <= off) {
+                off_at.set(is_off.then_some(item.depth));
             }
             if item.unavailable && entry.key == "display.upscaler_quality" {
                 item.shown = s(en("Inactive"));
+            }
+            if entry.key == "display.upscaler_quality"
+                && snapshot.loaded.as_ref().is_ok_and(|loaded| loaded.resolved.settings.display.upscaler == pengvin_game::resolution::Upscaler::Title)
+            {
+                // The built-in upscaler takes only its own steps.
+                item.range = s("");
             }
             if entry.key == "input.key_binds" {
                 item.open = false;
@@ -1016,7 +1143,13 @@ impl App {
             if let Some(note) = suggested.as_ref().and_then(|(suggested, card)| suggested.note(card, entry, &said))
                 && !(entry.key == "display.dlss_preset" && reconstructs())
             {
-                item.help = s(if item.help.is_empty() { note } else { format!("{}\n{note}", said(&item.help, &[])) });
+                // The open list marks it; a slider says it under the title.
+                let at = suggested.as_ref().and_then(|(suggested, _)| suggested.value(&entry.key)).map_or(-1, |value| view::place_of(entry, &value));
+                if item.style == pengvin_gui::ChoiceStyle::List && at >= 0 {
+                    item.suggested = at;
+                } else {
+                    item.help = s(if item.help.is_empty() { note } else { format!("{}\n{note}", said(&item.help, &[])) });
+                }
             }
             if let Some((from, to)) = settings::button_pair(&entry.key, entry.value.as_ref())
                 && from != to
@@ -1040,16 +1173,46 @@ impl App {
                     -1
                 };
             }
-            if item.open {
+            // A slider takes a typed value with a right-click.
+            if item.open && entry.key != shared::OUTPUT {
                 item.choices = view::model(item.choices.iter().chain([s(en("Custom…"))]).collect());
             }
+            if entry.key == "display.monitor" || item.open && entry.key != shared::OUTPUT {
+                view::restyle(&mut item);
+            }
             item
-        }).filter(|item| !item.unavailable || item.here || !item.needs.is_empty() && !settings::needs::tunes(&item.key) || item.key == app.get_focus_key()
+        }).filter(|item| view::searching(&state.query) || item.key == app.get_focus_key()
+            || snapshot.loaded.as_ref().map_or(true, |loaded| view::suits(&item.key, &loaded.resolved.settings.display)))
+        .filter(|item| !item.unavailable || off_at.get().is_some_and(|off| item.depth > off) || item.here || !item.needs.is_empty() && !settings::needs::tunes(&item.key) || item.key == app.get_focus_key()
+            // A search has no depths. What its page lists under a setting that is off, it finds as well.
+            || view::searching(&state.query) && crate::settings::layout::find(&item.key).is_some_and(|(row, _)| row.depth > 0)
             || matches!(item.key.as_str(), shared::NEURAL_RENDERING | "display.frame_generation" | "input.key_binds" | "display.upscaler_quality")).collect();
+        // The panel beside the list is for comparing: a page without anything to compare has the whole width.
+        let pictured = items.iter().any(|item| graphics_ui::pictures::has(&item.key));
+        app.set_settings_typed(items.iter().any(|item| !item.range.is_empty()));
+        let mut items = items;
+        if !view::searching(&state.query) {
+            let focus = app.get_focus_key();
+            fold(&mut items, &mut state.unfolded, &focus);
+        }
+        // A row set in under one that waits for the same change leaves it to that one to say so.
+        let mut above: Vec<(i32, slint::SharedString)> = Vec::new();
+        for item in &mut items {
+            above.retain(|(depth, _)| *depth < item.depth);
+            let needs = item.needs.clone();
+            if !needs.is_empty() && above.last().is_some_and(|(_, waits)| *waits == needs) {
+                item.needs = s("");
+                item.fix = s("");
+            }
+            above.push((item.depth, needs));
+        }
         // The same rows of the same layer change in place, so a row being edited keeps its place and focus. Rows of
         // another layer are new rows: a value typed for one profile and not applied goes with that profile's rows
         // instead of staying in an editor that would write it to the next one.
         // A switch that shows or hides another row only adds or drops that row, so the page around it stays put.
+        let mut items = items;
+        let opens = app.get_page() == Page::Settings && app.get_group() != group.as_str() && app.get_focus_key().is_empty();
+        self.hold_rows(if opens { items.split_off(self.first_rows(items.len())) } else { Vec::new() });
         if state.listed.as_ref() == Some(&own) {
             patch_rows(&self.settings, items);
         } else {
@@ -1071,8 +1234,49 @@ impl App {
         app.set_show_diagnostics(state.diagnostics);
         app.set_settings_query(s(&state.query));
         app.set_settings_searching(view::searching(&state.query));
+        app.set_settings_previewed(pictured && !view::searching(&state.query));
+        app.set_appearance_shown(match view::searching(&state.query) {
+            true => view::says(APPEARANCE, &state.query),
+            false => group == "PengVIn",
+        });
         state.group = group;
         state.listed = Some(own);
+    }
+
+    /// How many of a page's rows are there at once. Captures show settled frames, so there it is all of them.
+    fn first_rows(&self, all: usize) -> usize {
+        if self.ui.global::<Ink>().get_motion() { all.min(FIRST_ROWS) } else { all }
+    }
+
+    /// Settings opens on the group it had last, whose rows are all in the model.
+    fn open_rows(&self) {
+        let all = self.settings.row_count();
+        let mut rows: Vec<_> = (self.first_rows(all)..all).rev().map(|row| self.settings.remove(row)).collect();
+        rows.reverse();
+        // Those that still wait from the last time come after them.
+        rows.extend(self.later_rows.take());
+        if !rows.is_empty() {
+            self.hold_rows(rows);
+        }
+    }
+
+    /// Building every row of a page at once holds the window for several frames, so the ones below the first screen
+    /// follow a few at a time.
+    fn hold_rows(&self, rows: Vec<SettingItem>) {
+        self.rows_timer.stop();
+        self.later_rows.replace(rows.into());
+        if !self.later_rows.borrow().is_empty() {
+            self.rows_timer.start(slint::TimerMode::Repeated, std::time::Duration::from_millis(8), || {
+                post(App::add_rows);
+            });
+        }
+    }
+
+    fn add_rows(&self) {
+        for _ in 0..NEXT_ROWS {
+            let Some(row) = self.later_rows.borrow_mut().pop_front() else { return self.rows_timer.stop() };
+            self.settings.push(row);
+        }
     }
 
     fn fill_logs(&self) {
@@ -1221,9 +1425,7 @@ impl App {
         };
         match text {
             Ok(Some(text)) => {
-                let home = pengvin_core::paths::home();
-                let home = home.to_string_lossy();
-                let lines: Vec<String> = text.lines().map(|line| reports::scrub(line, &home)).collect();
+                let lines: Vec<String> = text.lines().map(reports::scrub).collect();
                 pengvin_gui::copy(self.ui.window(), &lines.join("\n"));
                 true
             }
@@ -1799,6 +2001,9 @@ impl App {
                 _ => None,
             };
             if activity == Activity::Playing {
+                state.away = Away::Shown;
+                state.title_failed = false;
+                state.recall = recall::Recall::listen();
                 state.opened = Opened::Live;
             }
             (state.profile.clone(), Self::picked_gpu(&state), state.config.clone(), offered)
@@ -1914,6 +2119,7 @@ impl App {
             return;
         }
         let mut stepped = false;
+        let mut hide = None;
         {
             let app = self.app();
             let mut state = self.state.borrow_mut();
@@ -1937,7 +2143,9 @@ impl App {
                         state.stage = stage.replacen("{name}", &name, 1) + &rest;
                         stepped = true;
                     }
+                    Said::FirstFrame => hide = Some(true),
                     Said::Installing { stage, name } => {
+                        hide = Some(false);
                         let line = stage.replacen("{name}", &name, 1);
                         state.output.line(&line);
                         state.stage = line;
@@ -1987,6 +2195,9 @@ impl App {
                         if (phase, stage) == (Phase::Title, Stage::Started) {
                             pengvin_gui::controller::title_running(true);
                         }
+                        if (phase, stage) == (Phase::Shaders, Stage::Started) {
+                            hide = Some(false);
+                        }
                         if (phase, stage) == (Phase::Shaders, Stage::Finished) && !app.get_stopping() {
                             state.shaders.finish(&app, code.is_some_and(|c| c != 0));
                         }
@@ -2017,6 +2228,7 @@ impl App {
                     Said::Event(Event::Bench(benched)) => state.output.line(&benched.to_string()),
                     Said::Event(Event::Scene(scened)) => state.output.line(&scened.to_string()),
                     Said::Event(Event::Ended { code, outcome, record, cause, .. }) => {
+                        state.title_failed = !matches!(outcome, Outcome::Exited | Outcome::Interrupted);
                         let outcome = pengvin_core::config::name(&outcome);
                         state.output.line(&format!("ended: {outcome} (exit {code}), record {}", short(&record)));
                         if let Some(cause) = cause {
@@ -2031,6 +2243,7 @@ impl App {
                         }
                     }
                     Said::Event(Event::Refused { kind, message, .. }) => {
+                        state.title_failed = true;
                         state.output.line(&format!("pengvin: {message}"));
                         let loaded = state.snapshot.as_ref().and_then(|snapshot| snapshot.loaded.as_ref().ok());
                         let rebuild = loaded.and_then(|loaded| view::rebuild_refusal(loaded, kind, &message));
@@ -2046,11 +2259,45 @@ impl App {
                 }
             }
         }
+        match hide {
+            Some(true) => self.leave(),
+            // A restart from the title that has to prepare something first.
+            Some(false) => self.show_again(Away::Shown),
+            None => {}
+        }
         if stepped {
             self.fill_quick_monitors();
             self.fill_steps();
         }
         self.show_output();
+    }
+
+    /// Only Play hides the window: a benchmark or an experiment keeps it.
+    fn leave(&self) {
+        {
+            let mut state = self.state.borrow_mut();
+            if state.activity != Activity::Playing || state.away != Away::Shown || state.closing || state.recall.is_none() || state.preferences.while_playing() == WhilePlaying::Open {
+                return;
+            }
+            state.away = Away::Hidden;
+        }
+        pengvin_gui::controller::window_hidden();
+        let _ = self.ui.hide();
+        release_memory();
+    }
+
+    fn show_again(&self, now: Away) {
+        if self.state.borrow().away == Away::Hidden {
+            self.state.borrow_mut().away = now;
+            let _ = self.ui.show();
+        }
+    }
+
+    /// Whether the window was hidden and is back.
+    fn come_back(&self) -> bool {
+        let hidden = self.state.borrow().away == Away::Hidden;
+        self.show_again(Away::Recalled);
+        hidden
     }
 
     fn finished(&self, done: Done, stopped: bool, signalled: bool) {
@@ -2065,17 +2312,22 @@ impl App {
         };
         let mut restart = matches!(&done, Done::Updated { result: Ok(Updated::To(_)), .. }) && !stopped;
         let was_updating = self.state.borrow().activity == Activity::Updating;
+        let changed_components = matches!(&done, Done::SetUp(..) | Done::Removed(..));
         let recorded = matches!(&done, Done::Played | Done::Benchmarked(_))
             || matches!(&done, Done::Panicked) && self.state.borrow().activity == Activity::Playing;
+        let unsaved = app.get_page() == Page::Bindings && app.get_bindings_dirty();
         let closing = {
             let mut state = self.state.borrow_mut();
             self.update_timer.stop();
+            let failed = state.title_failed || matches!(done, Done::Panicked);
+            let quits = state.away == Away::Hidden && state.preferences.while_playing() == WhilePlaying::Quit && !failed && !unsaved;
             // Cancellation and failures can skip the title's Finished event.
             if matches!(state.activity, Activity::Playing | Activity::Benchmarking(_)) {
                 pengvin_gui::controller::title_running(false);
             }
             state.activity = Activity::Idle;
             state.watch = None;
+            state.recall = None;
             state.progress = 0.0;
             match done {
                 Done::Played => {}
@@ -2173,7 +2425,7 @@ impl App {
                 }
                 Done::Panicked => app.set_message(s(en("An unexpected error occurred."))),
             }
-            state.closing || signalled
+            state.closing || signalled || quits
         };
         let saved = self.flush_quick(false);
         self.show_activity();
@@ -2191,6 +2443,7 @@ impl App {
             let _ = slint::quit_event_loop();
             return;
         }
+        self.show_again(Away::Shown);
         if closing {
             self.state.borrow_mut().closing = false;
             self.ask_discard();
@@ -2209,12 +2462,19 @@ impl App {
             }
             self.refresh();
         }
+        if changed_components {
+            // The list still says what was missing when it was loaded.
+            self.refresh_experiments();
+        }
         if recorded {
             self.read_diagnostics(true);
         }
     }
 
     fn window_event(&self, event: &winit::event::WindowEvent) {
+        if let winit::event::WindowEvent::Focused(focused) = event {
+            self.ui.global::<Ink>().set_focused(*focused);
+        }
         if matches!(event, winit::event::WindowEvent::Focused(true)) && self.state.borrow().pending_quick.is_empty() {
             self.refresh();
         }
@@ -2316,6 +2576,42 @@ impl App {
         parts.iter().any(|(part, _)| *part == key) && !parts.iter().any(|(part, on)| *part != key && *on)
     }
 
+    /// With every part traced, turning one off starts Custom with the others on.
+    fn switch_traced_part(&self, key: &str, on: bool) -> bool {
+        use crate::settings::RayTracing;
+        let parts = ["display.ray_traced_reflections", "display.ray_traced_lighting", "display.ray_traced_shadows"];
+        let file = {
+            let state = self.state.borrow();
+            let Some(snapshot) = state.editable() else { return false };
+            let all = snapshot.loaded.as_ref().is_ok_and(|loaded| loaded.resolved.settings.display.ray_tracing == RayTracing::On);
+            if on || !all || !parts.contains(&key) {
+                return false;
+            }
+            snapshot.file()
+        };
+        let mode = toml::Value::String("custom".to_owned());
+        let values = parts.map(|part| toml::Value::Boolean(part != key));
+        let mut changes = vec![("display.ray_tracing", Some(&mode))];
+        changes.extend(parts.iter().copied().zip(values.iter().map(Some)));
+        self.wrote(self.save(&file, &changes));
+        true
+    }
+
+    /// Makes every change that `key` waits for.
+    fn fix_setting(&self, key: &str) {
+        let (file, values) = {
+            let state = self.state.borrow();
+            let Some(snapshot) = state.editable() else { return };
+            let Ok(loaded) = &snapshot.loaded else { return };
+            let (steps, _) = loaded.now.steps(key);
+            let values: Option<Vec<_>> = steps.iter().map(|step| Some((step.key(), snapshot.meets(*step)?))).collect();
+            let Some(values) = values else { return };
+            (snapshot.file(), values)
+        };
+        let changes: Vec<(&str, Option<&toml::Value>)> = values.iter().map(|(key, value)| (*key, Some(value))).collect();
+        self.wrote(self.save(&file, &changes));
+    }
+
     /// A preset pick sets every graphics setting: it waits for Apply under a question naming that.
     fn ask_preset(&self, preset: Preset) {
         let label = graphics_ui::preset_label(preset);
@@ -2323,7 +2619,7 @@ impl App {
         let language = self.ui.global::<Locale>().get_language();
         let question = worded(
             &self.ui,
-            en("Apply {preset} to {count} settings across all three graphics pages?"),
+            en("Apply {preset} to {count} settings across every graphics page?"),
             &[("count", &(fill.len() - 1).to_string()), ("preset", &locale::lookup(&language, &label))],
         );
         let profile = self.state.borrow().profile.clone();
@@ -2461,6 +2757,12 @@ impl App {
         if raw.is_empty() {
             return self.write(key, None);
         }
+        if key == crate::pengvin_menu::shared::ASPECT_RATIO {
+            return match raw.parse::<settings::AspectRatio>() {
+                Ok(ratio) => self.write(key, Some(&toml::Value::String(ratio.to_string()))),
+                Err(_) => self.app().set_message(s(en("Enter a ratio wider than 16:9 and up to 32:9, such as 24:10."))),
+            };
+        }
         if matches!(key, "discord.custom_icon" | "discord.custom_small_icon") {
             if !raw.starts_with("https://") && !raw.starts_with("http://") {
                 return self.app().set_message(s(en("Enter a direct http:// or https:// image link.")));
@@ -2498,6 +2800,32 @@ impl App {
             Ok(value) => self.write(key, Some(&value)),
             Err(why) => self.app().set_message(s(format!("{key}: {why}"))),
         }
+    }
+
+    fn set_exact(&self, key: &str, raw: &str) -> bool {
+        if key == crate::pengvin_menu::shared::OUTPUT {
+            let size = toml::Value::String(raw.to_lowercase().replace('×', "x").split_whitespace().collect());
+            let taken = size.clone().try_into::<pengvin_game::resolution::Output>().is_ok();
+            if taken {
+                self.write(key, Some(&size));
+            }
+            return taken;
+        }
+        if key == crate::pengvin_menu::shared::LIGHT_BAR_COLOR {
+            let color = format!("#{}", raw.trim().trim_start_matches('#')).parse::<pengvin_game::pad_effects::LightBarColor>();
+            if let Ok(color) = &color {
+                self.write(key, Some(&toml::Value::String(color.to_string())));
+            }
+            return color.is_ok();
+        }
+        let Some(mut value) = view::range(key).and_then(|range| range.read(raw)) else { return false };
+        if key == crate::pengvin_menu::shared::UPSCALER_QUALITY {
+            let quality = value.as_integer().and_then(pengvin_game::resolution::Fsr4Preset::from_percent);
+            let Some(quality) = quality.and_then(|quality| pengvin_core::config::shown(&quality)) else { return false };
+            value = quality;
+        }
+        self.write(key, Some(&value));
+        true
     }
 
     fn choose(&self, key: &str, index: usize) {
@@ -2545,6 +2873,10 @@ impl App {
             })
         };
         if let Some(value) = value {
+            // Custom is the settings under it: they open with it.
+            if value.as_str() == Some("custom") && !crate::settings::layout::nested(key).is_empty() {
+                self.state.borrow_mut().unfolded.insert(key.to_owned());
+            }
             self.write(key, Some(&value));
         }
     }
@@ -2836,6 +3168,12 @@ impl App {
         self.preference_saved(saved);
     }
 
+    fn set_while_playing(&self, index: i32) {
+        let Some(&choice) = WhilePlaying::ALL.get(index as usize) else { return };
+        let saved = self.state.borrow_mut().preferences.set_while_playing(choice);
+        self.preference_saved(saved);
+    }
+
     fn set_christmas_splash(&self, on: bool) {
         let saved = self.state.borrow_mut().preferences.set_christmas_splash(on);
         self.preference_saved(saved);
@@ -2880,6 +3218,7 @@ impl App {
         }
         self.ui.global::<Ink>().set_snow(self.state.borrow().preferences.snow());
         self.ui.global::<Ink>().set_christmas_splash(self.state.borrow().preferences.christmas_splash());
+        self.app().set_while_playing(self.state.borrow().preferences.while_playing() as i32);
         show_update_source(&self.ui, &source);
         let mut state = self.state.borrow_mut();
         // A new source clears the last check without starting one: its address is typed a key at a time.
@@ -2918,6 +3257,7 @@ impl App {
             .global::<pengvin_gui::GraphicsHelp>()
             .on_lookup(|key| view::impact(key.as_str()));
         self.ui.global::<pengvin_gui::GraphicsHelp>().on_pictured(|key| graphics_ui::pictures::has(key.as_str()));
+        self.ui.global::<pengvin_gui::GraphicsHelp>().on_prepare(|key| view::prepare_pictures(key.as_str()));
         self.ui.global::<pengvin_gui::GraphicsHelp>().on_picture(|key, value| view::picture(key.as_str(), value.as_str()));
         let me = self.clone();
         self.ui.global::<Ink>().on_popup_shown(move || {
@@ -2965,11 +3305,13 @@ impl App {
                 me.reset_replay();
             }
             let access = me.read_access();
+            let was = me.app().get_page();
             me.app().set_page(page);
             if matches!(page, Page::Settings | Page::Experiments | Page::Profiles) {
                 me.flush_quick(true);
             }
             match page {
+                Page::Settings if was != Page::Settings => me.open_rows(),
                 Page::Logs => me.fill_logs(),
                 Page::Experiments if access == pengvin_link::Access::Experiments => {
                     me.browse_experiments()
@@ -3005,8 +3347,8 @@ impl App {
             me.app().set_gpu(i32::try_from(state.gpu).unwrap_or(0));
             drop(state);
             me.follow_picked_card();
-            // The card notice reads the picked card's lanes, and refresh updates driver, checks, and components.
-            me.fill();
+            // Reads the picked card's lanes, driver, checks and components, for the notice on Home too. Not on this
+            // thread: a card that sleeps takes seconds to answer.
             me.refresh();
         });
         let me = self.clone();
@@ -3038,7 +3380,7 @@ impl App {
             let Some((current, custom)) = me.state.borrow().preset() else { return };
             // The preset in use keeps its graphics settings, a Custom one too.
             if preset == current { return; }
-            // As on the Graphics page, a pick sets every graphics setting; over custom ones it asks first.
+            // As on the Performance page, a pick sets every graphics setting; over custom ones it asks first.
             if custom {
                 me.ask_preset(preset);
                 return;
@@ -3218,6 +3560,8 @@ impl App {
         let me = self.clone();
         app.on_set_christmas_splash(move |on| me.set_christmas_splash(on));
         let me = self.clone();
+        app.on_set_while_playing(move |index| me.set_while_playing(index));
+        let me = self.clone();
         app.on_set_update_source(move |host, address, fetch, command| {
             use install::{Fetch, Host};
             let source = install::UpdateSource {
@@ -3277,6 +3621,9 @@ impl App {
         app.on_choose_path(move |key| me.pick(&key, &key));
         let me = self.clone();
         app.on_set_switch(move |key, on| {
+            if me.switch_traced_part(&key, on) {
+                return;
+            }
             // Turning Custom's last part off picks Minimal, the least there is; the part stays on for the next Custom.
             if !on && me.last_ray_traced_part(&key) {
                 me.write("display.ray_tracing", Some(&toml::Value::String("off".to_owned())));
@@ -3289,6 +3636,8 @@ impl App {
         app.on_set_text(move |key, raw| me.set_text(&key.to_string(), &raw));
         let me = self.clone();
         app.on_set_number(move |key, value| me.set_text(&key.to_string(), &((f64::from(value) * 1e4).round() / 1e4).to_string()));
+        let me = self.clone();
+        app.on_set_exact(move |key, raw| me.set_exact(&key, &raw));
         let me = self.clone();
         app.on_choose(move |key, index| me.choose(&key.to_string(), usize::try_from(index).unwrap_or(usize::MAX)));
         let me = self.clone();
@@ -3305,6 +3654,19 @@ impl App {
         app.on_cancel_confirm(move || me.cancel_confirm());
         let me = self.clone();
         app.on_edit_setting(move |key| me.edit_setting(&key));
+        let me = self.clone();
+        app.on_fix_setting(move |key| me.fix_setting(&key));
+        let me = self.clone();
+        app.on_unfold_setting(move |key| {
+            {
+                let unfolded = &mut me.state.borrow_mut().unfolded;
+                if !unfolded.remove(key.as_str()) {
+                    unfolded.insert(key.to_string());
+                }
+            }
+            me.app().set_focus_key(s(""));
+            me.fill_settings();
+        });
         let me = self.clone();
         app.on_select_group(move |group| {
             me.app().set_focus_key(s(""));
@@ -3594,7 +3956,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         }
         capture(name)?;
     }
-    if app.app().get_group() == "Graphics" {
+    if app.app().get_group() == settings::layout::GRAPHICS {
         app.app().set_page(Page::Settings);
         let optimizer = app.ui.global::<pengvin_gui::Optimizer>();
         optimizer.invoke_open();
@@ -3711,7 +4073,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     app.app().set_welcome_open(false);
     app.state.borrow_mut().welcome = None;
     app.app().set_page(Page::Settings);
-    app.app().set_settings_section(1);
+    app.app().invoke_select_group(s("PengVIn"));
     let path = folder.join("appearance.png");
     surface.save(&path)?;
     println!("{}", path.display());
@@ -3740,8 +4102,6 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         cause: crate::run::bus::Cause::Drive("0000:05:00.0".into()),
     };
     let short = crate::run::bus::Bus { vendor: 0x1002, window: 256 << 20, memory: Some(16 << 30), largest: Some(16 << 30), lanes: Some(8), narrowed: Some((8, 16)), link: Some(link), nouveau: false, turing: false };
-    // The notice follows the card picked on Home, read from this PC; without one it reads the snapshot's.
-    let picked = std::mem::take(&mut app.state.borrow_mut().gpus);
     let swap = |bus| {
         let mut state = app.state.borrow_mut();
         let loaded = state.snapshot.as_mut().and_then(|snapshot| snapshot.loaded.as_mut().ok());
@@ -3763,7 +4123,6 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     app.app().set_lanes_open(false);
     app.app().set_checks_open(true);
     swap(was);
-    app.state.borrow_mut().gpus = picked;
     // The same checks with a DualSense whose hidraw node this user may not write.
     let controller = crate::run::plan::Controller {
         name: "Sony Interactive Entertainment DualSense Edge Wireless Controller".to_owned(),
@@ -3818,7 +4177,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         println!("{}", path.display());
     }
     app.app().set_preview(PreviewStage::Driver);
-    app.app().set_preview_undone(s(en("Nobody kept the driver within 3 minutes, so NVIDIA’s came back.")));
+    app.app().set_preview_undone(s(en("The switch failed, so NVIDIA’s driver came back.")));
     let path = folder.join("nvidia-home-undone.png");
     surface.save(&path)?;
     println!("{}", path.display());
@@ -4052,6 +4411,48 @@ fn show_language(ui: &AppWindow, code: &str) {
     app.set_language_index(index.map_or(0, |index| index as i32 + 1));
 }
 
+thread_local! { static EGL: std::cell::Cell<Option<Egl>> = const { std::cell::Cell::new(None) }; }
+
+/// The window's EGL display, and what ends it.
+#[derive(Clone, Copy)]
+struct Egl {
+    display: *mut std::ffi::c_void,
+    terminate: extern "system" fn(*mut std::ffi::c_void) -> u32,
+    release_thread: extern "system" fn() -> u32,
+}
+
+/// Keeps the EGL display of a window being taken down, for `release_memory`.
+fn keep_egl(api: &slint::GraphicsAPI<'_>) {
+    let slint::GraphicsAPI::NativeOpenGL { get_proc_address } = api else { return };
+    let [current, terminate, release_thread] = [c"eglGetCurrentDisplay", c"eglTerminate", c"eglReleaseThread"].map(get_proc_address);
+    if current.is_null() || terminate.is_null() || release_thread.is_null() {
+        return;
+    }
+    // SAFETY: these are EGL's own functions, with the types EGL declares.
+    let current: extern "system" fn() -> *mut std::ffi::c_void = unsafe { std::mem::transmute(current) };
+    let display = current();
+    if !display.is_null() {
+        // SAFETY: as above.
+        let terminate: extern "system" fn(*mut std::ffi::c_void) -> u32 = unsafe { std::mem::transmute(terminate) };
+        // SAFETY: as above.
+        let release_thread: extern "system" fn() -> u32 = unsafe { std::mem::transmute(release_thread) };
+        EGL.set(Some(Egl { display, terminate, release_thread }));
+    }
+}
+
+/// Gives back what the closed window held, so the title has it: the OpenGL driver's memory and the freed heap. Showing
+/// the window starts the driver again.
+fn release_memory() {
+    if let Some(egl) = EGL.take() {
+        // The window's context stays current on this thread after it is destroyed, which keeps the driver loaded.
+        (egl.release_thread)();
+        (egl.terminate)(egl.display);
+    }
+    // SAFETY: malloc_trim returns freed pages and leaves live allocations alone.
+    unsafe { libc::malloc_trim(0) };
+    pengvin_linux::region::trim();
+}
+
 /// What OpenGL says it draws with, such as `zink Vulkan 1.4 (NVIDIA GeForce RTX 4070 (NVK AD103))`.
 fn renderer(api: &slint::GraphicsAPI<'_>) -> String {
     const RENDERER: u32 = 0x1f01;
@@ -4075,6 +4476,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
     ui.global::<Ink>().set_theme(preferences.theme());
     ui.global::<Ink>().set_snow(preferences.snow());
     ui.global::<Ink>().set_christmas_splash(preferences.christmas_splash());
+    ui.global::<pengvin_gui::App>().set_while_playing(preferences.while_playing() as i32);
     show_update_source(&ui, preferences.update_source());
     ui.global::<Ui>().set_version(s(env!("CARGO_PKG_VERSION")));
     let notices = Notices {
@@ -4125,6 +4527,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
             group: group.unwrap_or_default(),
             diagnostics: false,
             query: String::new(),
+            unfolded: std::collections::HashSet::new(),
             listed: None,
             files: Vec::new(),
             opened: Opened::None,
@@ -4143,6 +4546,9 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
             gpu: 0,
             gpus_read: false,
             closing: false,
+            away: Away::default(),
+            title_failed: false,
+            recall: None,
             confirming: None,
             achievements_filter: 0,
             revealed_achievements: std::collections::HashSet::new(),
@@ -4159,6 +4565,8 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
         experiment_timer: slint::Timer::default(),
         popup_timer: slint::Timer::default(),
         christmas_timer: slint::Timer::default(),
+        later_rows: RefCell::default(),
+        rows_timer: slint::Timer::default(),
         experiment_shaders: Default::default(),
         experiments: RefCell::new(None),
         studio_data: Default::default(),
@@ -4254,6 +4662,9 @@ fn report_opened(resume: Option<pengvin_experiments::session::TimeLimit>) {
 }
 
 fn opened(args: Args) -> Result<(), String> {
+    if args.screenshot.is_none() && !args.report_opened && recall::ask() {
+        return Ok(());
+    }
     let failed = |error: slint::PlatformError| error.to_string();
     let mut left_out = Some(drivers::leave_nvidia_out());
     let surface = args.screenshot.as_ref().map(|_| pengvin_gui::Offscreen::new(1280, 800)).transpose().map_err(failed)?;
@@ -4321,6 +4732,9 @@ fn opened(args: Args) -> Result<(), String> {
             if ["llvmpipe", "softpipe"].iter().any(|name| renderer.contains(name)) {
                 post(App::drawn_by_processor);
             }
+        }
+        if matches!(state, slint::RenderingState::RenderingTeardown) {
+            keep_egl(api);
         }
         if waiting && matches!(state, slint::RenderingState::AfterRendering) {
             waiting = false;
@@ -4497,7 +4911,7 @@ mod tests {
     #[test]
     fn an_import_writes_what_the_file_sets_and_with_all_picked_the_file_exactly() {
         let config = "[display]\nvsync = true\n[profile.a.display]\nhdr = true\n";
-        let (_surface, _folder, file, app) = settings_window(config, Some("a"), "Display");
+        let (_surface, _folder, file, app) = settings_window(config, Some("a"), "Graphics");
         let review = |text: &str| app.app().invoke_share_import_review(text.into(), false, "".into(), false);
         let given = "settings = 'pengvin'\n[display]\nfullscreen = true\n";
 
@@ -4528,7 +4942,7 @@ mod tests {
     fn share_export_preselects_visual_groups_updates_live_and_edits_picks() {
         let config = "[audio]\nmute = true\n[display]\nupscaler = 'fsr4'\nhdr = true\n\
             [graphics]\npreset = 'ps5_pro'\n[discord]\nstatus = true\n";
-        let (_surface, _folder, _file, app) = settings_window(config, None, "Display");
+        let (_surface, _folder, _file, app) = settings_window(config, None, "Graphics");
         app.state.borrow_mut().monitor_sizes = vec![Some((2560, 1440))];
 
         app.app().invoke_export_share();
@@ -4541,14 +4955,14 @@ mod tests {
         assert!(preview.contains("**Hardware:** "), "{preview}");
         assert!(preview.contains("`PV1:"), "{preview}");
 
-        // Audio (General) and Discord are unchecked by default, while Display & Graphics are checked.
+        // Audio (General) and Discord (PengVIn) are unchecked by default, while Graphics is checked.
         app.app().invoke_share_export_edit_settings();
         assert!(!app.app().get_share_export_open());
         assert!(app.app().get_transfer_open());
         let items: Vec<_> = app.app().get_transfer_items().iter().collect();
         let group_on = |name: &str| items.iter().find(|i| i.heading && i.group == name).unwrap().on;
-        assert!(group_on("Display") && group_on("Graphics"));
-        assert!(!group_on("General") && !group_on("Discord"));
+        assert!(group_on("Graphics"));
+        assert!(!group_on("General") && !group_on("PengVIn"));
 
         // Opting General in updates the count when Done returns to ShareExportModal.
         let general = items.into_iter().find(|i| i.heading && i.group == "General").unwrap();
@@ -4581,7 +4995,7 @@ mod tests {
             &token,
         );
 
-        let (_surface, _folder, file, app) = settings_window("[profile.existing]\n", None, "Display");
+        let (_surface, _folder, file, app) = settings_window("[profile.existing]\n", None, "Graphics");
 
         // Rejects invalid and duplicate profile names before opening PickModal.
         app.app().invoke_import_share();

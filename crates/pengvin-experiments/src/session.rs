@@ -258,14 +258,15 @@ impl History {
         )?;
         Ok(view)
     }
-    fn unavailable(&self, host: &str) -> Result<HashSet<(i64, String)>> {
+    /// Failures from before `since` no longer count here, the server has the last word.
+    fn unavailable(&self, host: &str, since: u64) -> Result<HashSet<(i64, String)>> {
         let mut q = self.db.prepare(
             "SELECT r.id,r.completed IS NOT NULL AND r.pending<>2,json_extract(s.view,'$.id'),
                     json_extract(s.view,'$.revision'),CASE WHEN s.id IS NULL THEN r.data END
              FROM records r LEFT JOIN summaries s ON s.id=r.id AND json_type(s.view,'$.revision')='text'
-             WHERE r.host=?1 AND r.pending IN (0,1,2,4,5)",
+             WHERE r.host=?1 AND r.pending IN (0,1,2,4,5) AND (r.completed IS NOT NULL OR r.at>=?2)",
         )?;
-        let mut rows = q.query([host])?;
+        let mut rows = q.query(params![host, since as i64])?;
         let mut attempts = std::collections::HashMap::new();
         while let Some(row) = rows.next()? {
             let key = if let Some(revision) = row.get::<_, Option<String>>(3)? {
@@ -676,6 +677,8 @@ async fn list(
     let locality = crate::cache::Locality::read(&caps.hardware);
     let mut estimates = std::collections::HashMap::new();
     let own = browser.participant();
+    let automatic = until.is_some();
+    let mut stays = HashSet::new();
     let mut offset = 0;
     loop {
         let (protocol, Response::Catalog { listings, more }) = browser
@@ -710,10 +713,12 @@ async fn list(
                 continue;
             };
             // Automatic asks the server which ones this PC may run.
-            let reserved =
-                participant.is_none() && offer.experiment.reserved(own.as_deref())?;
+            let reserved = !automatic && offer.experiment.reserved(own.as_deref())?;
+            if reserved {
+                stays.insert(offer.id);
+            }
             if let Err(reason) = worker.profile.check(&offer.experiment) {
-                if participant.is_some() {
+                if automatic {
                     unavailable_reason.get_or_insert_with(|| reason.to_string());
                 } else if !reserved {
                     blocked.insert(offer.id, reason.to_string());
@@ -752,7 +757,7 @@ async fn list(
                         && !offer.experiment.settings.probe(),
                 ),
             );
-            if participant.is_some() {
+            if automatic {
                 caps.schedule.push(estimate);
             }
             offers.push(offer);
@@ -762,7 +767,18 @@ async fn list(
         }
         offset += 128;
     }
-    if let Some(client) = participant {
+    if !automatic {
+        // The server may refuse one this PC has already tried, so those leave the list.
+        if let Some(client) = participant
+            && let Ok(Response::Available(rows)) = client.ask(Request::List(caps.clone())).await
+            && rows.len() < crate::model::LISTED
+        {
+            let open: HashSet<_> = rows.into_iter().map(|o| o.id).collect();
+            offers.retain(|o| {
+                open.contains(&o.id) || stays.contains(&o.id) || blocked.contains_key(&o.id)
+            });
+        }
+    } else if let Some(client) = participant {
         let Response::Available(rows) = client.ask(Request::List(caps.clone())).await? else {
             anyhow::bail!("Experiments unavailable.")
         };
@@ -919,11 +935,14 @@ impl Session {
         if self.participant.is_none() && self.history.has_pending(&self.host.to_string())? {
             self.participate().await?;
         }
-        let participant = self.participant.clone();
         if self.browser.is_none() {
             self.browser = Some(Client::browse(self.host).await?);
         }
         let browser = self.browser.clone().context("Experiments unavailable.")?;
+        if self.participant.is_none() && browser.participant().is_some() {
+            let _ = self.participate().await;
+        }
+        let participant = self.participant.clone();
         let profile = self.profile.clone();
         let services = self.services.clone();
         let until = self
@@ -934,7 +953,8 @@ impl Session {
         } else {
             Vec::new()
         };
-        let unavailable = self.history.unavailable(&browser.id())?;
+        let since = if until.is_none() { storage::now().saturating_sub(86_400) } else { 0 };
+        let unavailable = self.history.unavailable(&browser.id(), since)?;
         let refresh_sources = std::mem::take(&mut self.refresh_sources);
         self.refreshing = Some(tokio::spawn(async move {
             let uploaded = match &participant {
@@ -943,7 +963,7 @@ impl Session {
             };
             let listing = list(
                 &browser,
-                participant.as_ref().filter(|_| until.is_some()),
+                participant.as_ref(),
                 until,
                 services,
                 profile,

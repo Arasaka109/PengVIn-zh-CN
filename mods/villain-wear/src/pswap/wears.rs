@@ -1547,6 +1547,14 @@ static EYE_LOOKS: Mutex<Vec<((u32, u32), u32, usize)>> = Mutex::new(Vec::new());
 static EYE_LOOK_SAID: AtomicU64 = AtomicU64::new(0);
 /// States of ours kept for made looks at most; the oldest is given back first.
 const EYE_LOOKS_MAX: usize = 6;
+/// The 16 bytes of made looks that went, for the next ones: the title may still have their address,
+/// so they are written again, as `put` does, and never freed. With those in `EYE_LOOKS`, there are
+/// never more than `EYE_LOOKS_MAX`.
+static SPARE_LOOKS: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+fn spare_looks() -> std::sync::MutexGuard<'static, Vec<usize>> {
+    SPARE_LOOKS.lock().unwrap_or_else(|e| e.into_inner())
+}
 
 /// Releases every composer state held in `EYE_LOOKS` and `LEADS[*].skin_state` under the title's composer lock
 /// (fault-guarded), zeros `dress_retry`, and clears per-session hook trackers before save-load teardown.
@@ -1555,6 +1563,7 @@ pub fn on_save_load() {
     let mut states: Vec<u32> = {
         let mut made = EYE_LOOKS.lock().unwrap_or_else(|e| e.into_inner());
         let out = made.iter().filter_map(|&(_, st, _)| (st != 0).then_some(st)).collect();
+        spare_looks().extend(made.iter().filter_map(|&(_, _, look)| (look != 0).then_some(look)));
         made.clear();
         out
     };
@@ -1692,7 +1701,17 @@ fn eye_look(lead: &Lead, asked: u64) -> Option<u64> {
         });
     });
     say(format_args!("eye colour: look {:#010x} filed {:#010x}: {} pieces, eye child put in: {}", key.0, key.1, pieces.len(), match out { Some(look) => format!("made {:02x?}", &look[..12]), None => "no look came of it".to_string() }));
-    let ptr = out.map(|look| Box::leak(Box::new(Align16(look))).0.as_ptr() as usize);
+    if let Some((_, _, look)) = evicted.filter(|e| e.2 != 0) {
+        spare_looks().push(look);
+    }
+    let ptr = out.map(|look| match spare_looks().pop() {
+        Some(spare) => {
+            // SAFETY: 16 bytes of ours, made below and never freed, written on the title's own thread.
+            unsafe { (spare as *mut [u8; 16]).write(look) };
+            spare
+        }
+        None => Box::leak(Box::new(Align16(look))).0.as_ptr() as usize,
+    });
     if let Ok(mut made) = EYE_LOOKS.try_lock() {
         // a failed make is not tried again for this look
         made.push((key, if ptr.is_some() { state_used } else { 0 }, ptr.unwrap_or(0)));

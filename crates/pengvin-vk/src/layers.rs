@@ -139,6 +139,7 @@ impl<K> Layer<K> {
 
     pub(crate) fn plane(&self) -> Option<Plane<'_>> {
         let i = self.current.as_ref()?;
+        i.image.note_use();
         Some(Plane {
             source: i.area.source,
             placement: Some(i.area.placement),

@@ -276,7 +276,7 @@ impl Moving {
             if let Err(why) = self.show_page(&page, || offset_of(asked)) {
                 // The title would go on with memory the card no longer sees.
                 tracing::error!(%why, page = page.index, "title memory: a moved page cannot be mapped again, stopping");
-                crate::sys::exit_now(1);
+                crate::sys::stop(&format!("title memory: a moved page cannot be mapped again: {why}"));
             }
         }
     }

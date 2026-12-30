@@ -1,7 +1,7 @@
 // `pengvin gui`. Rust fills the App global from the settings, the plan of a run and what is installed.
-import { GraphicsImpact, GraphicsPicture, GraphicsHelp, PreviewCard, ImpactButton, ImpactLabel } from "kit.slint";
+import { GraphicsImpact, GraphicsPicture, GraphicsHelp, PreviewCard, PreviewPanel, ImpactButton, ImpactLabel } from "kit.slint";
 export { GraphicsImpact, GraphicsPicture, GraphicsHelp }
-import { Ink, Motion, Modal, Theme, Tone, Locale, Pressable, Glyph, Action, Button, ActionKind, Card, Toggle, Select, ChoiceList, MenuCard, Slider, Pill, PillVariant, Icon, TextLink, MonoText, TextField, TextArea, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
+import { Ink, Motion, Modal, Theme, Tone, Locale, Pressable, Glyph, Action, Button, ActionKind, Card, Toggle, Select, ChoiceList, MenuCard, Buttons, ButtonCell, Notches, Pill, PillVariant, Icon, TextLink, MonoText, TextField, TextArea, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
 import { Optimizer, SetupChoice, GraphicsChange, TrialResult, OptimizerModal } from "optimizer.slint";
 export { Optimizer, SetupChoice, GraphicsChange, TrialResult }
 import { ModsPage, DropFolderModal, RemoveModsModal, Mods, ModEntry, RemovalChoice, ModSetting, ModSettingKind, StylePack, ModPack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
@@ -21,7 +21,7 @@ import { Privacy, PrivacyPage, Permission, Record, LocalFile, FieldRow, DataRow 
 import { Reports, ReportsPage, ReviewModal, DataModal, ReportItem, Note, TeamMessage, Cover, Offer } from "reports.slint";
 export { Privacy, Permission, Record, LocalFile, FieldRow, DataRow, Reports, ReportItem, Note, TeamMessage, Cover, Offer }
 export { Ink, Theme, Tone, Locale, RunStat, RunFact, RunScene, FrameBand }
-export { AskWindow } from "ask.slint";
+export { AskWindow, DriverConfirmWindow } from "ask.slint";
 export { ShaderWindow, ShaderTotals } from "shaders.slint";
 
 export enum Page { home, mods, profiles, settings, logs, setup, updates, benchmark, details, bindings, captures, experiments, privacy, reports, photos }
@@ -53,7 +53,9 @@ export enum CheckAction { none, choose-game, setup, settings, bindings, lanes, n
 export enum PreviewStage { none, nightly, card, kernel, firmware, setup, update, driver, keep, picked, ready }
 export enum StepState { done, needed, optional, skipped, running, failed }
 export enum Component { mesa, nouveau, fsr4, fsr-mfg, ray-regeneration, dlss, dlssg, xess, xefg, apex-nr, dlssnr }
-export enum SettingKind { toggle, choice, text, path, bindings, slider }
+export enum SettingKind { toggle, choice, text, path, bindings, slider, size, group }
+// How a choice is shown. `falling` has its least value last.
+export enum ChoiceStyle { list, buttons, rising, falling }
 
 export struct ProfileItem { name: string, colour: color, active: bool, overrides: int }
 // One of the things a check row sums up, shown when the row is opened.
@@ -61,7 +63,7 @@ export struct ProfileItem { name: string, colour: color, active: bool, overrides
 export struct CheckPart { title: string, detail: string, detail-value: string, mark: Mark }
 export struct CheckItem { title: string, detail: string, detail-value: string, mark: Mark, action: CheckAction, parts: [CheckPart], command: string }
 export struct StepItem { component: Component, title: string, state: StepState, meta: string, install-command: string, progress: float, rate: string, size: string, removable: bool, remove-failed: bool }
-export struct SettingItem { key: string, section: string, section-note: string, title: string, help: string, problem: string, kind: SettingKind, on: bool, number: float, low: float, high: float, step: float, text: string, placeholder: string, choices: [string], chosen: int, shown: string, open: bool, here: bool, resettable: bool, unavailable: bool, needs: string, needs-key: string, warn: bool }
+export struct SettingItem { key: string, section: string, section-note: string, title: string, help: string, problem: string, kind: SettingKind, style: ChoiceStyle, cells: [ButtonCell], inherited: int, on: bool, number: float, low: float, high: float, step: float, text: string, placeholder: string, choices: [string], chosen: int, shown: string, open: bool, here: bool, resettable: bool, unavailable: bool, needs: string, fix: string, depth: int, folds: int, holds: string, unfolded: bool, warn: bool, note: string, suggested: int, between: float, exact: string, range: string, unit: string }
 export struct Place { label: string, icon: string, shown: string, path: string }
 // A row of the export and import picker: a group's heading (`some` when only part of it is on), or one setting of an
 // open group.
@@ -109,6 +111,8 @@ export global App {
     changed page => { GraphicsHelp.dismiss(); }
     out property <int> main-tab: root.page == Page.experiments ? 0 : root.page == Page.mods ? 3 : root.page == Page.benchmark || root.page == Page.details ? 4 : root.page == Page.home || root.page == Page.photos ? 2 : 1;
     in property <Activity> activity;
+    // The title has the card to itself: nothing here is drawn over and over beside it.
+    out property <bool> title-running: root.activity == Activity.playing || root.activity == Activity.benchmarking;
     in property <bool> switching-profile;
     out property <bool> free: root.activity == Activity.idle && !Replay.busy && !root.switching-profile && !Mods.assets-busy && !Mods.build-busy && !root.cleaning;
     // What earlier builds and old run logs take on disk, as "18.1 GB"; "" when there is nothing to remove.
@@ -323,7 +327,7 @@ export global App {
     callback cancel-confirm();
     in property <[string]> groups;
     in property <string> group;
-    // What Settings shows: 0 a group of settings (or a search), 1 Appearance, 2 Import and export.
+    // What Settings shows: 0 a group of settings (or a search), 1 Import and export, 2 Controls.
     in-out property <int> settings-section;
     changed settings-section => { GraphicsHelp.dismiss(); }
     // Incremented on settings write error so SettingRow clears its flipped/pick state.
@@ -334,10 +338,16 @@ export global App {
     changed settings => { GraphicsHelp.dismiss(); }
     in property <string> settings-place;
     in property <bool> show-diagnostics;
+    // Whether a setting listed takes a typed value.
+    in property <bool> settings-typed;
     // The Settings search; while it holds a word, `settings` holds the matching rows of every group shown.
     in-out property <string> settings-query;
     // Whether the query holds a word, as Rust reads it: spaces alone are no search.
     in property <bool> settings-searching;
+    // The launcher's own look and language show here: on the PengVIn page, and in a search that means them.
+    in property <bool> appearance-shown;
+    // The open group changes the picture, so the page keeps a place for a preview.
+    in property <bool> settings-previewed;
     in property <[LogItem]> logs;
     in property <string> logs-folder;
     in property <bool> reading-history;
@@ -480,6 +490,8 @@ export global App {
     callback set-switch(string, bool);
     callback set-text(string, string);
     callback set-number(string, float);
+    // Any number a slider covers, as typed; false when it is none or outside the range.
+    callback set-exact(string, string) -> bool;
     callback choose(string, int);
     callback clear(string);
     in property <bool> group-reset;
@@ -545,8 +557,15 @@ export global App {
     callback set-language(int);
     callback set-snow(bool);
     callback set-christmas-splash(bool);
+    // What the launcher does while Play runs the title, by its place in the list.
+    in property <int> while-playing: 1;
+    callback set-while-playing(int);
     callback open-run-log();
     callback edit-setting(string);
+    // Makes the changes that a blocked setting waits for.
+    callback fix-setting(string);
+    // Shows or hides the rows under a setting that is off.
+    callback unfold-setting(string);
 }
 
 component PlayStat inherits VerticalLayout {
@@ -696,7 +715,7 @@ component QuickSettingsPicker inherits Pressable {
                     HorizontalLayout { padding-left: Ink.space-2; padding-top: Ink.space-1;
                         ImpactLabel { title: Locale.t("Output display"); key: "display.monitor"; colour: Ink.muted; text-size: Ink.caption-size; weight: Ink.medium; }
                         Rectangle { horizontal-stretch: 1; }
-                        QuickSettingsLink { label: Locale.t("Display"); activate => { root.leave(); App.edit-setting("display.monitor"); } }
+                        QuickSettingsLink { label: Locale.t("Graphics"); activate => { root.leave(); App.edit-setting("display.monitor"); } }
                     }
                     if App.monitors.length > 0: ChoiceList { model: App.monitors; current: App.monitor; icon: "monitor"; enabled: App.free; picked(i) => { App.select-monitor(i); } }
                 }
@@ -720,7 +739,7 @@ component QuickSettingsPicker inherits Pressable {
                     HorizontalLayout { padding-left: Ink.space-2; padding-top: 2px;
                         ImpactLabel { title: Locale.t("Console Hardware"); key: "title.console"; colour: Ink.muted; text-size: Ink.caption-size; weight: Ink.medium; }
                         Rectangle { horizontal-stretch: 1; }
-                        QuickSettingsLink { label: Locale.t("System"); activate => { root.leave(); App.edit-setting("title.console"); } }
+                        QuickSettingsLink { label: Locale.t("Performance"); activate => { root.leave(); App.edit-setting("title.console"); } }
                     }
                     Segmented {
                         label: Locale.t("Console Hardware");
@@ -734,7 +753,7 @@ component QuickSettingsPicker inherits Pressable {
                     }
                 }
                 Rectangle { height: 1px; background: Ink.line-soft; }
-                // 4. Graphics preset, the Graphics page's Preset
+                // 4. Graphics preset, the Performance page's Preset
                 VerticalLayout {
                     spacing: Ink.space-2; padding-bottom: 2px;
                     HorizontalLayout { padding-left: Ink.space-2; padding-top: 2px;
@@ -1043,11 +1062,12 @@ component ChristmasLights inherits Rectangle {
 // Snow over the Christmas theme: flakes of a few sizes fall at their own speeds and sway a little. Positions come from
 // the clock alone, so nothing is kept per flake.
 component Snow inherits Rectangle {
-    // Seconds since it began, from the frame clock, so the flakes move every frame the window draws.
-    property <duration> start;
+    // Seconds since it began. From the Christmas clock: each step draws the whole window again, so the screen's own
+    // rate would keep a processor core busy.
+    property <float> start;
     // It starts once the theme has faded in, every flake falling in from the top of the window.
-    init => { self.start = animation-tick(); }
-    property <float> t: (animation-tick() - self.start) / 1ms / 1000;
+    init => { self.start = Ink.clock; }
+    property <float> t: Ink.clock - self.start;
     // As many flakes for each patch of window at every size: one for about every 15,000 square pixels.
     property <int> count: min(220, round(self.width * self.height / 15000px / 1px));
     property <float> span: self.height / 1px + 24;
@@ -1549,7 +1569,7 @@ component PreviewNote inherits HorizontalLayout {
             : App.preview == PreviewStage.kernel ? Locale.t("Needs Linux 7.2, 7.3 or 7.4.")
             : App.preview == PreviewStage.firmware ? Locale.t("Your card needs newer firmware.")
             : App.preview == PreviewStage.update ? Locale.t("Needs a driver update.")
-            : App.preview == PreviewStage.keep ? Locale.t("NVIDIA’s driver comes back in 3 minutes.")
+            : App.preview == PreviewStage.keep ? Locale.t("Keep this driver, or your PC restarts with NVIDIA’s.")
             : App.preview == PreviewStage.picked ? Locale.t("A setting keeps you on NVIDIA’s own driver.")
             : App.preview == PreviewStage.ready && App.ready ? Locale.t("Expect crashes, broken graphics and low frame rates.")
             : Locale.t("Not ready to play.");
@@ -2058,6 +2078,110 @@ component SavedField inherits TextField {
     changed saved => { if !root.dirty { root.text = root.saved; } }
 }
 
+// The button a blocked setting offers: it makes the change the setting waits for.
+component FixButton inherits Pressable {
+    in property <string> label;
+    preferred-width: caption.preferred-width + Ink.space-3 * 2; height: 28px;
+    feedback: false; feedback-radius: 7px;
+    accessible-role: button; accessible-label: root.label;
+    Rectangle {
+        border-radius: 7px; background: root.pressed ? Ink.well : root.hovered ? Ink.control-hover : Ink.control;
+        border-width: 1px; border-color: Ink.line;
+        animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+    }
+    caption := Text { text: root.label; color: root.enabled ? Ink.text : Ink.disabled; font-size: Ink.caption-size; font-weight: Ink.medium; horizontal-alignment: center; vertical-alignment: center; }
+}
+
+// A size in memory or on disk: its number, and whether that counts MB or GB.
+component SizeField inherits HorizontalLayout {
+    in property <float> mib;
+    in property <string> label;
+    in property <bool> enabled: true;
+    callback picked(string);
+    property <bool> gb: root.mib >= 1024;
+    // A number typed just now takes the unit picked after it; one that was there before is converted.
+    property <bool> fresh;
+    spacing: Ink.space-2;
+    function save(text: string) {
+        if text.is-float() && text.to-float() >= 0 { root.picked(round(text.to-float() * (root.gb ? 1024 : 1)) + "M"); }
+        else { number.text = number.saved; }
+    }
+    number := SavedField {
+        saved: round((root.gb ? root.mib / 1024 : root.mib) * 100) / 100; label: root.label; enabled: root.enabled; input-type: InputType.decimal; horizontal-stretch: 1;
+        edited => { root.fresh = true; settle.restart(); }
+        committed(text) => { root.save(text); }
+    }
+    settle := Timer { interval: 8s; running: root.fresh; triggered => { root.fresh = false; } }
+    Segmented {
+        width: 112px; model: ["MB", "GB"]; current: root.gb ? 1 : 0; label: root.label; enabled: root.enabled;
+        picked(index) => {
+            root.gb = index == 1;
+            if root.fresh { root.fresh = false; number.submit(); }
+        }
+    }
+}
+
+// Shows and hides the rows set in under a setting.
+component FoldButton inherits Pressable {
+    in property <string> title;
+    in property <bool> open;
+    accessible-label: root.title;
+    preferred-width: 20px; height: 20px;
+    feedback: false; feedback-radius: 6px;
+    accessible-role: button; accessible-expandable: true; accessible-expanded: root.open;
+    Glyph {
+        x: (parent.width - self.width) / 2; y: (parent.height - self.height) / 2; width: 14px; height: 14px;
+        name: root.open ? "chevron-down" : "chevron-right"; colour: root.hovered ? Ink.text : Ink.muted;
+    }
+}
+
+// Any value between a slider's notches, typed next to it.
+component ValuePrompt inherits Rectangle {
+    in property <SettingItem> item;
+    property <length> at;
+    property <bool> refused;
+    public function open(at: length) { root.at = at; root.refused = false; menu.show(); Ink.popup-shown(); }
+    menu := PopupWindow {
+        close-policy: PopupClosePolicy.no-auto-close;
+        // Over the whole window: a click outside the card closes it.
+        x: -root.absolute-position.x; y: -root.absolute-position.y;
+        width: Ink.window-width; height: Ink.window-height;
+        forward-focus: dismiss;
+        dismiss := FocusScope {
+            focus-on-tab-navigation: false;
+            key-pressed(event) => { if event.text == Key.Escape { menu.close(); return accept; } reject }
+            function send() { if App.set-exact(root.item.key, number.text) { menu.close(); } else { root.refused = true; number.focus-all(); } }
+            TouchArea { clicked => { menu.close(); } }
+            MenuCard {
+                width: 236px; height: 96px;
+                property <length> left: root.absolute-position.x;
+                property <length> below: root.absolute-position.y + root.height + Ink.space-1;
+                x: round(clamp(self.left + root.at - self.width / 2, self.left, max(self.left, self.left + root.width - self.width)) / 1px) * 1px;
+                y: round((self.below + self.height + Ink.space-3 > Ink.window-height ? root.absolute-position.y - self.height - Ink.space-1 : self.below) / 1px) * 1px;
+                grow-x: self.left + root.at - self.x;
+                TouchArea {}
+                VerticalLayout {
+                    padding: Ink.space-3; spacing: Ink.space-2;
+                    HorizontalLayout {
+                        spacing: Ink.space-2;
+                        number := TextField {
+                            input-type: root.item.key == "display.output" || root.item.key == "input.light_bar_color" ? InputType.text : InputType.decimal;
+                            text: root.item.exact; label: root.item.title; error: root.refused; horizontal-stretch: 1;
+                            edited => { root.refused = false; }
+                            accepted => { dismiss.send(); }
+                        }
+                        if root.item.unit != "": Text { text: root.item.unit; color: Ink.muted; font-size: Ink.label-size; vertical-alignment: center; }
+                        Action { label: Locale.t("Apply"); activate => { dismiss.send(); } }
+                    }
+                    Text { text: root.item.range; color: root.refused ? Ink.warn-text : Ink.muted; font-size: Ink.caption-size; }
+                }
+                // The field takes the focus once the card is there.
+                Timer { interval: 1ms; running: true; triggered => { self.running = false; number.focus-all(); } }
+            }
+        }
+    }
+}
+
 // One setting: title with its layer, one help line, and the control in the fixed right-hand column. The row grows
 // for a custom value or a wide path field.
 component SettingRow inherits Rectangle {
@@ -2082,21 +2206,54 @@ component SettingRow inherits Rectangle {
     property <bool> resettable: root.item.resettable || root.flipped || root.pick >= 0;
     property <bool> wide: root.item.kind == SettingKind.path || root.item.kind == SettingKind.bindings;
     property <bool> editable: App.free && !root.item.unavailable;
-    property <length> control-width: root.item.needs != "" ? Ink.control-column-width + 100px : root.wide ? Ink.control-column-width + Ink.space-8 * 2 : Ink.control-column-width;
+    // Too narrow for both side by side: the control goes under the text. A switch stays at the right.
+    in property <bool> narrow;
+    // The row's width then, given rather than read: the layout would go round in circles.
+    in property <length> room;
+    property <bool> stacked: root.narrow && root.item.kind != SettingKind.toggle && root.item.kind != SettingKind.group;
+    property <length> indent: root.item.depth * Ink.space-6;
+    property <length> control-width: root.stacked ? root.room - root.indent : root.item.style != ChoiceStyle.list ? Ink.control-column-width + 60px : root.wide ? Ink.control-column-width + Ink.space-8 * 2 : Ink.control-column-width;
+    // The room the control takes beside the text.
+    property <length> beside: root.item.kind == SettingKind.toggle ? 46px : root.item.kind == SettingKind.group ? 0px : root.control-width;
+    property <length> beside-text: root.stacked ? 0px : root.beside;
     // While the pointer or the keys are on the control, a preview shows the setting's value and follows its changes.
     property <bool> reached;
-    property <string> slid;
+    // The choice under the pointer, or -1.
+    property <int> over: -1;
     property <string> value: root.item.kind == SettingKind.toggle ? (root.on ? "On" : "Off")
-        : root.item.kind == SettingKind.slider ? root.slid
-        : root.pick >= 0 ? root.item.choices[root.pick] : root.item.chosen >= 0 ? root.item.choices[root.item.chosen] : root.item.shown;
+        : root.over >= 0 && root.over < root.item.choices.length ? root.item.choices[root.over]
+        : root.own;
+    // The choice that holds now. The one for the preset's value is named by that value, as when the pointer is on it.
+    property <int> held: root.pick >= 0 ? root.pick : root.item.chosen;
+    property <int> named: root.held == 0 && root.item.inherited >= 0 ? root.item.inherited : root.held;
+    property <string> own: root.item.kind == SettingKind.toggle ? (root.on ? "On" : "Off")
+        : root.named >= 0 && root.named < root.item.choices.length ? root.item.choices[root.named] : root.item.shown;
     property <bool> previewed: GraphicsHelp.preview-key != "" && GraphicsHelp.preview-key == root.item.key;
     property <length> middle: root.absolute-position.y + root.height / 2;
     property <length> reached-at;
-    function end-preview() { if root.previewed { GraphicsHelp.preview-key = ""; } }
+    function show-preview() {
+        GraphicsHelp.preview-title = root.item.title;
+        GraphicsHelp.preview-value = root.value;
+        GraphicsHelp.preview-own = root.own;
+        GraphicsHelp.preview-key = root.item.key;
+    }
+    // Beside a panel, the whole row counts: it shows what the row is about, picture or not.
+    property <bool> on-row: GraphicsHelp.panel && root.item.kind != SettingKind.group && (area.has-hover || root.reached);
+    changed on-row => { if self.on-row { GraphicsHelp.prepare(root.item.key); root.show-preview(); } }
+    changed own => { if root.previewed { GraphicsHelp.preview-own = self.own; } }
+    area := TouchArea {
+        // Anywhere on the row beside its control.
+        mouse-cursor: root.item.folds > 0 || App.settings-searching ? MouseCursor.pointer : MouseCursor.default;
+        clicked => {
+            if App.settings-searching { App.edit-setting(root.item.key); }
+            else if root.item.folds > 0 { App.unfold-setting(root.item.key); }
+        }
+    }
+    function end-preview() { if root.previewed && !GraphicsHelp.panel { GraphicsHelp.preview-key = ""; } }
     function preview-soon() {
-        if !root.reached || !GraphicsHelp.pictured(root.item.key) { reveal.running = false; }
+        if GraphicsHelp.panel || !root.reached || !GraphicsHelp.pictured(root.item.key) { reveal.running = false; }
         else if reveal.running { reveal.restart(); }
-        else { reveal.running = true; }
+        else { GraphicsHelp.prepare(root.item.key); reveal.running = true; }
     }
     changed reached => {
         root.end-preview();
@@ -2105,6 +2262,8 @@ component SettingRow inherits Rectangle {
     }
     changed value => { if root.previewed { GraphicsHelp.preview-value = self.value; } }
     changed middle => {
+        // A change can add or drop a line or a row above; the preview stays through that and ends when the page scrolls on.
+        if root.previewed && root.reached && abs(root.middle / 1px - root.reached-at / 1px) <= root.height / 1px { return; }
         root.end-preview();
         root.preview-soon();
     }
@@ -2114,39 +2273,66 @@ component SettingRow inherits Rectangle {
             self.running = false;
             // A scroll can carry a row away from under the pointer, and brings the one that the keys reach into view.
             if !root.reached || (!Ink.focus-visible && abs(root.middle / 1px - root.reached-at / 1px) > root.height / 2px) { return; }
-            GraphicsHelp.preview-title = root.item.title;
-            GraphicsHelp.preview-value = root.value;
-            GraphicsHelp.preview-x = root.absolute-position.x + root.width - (root.item.kind == SettingKind.toggle ? 44px : root.control-width);
+            GraphicsHelp.preview-x = root.absolute-position.x + root.width - root.beside;
             GraphicsHelp.preview-y = root.middle;
-            GraphicsHelp.preview-key = root.item.key;
+            root.show-preview();
         }
     }
     Rectangle {
-        x: -Ink.space-4; width: parent.width + Ink.space-4 * 2; border-radius: Ink.control-radius;
-        background: root.picked ? Ink.selected : transparent;
+        x: root.indent - Ink.space-4; width: parent.width - self.x + Ink.space-4; y: 1px; height: parent.height - 2px; border-radius: Ink.control-radius + 2px;
+        background: root.picked ? Ink.selected : area.has-hover || root.reached || (root.previewed && GraphicsHelp.panel) ? Ink.raised : transparent;
+        animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
     }
+    // Ties the rows set in under a setting to it.
+    for level in root.item.depth: Rectangle { x: Ink.space-1 + level * Ink.space-6; width: 2px; height: parent.height; background: Ink.line; }
     if root.divider: Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
+    // How tall the help line is, for the reason that takes its place while the row is blocked.
+    measure := Text {
+        visible: false; width: root.width - root.indent - root.beside-text - Ink.space-5 - 24px - Ink.space-2;
+        text: Locale.t(root.item.help); font-size: Ink.caption-size; wrap: word-wrap;
+    }
     // The text spans the row with room kept for the control, so a wrapped help line measures its height at the
     // width it really has; the control column sits over that room.
     HorizontalLayout {
       spacing: 0px;
       // The row's least height: the shared row height, or the control column's.
-      Rectangle { width: 0px; min-height: max(root.item.help != "" ? Ink.row-height-help : Ink.row-height, controls.preferred-height + Ink.space-3 * 2); }
+      Rectangle { width: 0px; min-height: root.stacked ? 0px : max(root.item.help != "" ? Ink.row-height-help : Ink.row-height, controls.preferred-height + Ink.space-3 * 2); }
       VerticalLayout {
-        padding-top: Ink.space-3; padding-bottom: Ink.space-3; padding-right: root.control-width + Ink.space-5 + 24px + Ink.space-2;
+        padding-top: Ink.space-3; padding-bottom: root.stacked ? controls.preferred-height + Ink.space-2 + Ink.space-3 : Ink.space-3;
+        padding-left: root.indent;
+        padding-right: root.beside-text + Ink.space-5 + 24px + Ink.space-2;
         alignment: center; spacing: 2px; horizontal-stretch: 1;
             HorizontalLayout {
                 spacing: Ink.space-2; alignment: start;
                 Text {
-                    text: Locale.t(root.item.title); color: root.item.unavailable ? Ink.disabled : Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; vertical-alignment: center; overflow: elide;
-                    Tooltip { text: @markdown("`\{root.item.key}`"); }
+                    text: Locale.t(root.item.title); color: root.item.unavailable ? Ink.disabled : Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; vertical-alignment: center; wrap: word-wrap;
+                    if App.show-diagnostics: Tooltip { text: @markdown("`\{root.item.key}`"); }
                 }
-                if root.impact.visual != "": ImpactButton {
+                if GraphicsHelp.pictured(root.item.key): VerticalLayout { alignment: center; Glyph { name: "eye"; colour: Ink.link; } }
+                if App.settings-searching: VerticalLayout { alignment: center;
+                    IconButton { icon: "arrow-right"; quiet: true; size: 20px; icon-size: 14px; colour: Ink.link;
+                        accessible-label: Locale.fill(Locale.t("Go to {setting}"), "setting", Locale.t(root.item.title));
+                        activate => { App.edit-setting(root.item.key); }
+                    }
+                }
+                if root.item.folds > 0: VerticalLayout { alignment: center;
+                    FoldButton { title: Locale.t(root.item.title); open: root.item.unfolded; activate => { App.unfold-setting(root.item.key); } }
+                }
+                if root.impact.visual != "" && !GraphicsHelp.panel: ImpactButton {
                     title: root.item.title; impact: root.impact; enabled: !Optimizer.opened;
                     row-bottom: root.absolute-position.y + root.height;
                 }
             }
-            if root.item.help != "": Text { text: Locale.t(root.item.help); color: root.item.warn || (root.item.unavailable && root.item.kind == SettingKind.bindings) ? Ink.warn-text : Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
+            // What has to change first, and the button that changes it, in the place of the help line and as tall.
+            if root.item.needs != "": HorizontalLayout { spacing: Ink.space-3; alignment: start; min-height: max(28px, measure.preferred-height);
+                Text { text: root.item.needs; color: Ink.warn-text; font-size: Ink.caption-size; wrap: word-wrap; vertical-alignment: center; }
+                if root.item.fix != "": VerticalLayout { alignment: center;
+                    FixButton { label: root.item.fix; enabled: App.free; accessible-label: self.label + ", " + Locale.t(root.item.title); activate => { App.fix-setting(root.item.key); } }
+                }
+            }
+            if root.item.help != "" && root.item.needs == "": Text { min-height: max(root.item.folds > 0 && !root.item.unfolded ? 0px : 28px, measure.preferred-height); text: Locale.t(root.item.help); color: root.item.warn || (root.item.unavailable && root.item.kind == SettingKind.bindings) ? Ink.warn-text : root.item.unavailable ? Ink.disabled : Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
+            if root.item.kind == SettingKind.group && root.item.unfolded && root.item.section-note != "": Text { text: Locale.t(root.item.section-note); color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
+            if root.item.folds > 0 && !root.item.unfolded: Text { text: root.item.holds; color: Ink.text; font-size: Ink.caption-size; wrap: word-wrap; }
             if root.item.problem != "": Text { text: Locale.t(root.item.problem); color: Ink.warn-text; font-size: Ink.caption-size; wrap: word-wrap; }
       }
     }
@@ -2155,14 +2341,14 @@ component SettingRow inherits Rectangle {
         icon: "undo"; quiet: true; size: 24px; colour: Ink.muted; enabled: App.free && root.resettable; accessible-label: Locale.t("Reset to default");
         opacity: root.resettable ? 1 : 0; visible: self.opacity > 0.01;
         animate opacity { duration: Motion.moderate; easing: Motion.ease-out; enabled: Ink.motion; }
-        x: root.width - (root.item.kind == SettingKind.toggle && root.item.needs == "" ? 44px : root.control-width) - Ink.space-2 - self.width;
-        y: (root.height - self.height) / 2;
+        x: root.stacked ? root.width - self.width : root.width - root.beside - Ink.space-2 - self.width;
+        y: root.stacked ? Ink.space-3 : (root.height - self.height) / 2;
         Tooltip { text: @markdown("\{Locale.t("Reset to default")}"); }
         activate => { root.custom = false; root.flipped = false; root.pick = -1; App.clear(root.item.key); }
     }
     controls := VerticalLayout {
             x: root.width - root.control-width; width: root.control-width;
-            height: self.preferred-height; y: (root.height - self.height) / 2;
+            height: self.preferred-height; y: root.stacked ? root.height - self.height - Ink.space-3 : (root.height - self.height) / 2;
             alignment: center; spacing: Ink.space-2;
             if root.item.kind == SettingKind.bindings: HorizontalLayout { spacing: Ink.space-2;
                 if root.item.chosen < 0 && !App.default-profile: VerticalLayout { alignment: center;
@@ -2172,18 +2358,46 @@ component SettingRow inherits Rectangle {
                 Action { label: Locale.t("Remap"); enabled: root.editable; activate => { App.edit-bindings(); } }
                 IconButton { icon: "folder"; enabled: App.free; accessible-label: Locale.t("Import key bindings"); activate => { App.choose-path(root.item.key); } }
             }
-            if root.item.kind == SettingKind.choice && root.item.needs == "": Select {
+            if root.item.kind == SettingKind.choice && root.item.style == ChoiceStyle.list: Select {
                 accessible-label: Locale.t(root.item.title); 
                 model: root.item.choices;
                 current-index: root.pick >= 0 ? root.pick : root.item.chosen;
                 display-value: root.pick >= 0 ? root.item.choices[root.pick] : root.item.shown;
-                enabled: root.editable;
-                preview-key: GraphicsHelp.pictured(root.item.key) ? root.item.key : ""; preview-title: root.item.title;
-                property <bool> on-it: self.hovered || (Ink.focus-visible && self.has-focus);
+                enabled: root.editable; stays: !root.item.open;
+                note: root.pick >= 0 ? "" : root.item.note; tag: "Suggested"; tagged: root.item.suggested;
+                // The panel beside the page shows the choice reached in the open list; without one, a card does.
+                preview-key: !GraphicsHelp.panel && GraphicsHelp.pictured(root.item.key) ? root.item.key : ""; preview-title: root.item.title;
+                property <bool> on-it: self.hovered || self.over >= 0 || (Ink.focus-visible && self.has-focus);
                 changed on-it => { root.reached = self.on-it; }
+                changed over => { root.over = GraphicsHelp.panel ? self.over : -1; }
                 picked(index) => {
                     root.custom = root.item.open && index == root.item.choices.length - 1;
                     if !root.custom { root.pick = index == root.item.chosen ? -1 : index; App.choose(root.item.key, index); }
+                }
+            }
+            if root.item.kind == SettingKind.choice && root.item.style == ChoiceStyle.buttons: Buttons {
+                label: root.item.title; model: root.item.choices; cells: root.item.cells; inherited: root.item.inherited; enabled: root.editable;
+                current: root.pick >= 0 ? root.pick : root.item.chosen;
+                changed over => { root.over = self.over; root.reached = self.over >= 0; }
+                asked(at) => { if root.item.range != "" && root.editable { ask-button.open(at); } }
+                ask-button := ValuePrompt { width: 100%; height: 100%; item: root.item; }
+                picked(index) => {
+                    root.custom = root.item.open && index == root.item.choices.length - 1;
+                    if !root.custom { root.pick = index == root.item.chosen ? -1 : index; App.choose(root.item.key, index); }
+                }
+            }
+            if (root.item.style == ChoiceStyle.rising || root.item.style == ChoiceStyle.falling): notches := Notches {
+                label: root.item.title; model: root.item.choices; other: root.item.shown; enabled: root.editable;
+                backwards: root.item.style == ChoiceStyle.falling; inherited: root.item.inherited; between: root.item.between;
+                asked(at) => { if root.item.range != "" && root.editable { ask.open(at); } }
+                ask := ValuePrompt { width: 100%; height: 100%; item: root.item; }
+                current: root.pick >= 0 ? root.pick : root.item.chosen;
+                property <bool> on-it: self.over >= 0 || (Ink.focus-visible && self.has-focus);
+                changed on-it => { root.reached = self.on-it; }
+                changed over => { root.over = self.over; }
+                picked(index) => {
+                    root.pick = index == root.item.chosen ? -1 : index;
+                    if root.item.kind == SettingKind.slider { App.set-number(root.item.key, root.item.low + index * root.item.step); } else { App.choose(root.item.key, index); }
                 }
             }
             if root.custom: HorizontalLayout { spacing: Ink.space-2;
@@ -2196,30 +2410,13 @@ component SettingRow inherits Rectangle {
                 Action { label: Locale.t("Apply"); enabled: root.editable; activate => { App.set-text(root.item.key, typed.text); root.custom = false; } }
                 IconButton { icon: "x"; quiet: true; accessible-label: Locale.t("Cancel"); activate => { root.custom = false; } }
             }
-            // What has to change first, by its name; it opens that setting.
-            if root.item.needs != "": HorizontalLayout { alignment: end; spacing: Ink.space-3;
-                VerticalLayout { alignment: center;
-                    Action { label: root.item.needs; icon: "arrow-right"; icon-after: true; target-height: 32px; font-size: Ink.label-size; horizontal-padding: Ink.space-3; enabled: App.free;
-                        activate => { App.edit-setting(root.item.needs-key); } }
-                }
-                if root.item.kind == SettingKind.toggle: VerticalLayout { alignment: center; Toggle { checked: root.on; label: root.item.title; enabled: false; } }
-            }
-            if root.item.kind == SettingKind.toggle && root.item.needs == "": HorizontalLayout { alignment: end; Toggle { checked: root.on; label: root.item.title; enabled: root.editable;
+            if root.item.kind == SettingKind.toggle: HorizontalLayout { alignment: end; Toggle { checked: root.on; label: root.item.title; enabled: root.editable;
                 property <bool> on-it: self.hovered || (Ink.focus-visible && self.has-focus);
                 changed on-it => { root.reached = self.on-it; }
                 toggled(on) => {
                 root.flipped = on != root.item.on; App.set-switch(root.item.key, on); } } }
-            if root.item.kind == SettingKind.slider && root.item.needs == "": Slider {
-                value: root.item.number; minimum: root.item.low; maximum: root.item.high; step: root.item.step;
-                label: root.item.title; enabled: root.editable;
-                property <bool> on-it: self.hovered || (Ink.focus-visible && self.has-focus);
-                changed on-it => { root.reached = self.on-it; }
-                property <string> at: self.shown;
-                init => { root.slid = self.at; }
-                changed at => { root.slid = self.at; }
-                committed(value) => { App.set-number(root.item.key, value); }
-            }
             if root.item.kind == SettingKind.text: SavedField { saved: root.item.text; placeholder: root.item.placeholder; label: root.item.title; enabled: root.editable; committed(value) => { App.set-text(root.item.key, value); } }
+            if root.item.kind == SettingKind.size: SizeField { mib: root.item.number; label: root.item.title; enabled: root.editable; picked(value) => { App.set-text(root.item.key, value); } }
             if root.item.kind == SettingKind.path: HorizontalLayout { spacing: Ink.space-2;
                 SavedField { saved: root.item.text; placeholder: root.item.placeholder; label: root.item.title; mono: true; enabled: root.editable; horizontal-stretch: 1; committed(value) => { App.set-text(root.item.key, value); } }
                 IconButton { icon: "folder"; enabled: root.editable; accessible-label: Locale.fill(Locale.t("Choose {setting}"), "setting", Locale.t(root.item.title)); activate => { App.choose-path(root.item.key); } } }
@@ -2364,6 +2561,50 @@ component ControlsDrawing inherits Rectangle {
     }
 }
 
+// The launcher's own look and language, a section of the PengVIn page. In a search, a click opens it there.
+component AppearanceSection inherits VerticalLayout {
+    SettingsHeading { text: (App.settings-searching ? "PengVIn · " : "") + Locale.t("Appearance"); first: !App.settings-searching || App.settings.length == 0; }
+    Rectangle {
+        TouchArea { enabled: App.settings-searching; mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default; clicked => { App.select-group("PengVIn"); } }
+        VerticalLayout { padding-left: Ink.space-5; padding-right: Ink.space-5;
+            Row { title: Locale.t("Language"); control-width: 340px; divider: false;
+                Select { accessible-label: Locale.t("Language"); model: App.languages; current-index: App.language-index; max-rows: 5; picked(index) => { App.set-language(index); } }
+            }
+            Row { title: Locale.t("Theme"); control-width: 340px; divider: false;
+                Segmented {
+                    label: Locale.t("Theme");
+                    model: [Locale.t("Original"), Locale.t("Light"), Locale.t("Dark"), Locale.t("Christmas")];
+                    current: Ink.theme == Theme.light ? 1 : Ink.theme == Theme.dark ? 2 : Ink.theme == Theme.christmas ? 3 : 0;
+                    picked(index) => { App.set-theme(index == 1 ? Theme.light : index == 2 ? Theme.dark : index == 3 ? Theme.christmas : Theme.original); }
+                }
+            }
+            if Ink.theme == Theme.christmas: Row { title: Locale.t("Falling snow"); divider: false;
+                HorizontalLayout { alignment: end; Toggle { checked: Ink.snow; label: Locale.t("Falling snow"); toggled(on) => { App.set-snow(on); } } }
+            }
+            if Ink.theme == Theme.christmas: Row { title: Locale.t("Christmas splash screen"); help: Locale.t("The title opens with the Christmas logo."); divider: false;
+                HorizontalLayout { alignment: end; Toggle { checked: Ink.christmas-splash; label: Locale.t("Christmas splash screen"); toggled(on) => { App.set-christmas-splash(on); } } }
+            }
+            Row { title: Locale.t("While playing"); control-width: 340px; divider: false;
+                Segmented {
+                    label: Locale.t("While playing");
+                    model: [Locale.t("Stay open"), Locale.t("Hide"), Locale.t("Hide, then quit")];
+                    current: App.while-playing;
+                    picked(index) => { App.set-while-playing(index); }
+                }
+            }
+            if App.has-install: Row { title: Locale.t("Application menu"); help: Locale.t("Start PengVIn from your desktop’s app list."); divider: false;
+                HorizontalLayout { alignment: end;
+                    Action {
+                        label: App.has-shortcut ? Locale.t("Remove shortcut") : Locale.t("Add shortcut");
+                        enabled: App.free;
+                        activate => { if App.has-shortcut { App.remove-shortcut(); } else { App.add-shortcut(); } }
+                    }
+                }
+            }
+        }
+    }
+}
+
 component SettingsPage inherits Rectangle {
     property <bool> show-error;
     property <bool> resetting;
@@ -2373,18 +2614,27 @@ component SettingsPage inherits Rectangle {
     // Rows past this width only spread the label and its control apart.
     property <length> widest: 920px;
     // Room past the widest rows, split to both sides so the column sits centred.
-    property <length> spare: max(0px, root.width - Ink.page-padding * 2 - root.widest);
+    property <length> spare: root.panel ? 0px : max(0px, root.width - Ink.page-padding * 2 - root.widest);
+    // The preview's place, right of the list. A window without the room shows it over the page instead.
+    property <bool> panel: root.settings && App.settings-previewed && root.width >= 880px;
+    changed panel => { GraphicsHelp.panel = self.panel; }
+    init => { GraphicsHelp.panel = self.panel; }
+    property <string> hint: App.settings-searching ? (App.settings.length > 0 || App.appearance-shown ? Locale.t("Click a result to open it in its place.") : "")
+        : App.settings-typed ? Locale.t("Right-click a slider to type your own value.") : "";
+    property <length> across: root.width - Ink.page-padding * 2;
+    property <length> list-width: root.panel ? round(clamp(root.across * 0.46, 400px, 860px) / 1px) * 1px : root.across;
     VerticalLayout {
         padding-left: Ink.page-padding + root.spare / 2; padding-right: Ink.page-padding; padding-top: Ink.space-6;
         spacing: Ink.space-5;
         HorizontalLayout {
-            height: Ink.control-height; spacing: Ink.space-3;
+            height: root.settings && root.hint != "" ? 54px : Ink.control-height; spacing: Ink.space-3;
             padding-right: root.spare / 2;
             VerticalLayout { alignment: center; horizontal-stretch: 1; spacing: 2px;
                 PageTitle {
-                    text: App.settings-section == 1 ? Locale.t("Appearance") : App.settings-section == 2 ? Locale.t("Import and export") : App.settings-section == 3 ? Locale.t("Controls")
+                    text: App.settings-section == 1 ? Locale.t("Import and export") : App.settings-section == 2 ? Locale.t("Controls")
                         : App.config-error != "" ? Locale.t("Configuration") : App.settings-searching ? Locale.t("Search results") : Locale.t(App.group);
                 }
+                if root.settings && root.hint != "": Caption { text: root.hint; }
             }
             if root.settings && App.group == "Graphics" && !App.settings-searching && !root.resetting: Action {
                 label: Locale.t("Find optimized settings (Alpha)"); kind: ActionKind.primary; enabled: App.free;
@@ -2399,37 +2649,7 @@ component SettingsPage inherits Rectangle {
                 VerticalLayout { alignment: center; Action { label: Locale.t("Reset"); kind: ActionKind.danger; enabled: App.free; activate => { root.resetting = false; App.reset-group(); } } }
             }
         }
-        if App.settings-section == 1: VerticalLayout { alignment: start; padding-right: root.spare / 2;
-            SettingsCard {
-                Row { title: Locale.t("Language"); control-width: 360px;
-                    Select { accessible-label: Locale.t("Language"); model: App.languages; current-index: App.language-index; max-rows: 5; picked(index) => { App.set-language(index); } }
-                }
-                Row { title: Locale.t("Theme"); control-width: 360px; divider: App.has-install || Ink.theme == Theme.christmas;
-                    Segmented {
-                        label: Locale.t("Theme");
-                        model: [Locale.t("Original"), Locale.t("Light"), Locale.t("Dark"), Locale.t("Christmas")];
-                        current: Ink.theme == Theme.light ? 1 : Ink.theme == Theme.dark ? 2 : Ink.theme == Theme.christmas ? 3 : 0;
-                        picked(index) => { App.set-theme(index == 1 ? Theme.light : index == 2 ? Theme.dark : index == 3 ? Theme.christmas : Theme.original); }
-                    }
-                }
-                if Ink.theme == Theme.christmas: Row { title: Locale.t("Falling snow");
-                    HorizontalLayout { alignment: end; Toggle { checked: Ink.snow; label: Locale.t("Falling snow"); toggled(on) => { App.set-snow(on); } } }
-                }
-                if Ink.theme == Theme.christmas: Row { title: Locale.t("Christmas splash screen"); help: Locale.t("The title opens with the Christmas logo."); divider: App.has-install;
-                    HorizontalLayout { alignment: end; Toggle { checked: Ink.christmas-splash; label: Locale.t("Christmas splash screen"); toggled(on) => { App.set-christmas-splash(on); } } }
-                }
-                if App.has-install: Row { title: Locale.t("Application menu"); help: Locale.t("Start PengVIn from your desktop’s app list."); divider: false;
-                    HorizontalLayout { alignment: end;
-                        Action {
-                            label: App.has-shortcut ? Locale.t("Remove shortcut") : Locale.t("Add shortcut");
-                            enabled: App.free;
-                            activate => { if App.has-shortcut { App.remove-shortcut(); } else { App.add-shortcut(); } }
-                        }
-                    }
-                }
-            }
-        }
-        if App.settings-section == 3: VerticalLayout { alignment: start; spacing: Ink.space-4; padding-right: root.spare / 2;
+        if App.settings-section == 2: VerticalLayout { alignment: start; spacing: Ink.space-4; padding-right: root.spare / 2;
             Segmented {
                 label: Locale.t("Device");
                 model: ["Xbox", "DualSense", "DualShock 4", "Switch Pro", "Steam Controller", Locale.t("Keyboard")];
@@ -2442,7 +2662,7 @@ component SettingsPage inherits Rectangle {
                 }
             }
         }
-        if App.settings-section == 2: VerticalLayout { alignment: start; padding-right: root.spare / 2;
+        if App.settings-section == 1: VerticalLayout { alignment: start; padding-right: root.spare / 2;
             SettingsCard {
                 Row { title: Locale.t("Share settings"); help: Locale.t("As text or a file.");
                     HorizontalLayout {
@@ -2478,36 +2698,46 @@ component SettingsPage inherits Rectangle {
         }
         // The scroll area runs out to the window edge, so its bar sits there, past the page margin.
         if root.settings: Rectangle { vertical-stretch: 1;
+        if root.panel && App.settings.length > 0 && (GraphicsHelp.preview-key != "" || App.settings[0].kind != SettingKind.group): PreviewPanel {
+            property <bool> reached: GraphicsHelp.preview-key != "";
+            // As large as the room beside the list and the page's height allow.
+            width: min(root.across - root.list-width - Ink.space-5, max(320px, (parent.height - 246px) * 16 / 9));
+            x: root.list-width + Ink.space-5; y: 0px;
+            key: self.reached ? GraphicsHelp.preview-key : App.settings[0].key;
+            title: self.reached ? GraphicsHelp.preview-title : App.settings[0].title;
+            value: self.reached ? GraphicsHelp.preview-value : App.settings[0].shown;
+            own: self.reached ? GraphicsHelp.preview-own : App.settings[0].shown;
+        }
         scroll := ScrollView {
-            x: 0px; y: 0px; width: parent.width + Ink.page-padding; height: parent.height;
-            content-width: self.visible-width;
+            x: 0px; y: 0px; width: root.panel ? root.list-width + Ink.space-4 : parent.width + Ink.page-padding; height: parent.height;
+            content-width: self.visible-width; horizontal-scrollbar-policy: ScrollBarPolicy.always-off;
             // Another section opens at its top, not at the last one's scroll position, unless a setting in it was asked for.
             property <string> group: App.group;
             changed group => { if App.focus-key == "" { self.viewport-y = 0; } }
             contents := VerticalLayout {
-                padding-bottom: Ink.page-padding; padding-right: max(Ink.page-padding, scroll.visible-width - root.widest);
+                padding-bottom: Ink.page-padding; padding-right: root.panel ? Ink.space-4 : max(Ink.page-padding, scroll.visible-width - root.widest);
                 spacing: 0px; alignment: start;
-                if App.settings.length == 0 && App.settings-searching: Caption {
+                if App.appearance-shown && !App.settings-searching: AppearanceSection { }
+                if App.settings.length == 0 && App.settings-searching && !App.appearance-shown: Caption {
                     text: App.show-diagnostics ? Locale.t("No setting matches the search.") : Locale.t("No setting matches the search. Dev options adds the Profiling and Dev groups.");
                     color: Ink.disabled;
                 }
                 for s[i] in App.settings: entry := VerticalLayout {
                     property <bool> first: i == 0 || s.section != App.settings[i - 1].section;
                     property <bool> last: i == App.settings.length - 1 || s.section != App.settings[i + 1].section;
-                    property <bool> steam: s.key == "game" && !App.settings-searching;
-                    property <bool> priority: s.key == "title.affinity" && App.priority-offered && !App.settings-searching;
+                    property <bool> steam: s.key == "game";
+                    property <bool> priority: s.key == "title.affinity" && App.priority-offered;
                     property <bool> more: entry.steam || entry.priority;
-                    if entry.first: SettingsHeading { text: Locale.t(s.section); note: Locale.t(s.section-note); first: i == 0; }
+                    if entry.first && s.kind == SettingKind.group && i > 0: Rectangle { height: App.settings[i - 1].depth == 0 && App.settings[i - 1].kind == SettingKind.group ? 0px : Ink.space-4; }
+                    if entry.first && s.kind != SettingKind.group: SettingsHeading { text: Locale.t(s.section); note: Locale.t(s.section-note); first: i == 0 && (App.settings-searching || !App.appearance-shown); }
                     Rectangle {
-                        background: Ink.raised;
-                        border-top-left-radius: entry.first ? Ink.card-radius : 0px; border-top-right-radius: self.border-top-left-radius;
-                        border-bottom-left-radius: entry.last && !entry.more ? Ink.card-radius : 0px; border-bottom-right-radius: self.border-bottom-left-radius;
                         HorizontalLayout { padding-left: Ink.space-5; padding-right: Ink.space-5;
                             row := SettingRow {
                                 item: s;
-                                divider: !entry.last || entry.more;
+                                divider: false;
                                 picked: s.key == App.focus-key;
                                 settings-reset: App.settings-reset;
+                                narrow: root.panel && root.list-width < 640px; room: root.list-width - Ink.space-5 * 2;
                                 // Its place in the scrolled content; the row a Profiles pencil opened scrolls into view once
                                 // the layout has placed it.
                                 property <length> at: self.absolute-position.y - contents.absolute-position.y;
@@ -2526,11 +2756,10 @@ component SettingsPage inherits Rectangle {
                         }
                     }
                     if entry.priority: Rectangle {
-                        background: Ink.raised;
                         border-bottom-left-radius: entry.last ? Ink.card-radius : 0px; border-bottom-right-radius: self.border-bottom-left-radius;
                         HorizontalLayout { padding-left: Ink.space-5; padding-right: Ink.space-5;
                             Row {
-                                title: Locale.t("CPU priority"); divider: !entry.last;
+                                title: Locale.t("CPU Priority"); divider: false;
                                 help: App.priority-other != "" ? (App.priority-pauses
                                         ? Locale.fill(Locale.t("Pauses {program} while you play."), "program", App.priority-other)
                                         : Locale.fill(Locale.t("Stays off while {program} runs."), "program", App.priority-other))
@@ -2548,11 +2777,10 @@ component SettingsPage inherits Rectangle {
                         }
                     }
                     if entry.steam: Rectangle {
-                        background: Ink.raised;
                         border-bottom-left-radius: entry.last ? Ink.card-radius : 0px; border-bottom-right-radius: self.border-bottom-left-radius;
                         HorizontalLayout { padding-left: Ink.space-5; padding-right: Ink.space-5;
                             Row {
-                                title: Locale.t("Add to Steam"); divider: !entry.last;
+                                title: Locale.t("Add to Steam"); divider: false;
                                 HorizontalLayout { spacing: Ink.space-2;
                                     launcher := Action { label: Locale.t("Launcher"); horizontal-stretch: 1; enabled: App.free && !App.adding-to-steam;
                                         // With more than one profile, it asks which one the shortcut opens to.
@@ -2596,6 +2824,7 @@ component SettingsPage inherits Rectangle {
                         }
                     }
                 }
+                if App.appearance-shown && App.settings-searching: AppearanceSection { }
             }
         }
         }
@@ -2639,13 +2868,13 @@ component SettingsNav inherits Rectangle {
     property <length> gap: Ink.space-5;
     property <bool> settings: App.page == Page.settings;
     property <int> game: root.settings && App.settings-section == 0 && !App.settings-searching && App.config-error == "" ? App.group-index : -1;
-    property <int> own: App.page == Page.profiles ? 0 : root.settings && App.settings-section == 1 ? 1 : root.settings && App.settings-section == 2 ? 2
-        : App.page == Page.updates ? 3 : App.page == Page.logs || App.page == Page.captures ? 4 : App.page == Page.privacy ? 5 : root.settings && App.settings-section == 3 ? 6 : -1;
+    property <int> own: App.page == Page.profiles ? 0 : root.settings && App.settings-section == 1 ? 1
+        : App.page == Page.updates ? 2 : App.page == Page.logs || App.page == Page.captures ? 3 : App.page == Page.privacy ? 4 : root.settings && App.settings-section == 2 ? 5 : -1;
     // A configuration that does not load shows one entry in place of the groups.
     property <int> games: App.config-error != "" ? 1 : min(App.title-groups, App.groups.length);
     property <int> devs: App.config-error != "" ? 0 : App.groups.length - root.games;
     property <length> own-top: root.label + root.games * root.pitch + root.gap + root.label;
-    property <int> owns: App.controls-ready ? 7 : 6;
+    property <int> owns: App.controls-ready ? 6 : 5;
     property <length> dev-top: root.own-top + root.owns * root.pitch + root.gap + root.label;
     // The developer groups slide open under the switch's move down, and slide shut before they leave the list.
     property <bool> closing;
@@ -2687,9 +2916,8 @@ component SettingsNav inherits Rectangle {
     for g[i] in App.config-error == "" ? App.groups : []: NavItem {
         x: 0px; y: root.label + i * root.pitch; width: parent.width; visible: i < root.games;
         title: Locale.t(g); selected: i == root.game;
-        icon: g == "General" ? "sliders" : g == "Paths" ? "folder" : g == "Graphics" ? "layers" : g == "Quality of Life" ? "star" : g == "Advanced Graphics" ? "checklist" : g == "Custom Graphics" ? "pencil" : g == "Display" ? "monitor"
-            : g == "Input" ? "keyboard" : g == "Overlays" ? "gauge" : g == "System" ? "cpu" : g == "Discord" ? "discord"
-            : g == "Profiling" ? "activity" : g == "Dev" ? "terminal" : "box";
+        icon: g == "General" ? "sliders" : g == "Graphics" ? "image" : g == "Performance" ? "gauge" : g == "Quality of Life" ? "star" : g == "Custom Graphics" ? "pencil"
+            : g == "Camera & HUD" ? "eye" : g == "Controls" ? "gamepad" : g == "Profiling" ? "activity" : g == "Dev" ? "terminal" : "box";
         activate => { App.select-group(g); root.go(0); }
     }
     // Shows the Profiling and Dev groups.
@@ -2709,12 +2937,11 @@ component SettingsNav inherits Rectangle {
     }
     Text { x: Ink.space-3; y: root.own-top - root.label; height: root.label; text: "PengVIn"; color: Ink.disabled; font-size: Ink.caption-size; font-weight: Ink.semibold; vertical-alignment: center; }
     NavItem { x: 0px; y: root.own-top; width: parent.width; title: Locale.t("Profiles"); icon: "list"; selected: root.own == 0; activate => { Nav.go(Page.profiles); } }
-    NavItem { x: 0px; y: root.own-top + root.pitch; width: parent.width; title: Locale.t("Appearance"); icon: "contrast"; selected: root.own == 1; activate => { root.go(1); } }
-    NavItem { x: 0px; y: root.own-top + root.pitch * 2; width: parent.width; title: Locale.t("Import and export"); icon: "save"; selected: root.own == 2; activate => { root.go(2); } }
-    NavItem { x: 0px; y: root.own-top + root.pitch * 3; width: parent.width; title: Locale.t("Updates"); icon: "download"; dot: App.announce-update; selected: root.own == 3; activate => { Nav.go(Page.updates); } }
-    NavItem { x: 0px; y: root.own-top + root.pitch * 4; width: parent.width; title: Locale.t("Diagnostics"); icon: "activity"; selected: root.own == 4; activate => { Nav.go(Page.logs); } }
-    NavItem { x: 0px; y: root.own-top + root.pitch * 5; width: parent.width; title: Locale.t("Privacy"); icon: "shield"; selected: root.own == 5; activate => { Nav.go(Page.privacy); } }
-    if App.controls-ready: NavItem { x: 0px; y: root.own-top + root.pitch * 6; width: parent.width; title: Locale.t("Controls"); icon: "gamepad"; selected: root.own == 6; activate => { root.go(3); } }
+    NavItem { x: 0px; y: root.own-top + root.pitch; width: parent.width; title: Locale.t("Import and export"); icon: "save"; selected: root.own == 1; activate => { root.go(1); } }
+    NavItem { x: 0px; y: root.own-top + root.pitch * 2; width: parent.width; title: Locale.t("Updates"); icon: "download"; dot: App.announce-update; selected: root.own == 2; activate => { Nav.go(Page.updates); } }
+    NavItem { x: 0px; y: root.own-top + root.pitch * 3; width: parent.width; title: Locale.t("Diagnostics"); icon: "activity"; selected: root.own == 3; activate => { Nav.go(Page.logs); } }
+    NavItem { x: 0px; y: root.own-top + root.pitch * 4; width: parent.width; title: Locale.t("Privacy"); icon: "shield"; selected: root.own == 4; activate => { Nav.go(Page.privacy); } }
+    if App.controls-ready: NavItem { x: 0px; y: root.own-top + root.pitch * 5; width: parent.width; title: Locale.t("Controls"); icon: "gamepad"; selected: root.own == 5; activate => { root.go(2); } }
 }
 
 component StepRow inherits Rectangle {
@@ -3100,13 +3327,13 @@ component DriverSwitchModal inherits Modal {
             }
             Rectangle { height: 1px; background: Ink.line-soft; }
             BodyText { text: Locale.t("Your programs close and you are logged out."); }
-            if !App.driver-switch-back: BodyText { text: Locale.t("Log in again within 3 minutes to keep it until you restart. If the screen stays dark, wait: NVIDIA’s driver comes back by itself."); }
+            if !App.driver-switch-back: BodyText { text: Locale.t("Confirm the switch before and after you log in. If the screen stays dark, wait: your PC restarts with NVIDIA’s driver."); }
             if !App.driver-switch-back && App.driver-switch-slower != "": Card {
                 background: Ink.warn.transparentize(88%);
                 HorizontalLayout {
                     padding: Ink.space-4; spacing: Ink.space-3;
                     VerticalLayout { alignment: center; Glyph { width: 18px; height: 18px; name: "alert"; colour: Ink.warn; } }
-                    BodyText { text: Locale.fill(Locale.t("Your card may run much slower: its firmware is missing from {folder}."), "folder", App.driver-switch-slower); vertical-alignment: center; horizontal-stretch: 1; }
+                    BodyText { text: Locale.fill(Locale.t("Your card may run slower if PengVIn can’t get the missing firmware for {folder}."), "folder", App.driver-switch-slower); vertical-alignment: center; horizontal-stretch: 1; }
                 }
             }
             if !App.driver-switch-back && App.driver-switch-mode-warning != "": Card {
@@ -5334,8 +5561,8 @@ export component AppWindow inherits FramedWindow {
     }
     // The Christmas clock: smooth enough for snow while it falls, slower when only the lights glow.
     Timer {
-        interval: 50ms; running: Ink.festive > 0 && Ink.motion && !Ink.by-processor;
-        triggered => { Ink.clock += 0.05; }
+        interval: Ink.snow ? 33ms : 50ms; running: Ink.festive > 0 && Ink.motion && Ink.focused && !Ink.by-processor && !App.title-running;
+        triggered => { Ink.clock += self.interval / 1s; }
     }
     // A click on empty space leaves the field being typed in, as the field takes the focus back on its next click.
     TouchArea { pointer-event(e) => { if e.kind == PointerEventKind.down { blur.focus(); } } }
@@ -5465,7 +5692,7 @@ export component AppWindow inherits FramedWindow {
         y: Ink.header-height - 1px; width: parent.width; opacity: Ink.festive * header.opacity;
         centres: header.centres; chosen: header.chosen;
     }
-    if Ink.festive >= 1 && Ink.snow && Ink.motion && !Ink.by-processor: Snow { width: parent.width; height: parent.height; opacity: Ink.festive; }
+    if Ink.festive >= 1 && Ink.snow && Ink.motion && !Ink.by-processor && !App.title-running: Snow { width: parent.width; height: parent.height; opacity: Ink.festive; }
     if App.preview-open: PreviewModal {
         width: parent.width; height: parent.height;
         gone => { App.preview-open = false; }
@@ -5558,7 +5785,7 @@ export component AppWindow inherits FramedWindow {
         width: parent.width; height: parent.height;
     }
     if GraphicsHelp.active > 0 && Ink.active-popup == 0: ImpactCard {}
-    if GraphicsHelp.preview-key != "" && Ink.active-popup == 0: PreviewCard {
+    if GraphicsHelp.preview-key != "" && !GraphicsHelp.panel && Ink.active-popup == 0: PreviewCard {
         key: GraphicsHelp.preview-key; title: GraphicsHelp.preview-title; value: GraphicsHelp.preview-value;
         edge: GraphicsHelp.preview-x; middle: GraphicsHelp.preview-y;
     }

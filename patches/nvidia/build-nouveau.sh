@@ -5,16 +5,18 @@ src=$(realpath -e "${1:?linux source tree}")
 out=${2:?output .ko path}
 headers=$(realpath -e "${3:-/lib/modules/$(uname -r)/build}")
 here=$(realpath -e "$(dirname "$0")")
-patches=("$here"/nouveau{,-pages,-queue,-copies,-clocks,-l2,-beside,-page-switch,-page-waits,-page-order,-page-faults,-page-refs,-preempt,-card-memory,-ram-in-l2,-evict,-own-room,-flush,-finished,-zcull,-ring,-falcon-dma,-explicit-flips,-window-lut,-cursor-address,-lost-events,-dma-mask,-fault-waits,-umem-hash,-wake,-leaks,-laptop-power}.patch)
+patches=("$here"/nouveau{,-pages,-queue,-copies,-clocks,-l2,-beside,-page-switch,-page-waits,-page-order,-page-faults,-page-refs,-preempt,-card-memory,-ram-in-l2,-evict,-own-room,-flush,-finished,-zcull,-ring,-falcon-dma,-explicit-flips,-window-lut,-cursor-address,-lost-events,-dma-mask,-fault-waits,-umem-hash,-wake,-leaks,-laptop-power,-dp-edid,-dp-dsc,-dp-dual,-dp-link-status,-dp-hdr,-dp-vrr,-dp-stale-infoframes,-dp-rtx50}.patch)
 # The launcher reads this from the running module, to tell whether it is made of the same patches as its own. Only what
 # changes the module counts, so a change to this script asks nobody to build it again.
 version=$(sha256sum "$here/nouveau.sed" "${patches[@]}" | cut -c-64 | LC_ALL=C sort | sha256sum | cut -c-64)${5:+-$5}
 case ${5:-} in
-    ad103-hdmi)
-        printf '%s\n' 'Experimental HDMI support. Hardware testing was limited to one RTX 4070 Ti SUPER and Philips UHDTV.' \
+    hdmi-frl|ad103-hdmi)
+        printf '%s\n' 'Experimental HDMI for Ampere, Ada and Blackwell with GSP 570.144. Blackwell needs hardware validation.' \
             'Use a separate module and boot entry. Keep the standard Nouveau build available.' >&2
         patches+=("$here/ad103-hdmi.patch")
+        version+=-$(sha256sum <"$here/ad103-hdmi.patch" | cut -c-64)
         ;;
+    window-lut) ;; # The standard build now includes nouveau-window-lut.patch (#950).
     gb206-r580)
         patches+=("$here/gb206-r580.patch")
         version+=-$(sha256sum <"$here/gb206-r580.patch" | cut -c-64)
@@ -42,6 +44,10 @@ grep -qF 'ratioF = div64_u64(ratioF, 8 * minRate * outp->dp.lt.nr);' "$work/$mod
 }
 grep -q 'dma_fence_wait(done_fence, false)' "$work/$module/nouveau_sched.c" || {
     echo 'nouveau_sched.c has no wait for a synchronous bind that a signal cannot cut short' >&2
+    exit 1
+}
+grep -q '^static int nouveau_atomic = -1;' "$work/$module/nouveau_drm.c" || {
+    echo 'nouveau_drm.c does not have the option for atomic commits where it is expected' >&2
     exit 1
 }
 echo "MODULE_VERSION(\"$version\");" >>"$work/$module/nouveau_drm.c"

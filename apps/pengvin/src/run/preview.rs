@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use pengvin_core::mesa::Driver as MesaDriver;
 use pengvin_gpu::vk::cuda::Architecture;
 
-use super::driver::{Driver, Gpu};
+use super::driver::{Driver, Gpu, kernel_driver};
 use super::nouveau;
 use crate::settings::{Family, Settings};
 use crate::setup::firmware::Firmware;
@@ -46,9 +46,14 @@ pub fn stage(settings: &Settings, driver: &Driver, gpus: &[Gpu], stable: bool) -
     if settings.driver.picked() {
         return Some(if driver.is_proprietary_nvidia(settings) { Stage::Picked } else { Stage::Ready });
     }
-    let card = driver.selected_gpu(settings, gpus).and_then(Gpu::device_id).and_then(Architecture::of_device);
+    let gpu = driver.selected_gpu(settings, gpus);
+    let card = gpu.and_then(Gpu::device_id).and_then(Architecture::of_device);
     if !matches!(card, Some(Architecture::Turing | Architecture::Ampere | Architecture::Ada | Architecture::Blackwell)) {
         return Some(Stage::Card);
+    }
+    // Whatever the module: one to test is of other patches, and may run where this build has none.
+    if gpu.and_then(kernel_driver).as_deref() == Some("nouveau") && nouveau::pending() {
+        return Some(Stage::Keep);
     }
     if !supported() {
         return Some(Stage::Kernel);
@@ -63,11 +68,7 @@ pub fn stage(settings: &Settings, driver: &Driver, gpus: &[Gpu], stable: bool) -
     if !built || !module.current() {
         return Some(if built && module.outdated() { Stage::Update } else { Stage::Setup });
     }
-    Some(match nouveau::current() {
-        true if nouveau::pending() => Stage::Keep,
-        true => Stage::Ready,
-        false => Stage::Switch,
-    })
+    Some(if nouveau::current() { Stage::Ready } else { Stage::Switch })
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

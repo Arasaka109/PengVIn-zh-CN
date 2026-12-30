@@ -10,6 +10,8 @@ use pengvin_loader::title_read;
 
 use super::title::{self, Code, Fault, Title};
 
+pub(crate) mod native;
+
 const STORE: usize = 0xAB4_2E88;
 const STORE_VTABLE: usize = 0x61C_F7C0;
 const CREATE_TEXTURE: usize = 0x34_BEB0;
@@ -368,6 +370,9 @@ struct Rect([f32; 4]);
 
 /// The title asks for the picture of `key` to draw at `place`: one of ours comes from the store.
 unsafe extern "win64" fn asset(context: usize, data: usize, key: u64, place: usize) -> usize {
+    if native::issued(key) {
+        return native::asset(context, data, key, place).unwrap_or(0);
+    }
     if let Some((hash, ..)) = ours(key)
         && let Some(found) = lookup(context, data, key, hash, place)
     {
@@ -405,9 +410,14 @@ fn lookup(context: usize, data: usize, key: u64, hash: u32, place: usize) -> Opt
 /// Whether the picture a reference names is ready: one of ours always is.
 unsafe extern "win64" fn ready(reference: usize) -> u8 {
     if reference != 0
-        && title::read::<u64>(reference as u64 + 8).is_some_and(|key| ours(key).is_some())
+        && let Some(key) = title::read::<u64>(reference as u64 + 8)
     {
-        return 1;
+        if native::issued(key) {
+            return u8::from(native::size(key).is_some());
+        }
+        if ours(key).is_some() {
+            return 1;
+        }
     }
     // SAFETY: as in `asset`.
     let original: extern "win64" fn(usize) -> u8 =
@@ -417,8 +427,13 @@ unsafe extern "win64" fn ready(reference: usize) -> u8 {
 
 /// The natural size of the picture of `key`.
 unsafe extern "win64" fn size(out: *mut f32, key: u64) {
+    let dimensions = if native::issued(key) {
+        Some(native::size(key).unwrap_or_default())
+    } else {
+        ours(key).map(|(_, width, height)| (width, height))
+    };
     if !out.is_null()
-        && let Some((_, width, height)) = ours(key)
+        && let Some((width, height)) = dimensions
     {
         // SAFETY: the title's two floats.
         unsafe {

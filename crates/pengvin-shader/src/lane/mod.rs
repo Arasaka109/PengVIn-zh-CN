@@ -99,6 +99,7 @@ impl Refused {
 enum Stop {
     Refused(Refused),
     Torn(HashSet<usize>, Refused),
+    Far(HashSet<usize>, Refused),
     Own(mem::Own),
 }
 
@@ -219,20 +220,47 @@ fn raise_as(code: &[u8], opts: &ShaderOptions, names: Names, plain: bool) -> Res
     let roots = crate::spirv::roots::chosen(code, opts).map_err(|e| Refused(e.to_string()))?;
     let mut together = HashSet::default();
     let mut own = mem::Own::default();
+    let mut far = Far::Unseen;
     loop {
-        match woven(code, opts, &insts, &roots, &together, &own, names, plain) {
+        let why = match woven(code, opts, &insts, &roots, &together, &own, names, plain, far) {
             Ok(made) => return Ok(made),
-            Err(Stop::Refused(why)) => return Err(why),
-            Err(Stop::Own(more)) => own.extend(more),
+            Err(Stop::Refused(why)) => why,
+            Err(Stop::Own(more)) => {
+                own.extend(more);
+                continue;
+            }
             Err(Stop::Torn(ways, why)) => {
                 let known = together.len();
                 together.extend(ways);
-                if together.len() == known {
-                    return Err(why);
+                if together.len() != known {
+                    continue;
                 }
+                why
             }
+            Err(Stop::Far(ways, why)) => {
+                far = Far::Kept;
+                let known = together.len();
+                together.extend(ways);
+                if together.len() != known {
+                    continue;
+                }
+                why
+            }
+        };
+        if far != Far::Kept {
+            return Err(why);
         }
+        // Kept whole it cannot be written: then the program comes out as if nobody had looked.
+        (together, own, far) = (HashSet::default(), mem::Own::default(), Far::Left);
     }
+}
+
+/// What became of the branches under which lanes ask for a value of a lane that is not there.
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Far {
+    Unseen,
+    Kept,
+    Left,
 }
 
 fn woven(
@@ -244,6 +272,7 @@ fn woven(
     own: &mem::Own,
     names: Names,
     plain: bool,
+    far: Far,
 ) -> Result<Raised, Stop> {
     let mut lane = build::Lane::new(opts, roots, code);
     lane.f.by_slot = !module(opts) && !opts.target.image_handles;
@@ -308,6 +337,9 @@ fn woven(
     let mut f = std::mem::take(&mut lane.f);
     lone::read_when_off(&mut f, &lane.guarded);
     f = if geometry { mesh::settle(f, opts)? } else { pass::clean(f) };
+    if far != Far::Left && !lane.reaching.is_empty() && meet::reaches_out(&f) {
+        return Err(Stop::Far(lane.reaching, Refused("a value of a lane that is not there".into())));
+    }
     if let Some(which) = opts.order {
         if quads.is_some() || !opts.target.joins_groups() {
             return Err(Refused("an order the card's driver cannot split".into()).into());

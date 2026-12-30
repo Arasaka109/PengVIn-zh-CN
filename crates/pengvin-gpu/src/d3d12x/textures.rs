@@ -2632,7 +2632,7 @@ fn retire_released(frame: u64) {
 const SEND_AT_BYTES: u64 = 256 << 20;
 
 fn retire_unmapped_released(ids: &[u64]) -> u64 {
-    static NAMED: Mutex<Vec<(Vec<u64>, u64, Box<dyn std::any::Any + Send>)>> = Mutex::new(Vec::new());
+    static NAMED: Mutex<Vec<(Vec<u64>, u64, u64, Box<dyn std::any::Any + Send>)>> = Mutex::new(Vec::new());
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     for chunk in ids.chunks(64) {
         let mut store = write_store();
@@ -2641,8 +2641,8 @@ fn retire_unmapped_released(ids: &[u64]) -> u64 {
             let bytes = e.held();
             let images = images_of(&e.vk_image, &e.twin, &e.stencil_twin);
             let images = images.into_iter().map(super::slot_map::image_id).collect();
-            if let Some((parts, _)) = store.take_out(id, &|| "the title released it and unmapped its memory".into()) {
-                named.push((images, bytes, Box::new(parts)));
+            if let Some((parts, born)) = store.take_out(id, &|| "the title released it and unmapped its memory".into()) {
+                named.push((images, bytes, born, Box::new(parts)));
             }
         }
     }
@@ -2652,9 +2652,10 @@ fn retire_unmapped_released(ids: &[u64]) -> u64 {
     let left = super::slot_map::zero_slots(named.iter().flat_map(|(images, ..)| images).copied().collect());
     let settled = sync::settled();
     let mut gone = 0;
-    for (_, bytes, parts) in named.extract_if(.., |(images, ..)| !images.iter().any(|id| left.contains(id))) {
+    for (_, bytes, born, parts) in named.extract_if(.., |(images, ..)| !images.iter().any(|id| left.contains(id))) {
         gone += bytes;
-        sync::retire_since(parts, settled);
+        // the title sends some lists it recorded once in every frame, which keeps `settled` at the first of them
+        sync::retire_since(parts, settled.max(born));
     }
     UNMAPPED_NAMED.store(!named.is_empty(), std::sync::atomic::Ordering::Relaxed);
     gone
@@ -5549,10 +5550,10 @@ type LetGo = (Mutex<Vec<ReleaseJob>>, pengvin_probe::Condvar);
 
 fn let_go() -> &'static LetGo {
     static QUEUE: OnceLock<LetGo> = OnceLock::new();
-    static THREAD: OnceLock<()> = OnceLock::new();
+    static THREAD: crate::host_thread::Helper = crate::host_thread::Helper::new();
     let queue = QUEUE.get_or_init(|| (Mutex::new(Vec::new()), pengvin_probe::Condvar::new()));
-    THREAD.get_or_init(|| {
-        let spawned = pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "image levels", 0, move || {
+    THREAD.ensure("no thread to let image levels go: images keep the levels the title hides", || {
+        pengvin_linux::thread::spawn(pengvin_linux::thread::Class::Io, "image levels", 0, move || {
             crate::topology::pin_background_worker();
             let (lock, bell) = queue;
             loop {
@@ -5566,10 +5567,8 @@ fn let_go() -> &'static LetGo {
                     job.finish();
                 }
             }
-        });
-        if let Err(why) = spawned {
-            tracing::warn!(%why, "no thread to let image levels go: images keep the levels the title hides");
-        }
+        })
+        .map(drop)
     });
     queue
 }

@@ -177,11 +177,27 @@ impl<H: Serialize> Spec<H> {
             }
             note = Some("Missing vkBasalt effects will be skipped.");
         }
+        // Without its launcher, a preparation would run on unseen and keep the saved shaders from the next start.
+        let launcher = (self.command == "step").then(std::process::id);
         unsafe {
             command.pre_exec(move || {
                 for fd in &inherited {
                     if libc::fcntl(*fd, libc::F_SETFD, 0) < 0 {
                         return Err(std::io::Error::last_os_error());
+                    }
+                }
+                if let Some(launcher) = launcher {
+                    // Until the new program runs, the launcher's own handler would swallow the signal.
+                    libc::signal(libc::SIGTERM, libc::SIG_DFL);
+                    let mut term: libc::sigset_t = std::mem::zeroed();
+                    libc::sigemptyset(&mut term);
+                    libc::sigaddset(&mut term, libc::SIGTERM);
+                    libc::sigprocmask(libc::SIG_UNBLOCK, &term, std::ptr::null_mut());
+                    if libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM) != 0 {
+                        return Err(std::io::Error::last_os_error());
+                    }
+                    if libc::getppid() as u32 != launcher {
+                        libc::_exit(1);
                     }
                 }
                 Ok(())
