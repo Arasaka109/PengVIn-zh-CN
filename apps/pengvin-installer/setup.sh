@@ -2,9 +2,9 @@ set -euo pipefail
 
 mode=$1
 channel=$(awk -F '"' '/^channel = / {print $2}' <<<"$3")
-rad_home=${RAD_HOME:-$HOME/.radicle}
+dist_bin=${4:-}
 cargo_home=${CARGO_HOME:-$HOME/.cargo}
-PATH=$rad_home/bin:$cargo_home/bin:$PATH
+PATH=$cargo_home/bin:$PATH
 data=${XDG_DATA_HOME:-}
 [[ $data == /* ]] || data=$HOME/.local/share
 data=$data/PengVIn
@@ -47,7 +47,6 @@ machine() {
   if [[ ! -x $data/current/pengvin ]] && ((free < 6 * 1024 * 1024)); then
     fail 'Free at least 6 GiB on the drive where PengVIn will be built.'
   fi
-  if [[ -e $rad_home/keys/radicle.pub ]]; then report existing; fi
   printf 'Linux x86-64 with AVX2\n%s\n' "${PRETTY_NAME:-Linux}"
   if [[ -n $gpu ]]; then printf '%s graphics\n' "$gpu"; fi
 }
@@ -112,7 +111,7 @@ packages() {
   else
     report packages 'Already installed'
   fi
-  for tool in cc c++ make git curl tar xz sha256sum flock timeout setsid openssl glslangValidator; do
+  for tool in cc c++ make git curl tar xz sha256sum flock timeout setsid glslangValidator; do
     command -v "$tool" >/dev/null || fail 'Install {tool} and try again.' "$tool"
   done
 }
@@ -139,41 +138,6 @@ rust() {
   fi
 }
 
-radicle() {
-  report radicle
-  if ! command -v radicle-node >/dev/null || ! command -v git-remote-rad >/dev/null ||
-    ! rad sync --help 2>/dev/null | grep -- '--signed-refs-feature-level' >/dev/null ||
-    [[ $box == true && ! -x $rad_home/bin/rad ]]; then
-    get radicle.tar.xz https://files.radicle.dev/releases/1.10.3/radicle-x86_64-unknown-linux-musl.tar.xz 3d78e3ffc17f9e6eca7fcd3acc439f2252060532eb457cf17f2747fed4cc6751
-    tar -xJf radicle.tar.xz --strip-components=1 'radicle-1.10.3-x86_64-unknown-linux-musl/bin' || fail 'Could not unpack Radicle.'
-    mkdir -p "$rad_home/bin"
-    for tool in radicle-node git-remote-rad rad; do
-      install -m755 "bin/$tool" "$rad_home/bin/.$tool.new"
-      mv -fT "$rad_home/bin/.$tool.new" "$rad_home/bin/$tool"
-    done
-    hash -r
-  fi
-  if ! rad self --home >/dev/null 2>&1; then
-    [[ ! -e $rad_home/keys/radicle && ! -e $rad_home/keys/radicle.pub ]] || fail 'Run rad auth to unlock your existing identity, then try again.'
-    local alias
-    alias=penguin-$(od -An -N6 -tx1 /dev/urandom | tr -d ' ')
-    printf '\n' | rad auth --alias "$alias" --stdin >/dev/null || fail 'Could not create a Radicle identity.'
-  fi
-  local answer=0
-  timeout 12 rad node status --only nid >/dev/null 2>&1 || answer=$?
-  # install.sh does without a node that is busy (124) or does not start.
-  if ((answer != 0 && answer != 124)); then
-    local said
-    # The node outlives a switch of the graphics driver. If it inherits one of the driver's fences, the kernel crashes when it ends.
-    said=$(
-      for file in /proc/"$BASHPID"/fd/*; do file=${file##*/}; ((file < 3)) || exec {file}>&-; done
-      exec setsid --wait timeout 45 rad node start </dev/null 2>/dev/null
-    ) || said=
-    # It also succeeds when a node runs already, but names the process only of one it started.
-    [[ $said != *'Node started'*'Process ID'* || ! ${said#*Process ID} =~ [0-9]+ ]] || own_node=${BASH_REMATCH[0]}
-  fi
-}
-
 if [[ -r /etc/os-release ]]; then . /etc/os-release; fi
 box=false
 machine
@@ -185,19 +149,10 @@ mkdir -p "$data/staging"
 exec 8>>"$data/installer.lock"
 flock -n 8 || fail 'Another installation is running.'
 work=$(mktemp -d "$data/staging/setup.XXXXXXXX")
-own_node=
-finish() {
-  # Left alone, the node can keep a whole processor thread busy beside the title. The player's own is never stopped.
-  if [[ -n $own_node && $(cat "/proc/$own_node/comm" 2>/dev/null) == radicle-node ]]; then
-    timeout -k 3 15 rad node stop </dev/null >/dev/null 2>&1 || :
-  fi
-  rm -rf -- "$work"
-}
-trap finish EXIT
+trap 'rm -rf -- "$work"' EXIT
 cd "$work"
 packages
 rust
-radicle
 report sync
-bash -c "$2" install.sh --update --progress --installer
+bash -c "$2" install.sh --update --progress --installer ${dist_bin:+--dist-bin="$dist_bin"}
 printf 'PengVIn is ready.\n'

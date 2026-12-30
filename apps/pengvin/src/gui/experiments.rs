@@ -1966,7 +1966,7 @@ impl App {
         let mut state = self.state.borrow_mut();
         if !state.experiments_version_mismatch
             || !state.preferences.auto_update()
-            || !matches!(state.preferences.update_source().host, crate::install::Host::Radicle)
+            || !matches!(state.preferences.update_source().host, crate::install::Host::BitTorrent)
             || state.activity != super::Activity::Idle
             || state.notices.check == super::Check::Checking
             || state.experiments_mismatch_checked_at.is_some_and(|at| at.elapsed() < RECHECK)

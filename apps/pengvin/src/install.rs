@@ -471,12 +471,14 @@ pub enum Channel {
     Unstable,
 }
 
-/// Where updates come from: Radicle, or another git host. Only Radicle's are signed.
+/// Where updates come from: signed BitTorrent releases, or another git host. Only BitTorrent's are signed.
+/// Serializes as `"radicle"` so rolling back to an older launcher build keeps reading `gui.json`.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Host {
     #[default]
-    Radicle,
+    #[serde(rename = "radicle", alias = "bittorrent")]
+    BitTorrent,
     GitHub,
     GitLab,
     Custom,
@@ -507,7 +509,7 @@ impl UpdateSource {
     fn args(&self) -> Result<Vec<String>, Failure> {
         let address = self.address.trim();
         let address = match self.host {
-            Host::Radicle => return Ok(Vec::new()),
+            Host::BitTorrent => return Ok(Vec::new()),
             _ if address.is_empty() => return Err(Failure::Requirement("Add the update address first".into())),
             _ => address,
         };
@@ -528,6 +530,12 @@ fn installer(mode: &str, channel: Channel, source: &UpdateSource) -> Result<Comm
     command.args(["-c", include_str!("../../../install.sh"), "install.sh", mode]);
     if channel == Channel::Unstable {
         command.arg("--unstable");
+    }
+    if source.host == Host::BitTorrent
+        && let Ok(exe) = std::env::current_exe()
+        && let Some(exe) = exe.to_str()
+    {
+        command.arg(format!("--dist-bin={exe}"));
     }
     command.args(source.args()?);
     Ok(command)
@@ -580,7 +588,7 @@ fn parse_history(text: &str, current: &str) -> Result<Releases, Failure> {
     let (newest, history) = text.split_once('\n').unwrap_or((text, ""));
     let newest = newest.trim_end_matches('\r');
     if !is_commit(newest) {
-        return Err(Failure::Fetch("Invalid signed release ID".into()));
+        return Err(Failure::Fetch("Invalid release ID".into()));
     }
     let mut offer = (current != short(newest)).then(|| Offer {
         commit: short(newest).to_owned(),
@@ -632,7 +640,7 @@ pub fn available(channel: Channel, source: &UpdateSource, refresh: bool) -> Resu
 }
 
 /// Asks the network for releases while the player does other things, until `ended`. `timeout` passes a stop on to
-/// everything the check started but Radicle's node, and the kernel stops it when the launcher closes.
+/// everything the check started, and the kernel stops it when the launcher closes.
 pub fn available_quietly(channel: Channel, source: &UpdateSource, ended: impl Fn() -> bool + Sync) -> Result<Releases, Failure> {
     let current = installed().ok_or_else(|| Failure::Source("No installed build found".into()))?;
     let check = installer("--check", channel, source)?;
@@ -705,7 +713,7 @@ pub fn update(
 ) -> Result<Updated, Failure> {
     not_by_nix()?;
     let previous = installed();
-    reporter.note(if source.host == Host::Radicle { "update: syncing with Radicle" } else { "update: fetching from the chosen update host" });
+    reporter.note("update: checking for updates");
     let mut command = installer("--update", channel, source)?;
     if let Some(commit) = restore {
         command.arg(format!("--restore={commit}"));
@@ -725,7 +733,7 @@ pub fn update(
         return Err(match status.code() {
             Some(12) => Failure::Requirement("Missing update requirements".into()),
             Some(14) => Failure::Locked("Another update is running".into()),
-            Some(20) => Failure::Fetch("Could not fetch a verified release".into()),
+            Some(20) => Failure::Fetch("Could not download the update".into()),
             Some(30) => Failure::Source("Could not update the source checkout".into()),
             Some(40) => Failure::Build("Could not install the release".into()),
             _ => Failure::Tool(format!("update: {status}")),

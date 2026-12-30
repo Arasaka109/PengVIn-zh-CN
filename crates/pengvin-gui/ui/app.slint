@@ -296,6 +296,7 @@ export global App {
     in property <string> update-message;
     in property <bool> notify-updates;
     in property <bool> auto-update;
+    in property <bool> seed-releases;
     in property <bool> unstable-updates;
     in property <string> update-offer;
     in property <string> update-notes;
@@ -312,8 +313,6 @@ export global App {
     }
     in property <string> update-error;
     in property <string> check-error;
-    // The command such an error tells the player to run, to offer it for copying; empty when it names none.
-    pure callback advised-command(string) -> string;
     in property <bool> checking;
     in property <bool> up-to-date;
     in property <bool> updates-unasked;
@@ -473,8 +472,9 @@ export global App {
     callback restart();
     callback set-update-notice(bool);
     callback set-auto-update(bool);
+    callback set-seed-releases(bool);
     callback set-unstable-updates(bool);
-    // Where updates come from: host Radicle, GitHub, GitLab or custom; fetch with git, gh or a command.
+    // Where updates come from: BitTorrent (signed), GitHub, GitLab or custom; fetch with git, gh or a command.
     in property <int> update-host;
     in property <string> update-address;
     in property <int> update-fetch;
@@ -3952,7 +3952,6 @@ component UpdatesPage inherits ScrollView {
     property <bool> show-log: root.has-log && !root.hide-log;
     property <string> error: App.update-error != "" ? App.update-error : App.check-error;
     property <bool> failed: root.error != "";
-    property <string> advised: root.failed ? App.advised-command(root.error) : "";
     property <int> selected: -1;
     property <bool> restoring: root.history && root.selected >= 0 && root.selected < App.previous-builds.length;
     changed history => { if !root.history { root.selected = -1; } }
@@ -3990,6 +3989,26 @@ component UpdatesPage inherits ScrollView {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
         spacing: root.has-notes && root.height < 920px ? Ink.space-4 : Ink.space-5;
         PageHeader { title: Locale.t("Updates");
+            if App.has-install && App.update-host == 0: Rectangle {
+                width: seed-row.preferred-width;
+                seed-row := HorizontalLayout {
+                    spacing: Ink.space-3;
+                    TouchArea {
+                        width: seed-label.preferred-width;
+                        enabled: seed.enabled; mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default;
+                        clicked => { seed.activate(); }
+                        seed-label := Text {
+                            text: Locale.t("Help seed PengVIn"); color: seed.enabled ? Ink.text : Ink.muted;
+                            font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center;
+                        }
+                    }
+                    VerticalLayout { alignment: center;
+                        seed := Toggle { label: seed-label.text; checked: App.seed-releases; enabled: !root.busy;
+                            toggled(value) => { App.set-seed-releases(value); } }
+                    }
+                }
+                Tooltip { text: @markdown("\{Locale.t("Others can download PengVIn from your PC while the launcher is open.")}"); }
+            }
         }
         Card {
             vertical-stretch: 0;
@@ -4037,7 +4056,6 @@ component UpdatesPage inherits ScrollView {
                         }
                     }
                 }
-                if root.advised != "": VerticalLayout { padding-left: Ink.space-8 + Ink.space-4; InstallCommand { command: root.advised; } }
                 if root.has-notes: HorizontalLayout {
                     padding-left: Ink.space-8 + Ink.space-4;
                     spacing: Ink.space-5;
@@ -4085,10 +4103,10 @@ component UpdatesPage inherits ScrollView {
                     }
                 }
                 Row { title: Locale.t("Update source"); control-width: 200px;
-                    help: App.update-host == 0 ? Locale.t("Only change this if you know what you’re doing.") : Locale.t("Updates from here aren’t signed. Only use this if you know what you’re doing.");
+                    help: App.update-host == 0 ? Locale.t("Other players can see your IP address during downloads and uploads.") : Locale.t("PengVIn can’t verify updates from this source.");
                     Select {
                         accessible-label: Locale.t("Update source"); 
-                        model: ["Radicle", "GitHub", "GitLab", Locale.t("Custom")]; current-index: App.update-host; enabled: App.free;
+                        model: [Locale.t("Default"), "GitHub", "GitLab", Locale.t("Custom")]; current-index: App.update-host; enabled: App.free;
                         picked(index) => { App.set-update-source(index, App.update-address, App.update-fetch, App.update-command); }
                     }
                 }
