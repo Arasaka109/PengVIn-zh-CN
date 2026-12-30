@@ -76,6 +76,7 @@ pub mod vehicle_pool;
 pub mod watchdog;
 pub mod water_order;
 pub mod weather;
+pub mod wheel_turn;
 pub mod world_clear_sync;
 pub mod x3d_fixes;
 

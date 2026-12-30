@@ -439,7 +439,7 @@ impl Client {
                 !offer.experiment.reserved(self.participant().as_deref())?,
                 "This experiment isn’t open to this PC."
             );
-            anyhow::bail!("experiment is no longer available");
+            anyhow::bail!("The server has no run of this experiment for this PC right now.");
         };
         if *cancel.borrow() {
             self.release(lease.id).await?;

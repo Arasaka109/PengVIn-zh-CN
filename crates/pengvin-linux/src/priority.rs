@@ -43,8 +43,9 @@ fn change(tid: u32, change: impl Fn(u8) -> u8) {
 fn publish(tid: u32) {
     let shared = SHARED.load(Ordering::Acquire);
     if !shared.is_null() {
-        // SAFETY: a published mapping holds one byte for each of `TIDS` and is never unmapped, and
-        // `KEPT` has the same length, so the index is inside both.
+        // SAFETY: a published mapping holds one byte for each of `TIDS` and its address is never
+        // unmapped, only replaced in one step by another of the same size, and `KEPT` has the same
+        // length, so the index is inside both.
         unsafe { &*shared.add(tid as usize) }.store(KEPT[tid as usize].load(Ordering::Acquire), Ordering::Release);
     }
 }
@@ -168,7 +169,20 @@ fn adopt(hints: &OwnedFd) -> Result<()> {
         return Err(Error::last_os_error());
     }
     let _moving = MOVING.lock().unwrap_or_else(|e| e.into_inner());
-    SHARED.store(shared.cast(), Ordering::Release);
+    let published = SHARED.load(Ordering::Acquire);
+    if published.is_null() {
+        SHARED.store(shared.cast(), Ordering::Release);
+    } else {
+        let flags = libc::MREMAP_MAYMOVE | libc::MREMAP_FIXED;
+        // SAFETY: both mappings are `TIDS` long and made here. The kernel replaces the published one
+        // under its own lock, so a store through `publish` lands in the old pages or the new ones.
+        if unsafe { libc::mremap(shared, TIDS, TIDS, flags, published.cast::<libc::c_void>()) } == libc::MAP_FAILED {
+            let error = Error::last_os_error();
+            // SAFETY: the new mapping, which nothing else has seen.
+            unsafe { libc::munmap(shared, TIDS) };
+            return Err(error);
+        }
+    }
     for tid in std::fs::read_dir("/proc/self/task")?.flatten().filter_map(|task| task.file_name().to_str()?.parse().ok()) {
         if (tid as usize) < TIDS {
             publish(tid);

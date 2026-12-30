@@ -69,8 +69,8 @@ msgid "Custom {preset}: some graphics settings differ from the preset."
 msgstr "{preset} personalizado: algunos ajustes gráficos difieren del preajuste."
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "{preset} preset, from the Graphics page."
-msgstr "Preajuste {preset}, de la página Gráficos."
+msgid "{preset} preset, from the Performance page."
+msgstr "Preajuste {preset}, de la página Rendimiento."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Profile {name}"
@@ -609,7 +609,7 @@ msgid "No setting matches the search. Dev options adds the Profiling and Dev gro
 msgstr "Ningún ajuste coincide con la búsqueda. Las opciones de desarrollo añaden los grupos Análisis y Desarrollo."
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "CPU priority"
+msgid "CPU Priority"
 msgstr "Prioridad de CPU"
 
 #: crates/pengvin-gui/ui/app.slint
@@ -871,6 +871,10 @@ msgstr "Se cierran tus programas y tu sesión."
 #: crates/pengvin-gui/ui/app.slint
 msgid "Log in again within 3 minutes to keep it until you restart. If the screen stays dark, wait: NVIDIA’s driver comes back by itself."
 msgstr "Vuelve a iniciar sesión antes de 3 minutos para conservarlo hasta que reinicies. Si la pantalla sigue negra, espera: el driver de NVIDIA vuelve solo."
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Your card may run slower if PengVIn can’t get the missing firmware for {folder}."
+msgstr "Tu tarjeta puede ir más lenta si PengVIn no consigue el firmware que falta en {folder}."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Switch and log out"
@@ -9065,8 +9069,16 @@ msgid "A switch is still waiting for you to log in."
 msgstr "Hay un cambio de driver que espera a que inicies sesión."
 
 #: apps/pengvin/src/run/nouveau.rs
-msgid "This PC has no login screen to come back to. Use “pengvin driver” from a console."
-msgstr "Este PC no tiene una pantalla de inicio de sesión a la que volver. Usa «pengvin driver» desde una consola."
+msgid "This PC has no login screen to come back to. Use “{command}” from a console."
+msgstr "Este PC no tiene una pantalla de inicio de sesión a la que volver. Usa «{command}» desde una consola."
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Preparing graphics firmware…"
+msgstr "Preparando el firmware de la tarjeta gráfica…"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "PengVIn couldn’t use the graphics firmware, so nothing changed."
+msgstr "PengVIn no pudo usar el firmware de la tarjeta gráfica, así que no se cambió nada."
 
 #: apps/pengvin/src/run/nouveau.rs
 msgid "This desktop didn’t ask for your password."
@@ -9893,16 +9905,16 @@ msgid "Ray-Traced Reflections"
 msgstr "Reflejos con trazado de rayos"
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray Tracing on Custom: reflections in glass, water and shiny surfaces."
-msgstr "Con trazado de rayos en Personalizado: reflejos en vidrio, agua y superficies brillantes."
+msgid "Reflections in glass, water and shiny surfaces."
+msgstr "Reflejos en vidrio, agua y superficies brillantes."
 
 #: apps/pengvin/src/settings.rs
 msgid "Ray-Traced Lighting"
 msgstr "Iluminación con trazado de rayos"
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray Tracing on Custom: global illumination, light bouncing off nearby surfaces."
-msgstr "Con trazado de rayos en Personalizado: luz que rebota en superficies cercanas."
+msgid "Global illumination, light bouncing off nearby surfaces."
+msgstr "Luz que rebota en superficies cercanas."
 
 #: apps/pengvin/src/settings.rs
 msgid "Full-Resolution Reflections"
@@ -9925,8 +9937,8 @@ msgid "Ray-Traced Shadows"
 msgstr "Sombras con trazado de rayos"
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray Tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."
-msgstr "Con trazado de rayos en Personalizado: sombras del sol y de las luces."
+msgid "The sun's and lights' ray-traced shadows, where the title casts them."
+msgstr "Sombras del sol y de las luces."
 
 #: apps/pengvin/src/settings.rs
 msgid "Sharp Sun Shadows"
@@ -10233,6 +10245,14 @@ msgid "Set to 0 to release the DualSense triggers."
 msgstr "Pon 0 para liberar los gatillos del DualSense."
 
 #: apps/pengvin/src/settings.rs
+msgid "Accelerator Resistance Point"
+msgstr "Punto de resistencia en el acelerador"
+
+#: apps/pengvin/src/settings.rs
+msgid "Adds a resistance point partway through R2 while driving."
+msgstr "Añade un punto de resistencia a mitad del R2 al conducir."
+
+#: apps/pengvin/src/settings.rs
 msgid "Rumble Strength"
 msgstr "Fuerza de la vibración"
 
@@ -10249,12 +10269,12 @@ msgid "Use PengVIn’s rumble strength for detailed grip feedback over USB or th
 msgstr "Usa la fuerza de vibración de PengVIn para una vibración detallada en las empuñaduras, por USB o con el Puck."
 
 #: apps/pengvin/src/settings.rs
-msgid "USB Haptics Strength"
-msgstr "Fuerza de la háptica por USB"
+msgid "DualSense Haptics Strength"
+msgstr "Fuerza de la háptica del DualSense"
 
 #: apps/pengvin/src/settings.rs
-msgid "How strongly a wired DualSense's haptics play."
-msgstr "Intensidad de la háptica del DualSense con cable."
+msgid "How strongly a DualSense's haptics play."
+msgstr "Intensidad de la háptica del DualSense."
 
 #: apps/pengvin/src/settings.rs
 msgid "Light Bar Color"

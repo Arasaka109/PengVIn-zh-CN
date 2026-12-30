@@ -261,7 +261,7 @@ pub(super) type Lookup = (PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr);
 pub(super) fn through_nvk((instance, device): Lookup, made: VkDevice, device_name: &str) -> Result<Lookup, String> {
     type Version = unsafe extern "system" fn(VkDevice) -> u32;
     if unsafe { load_device_fn::<Version>(device, made, c"vkGetNvkCudaVersionPENGVIN") }.is_none() {
-        return Err("it needs a newer NVK. Run pengvin setup mesa".into());
+        return Err(format!("it needs a newer NVK. Run `{} setup mesa`", pengvin_core::paths::program()));
     }
     let architecture = Architecture::of_nvk(device_name).ok_or_else(|| format!("{device_name} has no DLSS kernels"))?;
     DRIVER.get_or_init(|| Driver { instance, device, architecture });
@@ -323,7 +323,7 @@ fn compiled_for_this_card(fatbin: Fatbin<'_>) -> Option<Vec<u8>> {
         if folders.into_iter().flatten().any(|folder| has_compiled_kernels(folder, architecture)) {
             tracing::debug!(name, card = architecture.series(), "NVIDIA ships this DLSS kernel without code for the card");
         } else {
-            tracing::warn!(name, card = architecture.series(), "NVIDIA ships this DLSS kernel without code for the card. Run pengvin setup");
+            tracing::warn!(name, card = architecture.series(), "NVIDIA ships this DLSS kernel without code for the card. Run `{} setup`", pengvin_core::paths::program());
         }
     }
     found

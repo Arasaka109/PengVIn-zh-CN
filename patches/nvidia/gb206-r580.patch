@@ -1,7 +1,8 @@
 diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/device.h b/drivers/gpu/drm/nouveau/include/nvkm/core/device.h
+index 954a89d43bad..3a80893c51ad 100644
 --- a/drivers/gpu/drm/nouveau/include/nvkm/core/device.h
 +++ b/drivers/gpu/drm/nouveau/include/nvkm/core/device.h
-@@ -121,6 +121,13 @@
+@@ -121,6 +121,13 @@ struct nvkm_device_chip {
  
  struct nvkm_device *nvkm_device_find(u64 name);
  
@@ -16,7 +17,7 @@ diff --git a/drivers/gpu/drm/nouveau/include/nvkm/core/device.h b/drivers/gpu/dr
  #define nvkm_rd08(d,a) ioread8((d)->pri + (a))
  #define nvkm_rd16(d,a) ioread16_native((d)->pri + (a))
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/gb202.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/gb202.c
-index 51384c6..328c72d 100644
+index 51384c63148c..f60c05c3a733 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/gb202.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/gb202.c
 @@ -3,6 +3,7 @@
@@ -53,7 +54,7 @@ index 51384c6..328c72d 100644
 +NVKM_GSP_FIRMWARE_FMC(gb206, 580.196.11);
 +NVKM_GSP_FIRMWARE_FMC(gb207, 580.196.11);
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/ctrl.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/ctrl.c
-index 70b9ee9..f103fc6 100644
+index 70b9ee911c5e..9cc367cdce20 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/ctrl.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/ctrl.c
 @@ -24,20 +24,34 @@
@@ -121,10 +122,10 @@ index 70b9ee9..f103fc6 100644
  
  const struct nvkm_rm_api_ctrl
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c
-index 76d5846..e7c5e9b 100644
+index d2aa6f652d4c..1e17700180ff 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/fifo.c
-@@ -207,7 +207,8 @@ r535_chan_ramfc_write(struct nvkm_chan *chan, u64 offset, u64 length, u32 devm,
+@@ -354,7 +354,8 @@ r535_chan_ramfc_write(struct nvkm_chan *chan, u64 offset, u64 length, u32 devm,
  		}
  
  		ctrl = nvkm_gsp_rm_ctrl_get(&chan->rm.object,
@@ -135,10 +136,10 @@ index 76d5846..e7c5e9b 100644
  			return PTR_ERR(ctrl);
  
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gsp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gsp.c
-index 4473f7e..247ea79 100644
+index 71cfa0f574f9..d42e68877506 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gsp.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/gsp.c
-@@ -134,20 +134,32 @@ static int
+@@ -137,20 +137,32 @@ static int
  r535_gsp_intr_get_table(struct nvkm_gsp *gsp)
  {
  	NV2080_CTRL_INTERNAL_INTR_GET_KERNEL_TABLE_PARAMS *ctrl;
@@ -173,7 +174,7 @@ index 4473f7e..247ea79 100644
  	for (unsigned i = 0; i < ctrl->tableLen; i++) {
  		enum nvkm_subdev_type type;
  		int inst;
-@@ -157,8 +169,14 @@ r535_gsp_intr_get_table(struct nvkm_gsp *gsp)
+@@ -160,8 +172,14 @@ r535_gsp_intr_get_table(struct nvkm_gsp *gsp)
  			   ctrl->table[i].engineIdx, ctrl->table[i].pmcIntrMask,
  			   ctrl->table[i].vectorStall, ctrl->table[i].vectorNonStall);
  
@@ -190,7 +191,7 @@ index 4473f7e..247ea79 100644
  		if (WARN_ON(gsp->intr_nr == ARRAY_SIZE(gsp->intr))) {
  			ret = -ENOSPC;
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/vmm.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/vmm.c
-index 1ff42f1..6c70b57 100644
+index 1ff42f1a8486..5a179d8738b3 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/vmm.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r535/vmm.c
 @@ -52,7 +52,13 @@ r535_mmu_vaspace_del(struct nvkm_vmm *vmm)
@@ -217,7 +218,7 @@ index 1ff42f1..6c70b57 100644
  		return PTR_ERR(args);
  
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/ce.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/ce.c
-index 8dcdd8c..0f27950 100644
+index 8dcdd8c7c894..748ee0b6d20d 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/ce.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/ce.c
 @@ -38,23 +38,32 @@ r570_ce_split(struct nvkm_gsp *gsp, NV2080_CTRL_CE_UPDATE_PCE_LCE_MAPPINGS_V2_PA
@@ -256,10 +257,10 @@ index 8dcdd8c..0f27950 100644
  	lces = ctrl->supportedLceMask & ~0xfu;
  	if (!ctrl->numPces || !ctrl->numLces ||
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
-index 8a23837..5b130e7 100644
+index 90d1efaa0f1e..798162342340 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/disp.c
-@@ -157,20 +157,44 @@ r570_dp_set_indexed_link_rates(struct nvkm_outp *outp)
+@@ -160,20 +160,44 @@ r570_dp_set_indexed_link_rates(struct nvkm_outp *outp)
  	return nvkm_gsp_rm_ctrl_wr(&disp->rm.objcom, ctrl);
  }
  
@@ -306,7 +307,7 @@ index 8a23837..5b130e7 100644
  	if (ret) {
  		nvkm_gsp_rm_ctrl_done(&disp->rm.objcom, ctrl);
  		return ret;
-@@ -194,8 +218,9 @@ r570_dp_get_caps(struct nvkm_disp *disp, int *plink_bw, bool *pmst, bool *pwm)
+@@ -197,8 +221,9 @@ r570_dp_get_caps(struct nvkm_disp *disp, int *plink_bw, bool *pmst, bool *pwm)
  		break;
  	}
  
@@ -318,8 +319,19 @@ index 8a23837..5b130e7 100644
  	nvkm_gsp_rm_ctrl_done(&disp->rm.objcom, ctrl);
  	return 0;
  }
+@@ -624,6 +649,10 @@ r570_dp_get_dsc_caps(struct nvkm_outp *outp)
+ 	NV0073_CTRL_CMD_DP_GET_CAPS_PARAMS *ctrl;
+ 	int ret;
+ 
++	/* No DSC with firmware 580 yet: struct r580_dp_caps has it, but nobody has tried. */
++	if (nvkm_device_r580(disp->engine.subdev.device))
++		return 0;
++
+ 	ctrl = nvkm_gsp_rm_ctrl_get(&disp->rm.objcom,
+ 				    NV0073_CTRL_CMD_DP_GET_CAPS, sizeof(*ctrl));
+ 	if (IS_ERR(ctrl))
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gsp.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gsp.c
-index 46c47ea..358ed5d 100644
+index 46c47ea129b9..7223fe810dc2 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gsp.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/gsp.c
 @@ -83,6 +83,43 @@ r570_gsp_xlat_mc_engine_idx(u32 mc_engine_idx, enum nvkm_subdev_type *ptype, int
@@ -420,7 +432,7 @@ index 46c47ea..358ed5d 100644
  	return nvkm_gsp_rpc_wr(gsp, info, NVKM_GSP_RPC_REPLY_NOSEQ);
  }
 diff --git a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/perf.c b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/perf.c
-index 4cf2207..becd708 100644
+index 4cf220739da4..63dbff034871 100644
 --- a/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/perf.c
 +++ b/drivers/gpu/drm/nouveau/nvkm/subdev/gsp/rm/r570/perf.c
 @@ -34,10 +34,50 @@ r570_perf_layout = {

@@ -443,10 +443,10 @@ pengvin_core::section! {
         #[help = "Minimal turns off most ray-traced effects and can make rooms very dark."]
         pub ray_tracing: RayTracing = RayTracing::On,
         #[title = "Ray-Traced Reflections"]
-        #[help = "With Ray Tracing on Custom: reflections in glass, water and shiny surfaces."]
+        #[help = "Reflections in glass, water and shiny surfaces."]
         pub ray_traced_reflections: bool = true,
         #[title = "Ray-Traced Lighting"]
-        #[help = "With Ray Tracing on Custom: global illumination, light bouncing off nearby surfaces."]
+        #[help = "Global illumination, light bouncing off nearby surfaces."]
         pub ray_traced_lighting: bool = true,
         #[title = "Full-Resolution Reflections"]
         #[help = "Sharper reflections, at a lower frame rate."]
@@ -470,7 +470,7 @@ pengvin_core::section! {
         #[help = "Higher values make reflections in car paint softer and more rippled."]
         pub car_paint_strength: PaintStrength = PaintStrength::default(),
         #[title = "Ray-Traced Shadows"]
-        #[help = "With Ray Tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."]
+        #[help = "The sun's and lights' ray-traced shadows, where the title casts them."]
         pub ray_traced_shadows: bool = true,
         #[title = "Sharp Sun Shadows"]
         #[help = "Shows fine detail such as single leaves in sun shadows, at a lower frame rate."]
@@ -698,24 +698,129 @@ pengvin_core::bounded!(
     slider 0.0 ..= 1.0 by 0.05
 );
 
-menu_choice! {
-    /// `display.aspect_ratio`: the shape of the output resolutions the pause menu lists, in its rows' order.
-    #[derive(Deserialize)]
-    AspectRatio("display.aspect_ratio", rows) {
-        Auto: "auto" => "Match Monitor",
-        Wide: "16:9" => "16:9",
-        Sixteen: "16:10" => "16:10",
-        Ultrawide: "21:9" => "21:9",
-        SuperUltrawide: "32:9" => "32:9",
-        Square: "4:3" => "4:3",
-        Laptop: "3:2" => "3:2",
-    }
+/// `display.aspect_ratio`: the shape of the output resolutions the pause menu lists, in its rows' order.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AspectRatio {
+    Auto,
+    Wide,
+    Sixteen,
+    Ultrawide,
+    SuperUltrawide,
+    Square,
+    Laptop,
+    /// The player's own width and height, in hundredths. Only parsing makes one.
+    Custom(u16, u16),
 }
 
 impl AspectRatio {
-    /// The pause menu's row.
+    pub const KEY: &'static str = "display.aspect_ratio";
+    pub const ALL: [Self; 7] =
+        [Self::Auto, Self::Wide, Self::Sixteen, Self::Ultrawide, Self::SuperUltrawide, Self::Square, Self::Laptop];
+
+    /// Its place in the list. The player's own ratio is its own number, above every place.
     pub fn row(self) -> i32 {
-        self as i32
+        match self {
+            Self::Custom(width, height) => i32::from(width) << 16 | i32::from(height),
+            named => Self::ALL.iter().position(|ratio| *ratio == named).map_or(0, |at| at as i32),
+        }
+    }
+
+    pub fn at(row: i32) -> Self {
+        let named = Self::ALL.get(usize::try_from(row).unwrap_or(0)).copied();
+        named.unwrap_or(Self::Custom((row >> 16) as u16, row as u16))
+    }
+
+    /// Width over height, or None to follow the monitor.
+    pub fn value(self) -> Option<f32> {
+        let (width, height) = match self {
+            Self::Auto => return None,
+            Self::Wide => (16, 9),
+            Self::Sixteen => (16, 10),
+            Self::Ultrawide => (21, 9),
+            Self::SuperUltrawide => (32, 9),
+            Self::Square => (4, 3),
+            Self::Laptop => (3, 2),
+            Self::Custom(width, height) => (width, height.max(1)),
+        };
+        Some(f32::from(width) / f32::from(height))
+    }
+
+    /// The name the config holds, which is also what the menus show for all but the first.
+    pub fn label(self) -> String {
+        if self == Self::Auto { pengvin_core::config::en("Match Monitor").to_owned() } else { self.to_string() }
+    }
+}
+
+impl std::fmt::Display for AspectRatio {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Auto => "auto",
+            Self::Wide => "16:9",
+            Self::Sixteen => "16:10",
+            Self::Ultrawide => "21:9",
+            Self::SuperUltrawide => "32:9",
+            Self::Square => "4:3",
+            Self::Laptop => "3:2",
+            Self::Custom(width, height) => return write!(f, "{}:{}", f32::from(*width) / 100.0, f32::from(*height) / 100.0),
+        })
+    }
+}
+
+fn common_divisor(a: u64, b: u64) -> u64 {
+    if b == 0 { a } else { common_divisor(b, a % b) }
+}
+
+impl std::str::FromStr for AspectRatio {
+    type Err = String;
+
+    fn from_str(text: &str) -> Result<Self, String> {
+        if let Some(named) = Self::ALL.into_iter().find(|ratio| ratio.to_string() == text) {
+            return Ok(named);
+        }
+        let refused = || format!("{text:?} is not a ratio wider than 16:9 and up to 32:9, such as 24:10");
+        let (width, height) = text.split_once([':', 'x', '×', '/']).unwrap_or((text, "1"));
+        let part = |text: &str| text.trim().replace(',', ".").parse::<f64>().ok().filter(|part| (0.01..=100_000.0).contains(part));
+        let (width, height) = part(width).zip(part(height)).ok_or_else(refused)?;
+        let ratio = width / height;
+        let named = |ratio: f64| Self::ALL.into_iter().find(|named| named.value().is_some_and(|value| (f64::from(value) - ratio).abs() < 1e-3));
+        if let Some(named) = named(ratio) {
+            return Ok(named);
+        }
+        let allowed = |ratio: f64| pengvin_game::resolution::OWN_ASPECTS.contains(&ratio);
+        if !allowed(ratio) {
+            return Err(refused());
+        }
+        // 3440:1440 as 43:18: a monitor's size gives its exact shape in small numbers.
+        let shared = if width.fract() == 0.0 && height.fract() == 0.0 && width > 300.0 { common_divisor(width as u64, height as u64) as f64 } else { 1.0 };
+        let (width, height) = (width / shared, height / shared);
+        let (width, height) = if width <= 300.0 && height >= 1.0 { (width, height) } else { (ratio, 1.0) };
+        let hundredths = |part: f64| (part * 100.0).round();
+        let (mut width, mut height) = (hundredths(width), hundredths(height));
+        // Rounding both parts can move the ratio out of the range or onto a named one, and the saved one would load as something else.
+        let saved = (width / 100.0) / (height / 100.0);
+        if !allowed(saved) || named(saved).is_some() {
+            (width, height) = (hundredths(ratio), 100.0);
+        }
+        Ok(Self::Custom(width as u16, height as u16))
+    }
+}
+
+impl Serialize for AspectRatio {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        serializer.collect_str(self)
+    }
+}
+
+impl<'de> Deserialize<'de> for AspectRatio {
+    fn deserialize<D: Deserializer<'de>>(deserializer: D) -> Result<Self, D::Error> {
+        String::deserialize(deserializer)?.parse().map_err(serde::de::Error::custom)
+    }
+}
+
+impl pengvin_core::config::Setting for AspectRatio {
+    fn shape() -> pengvin_core::config::Shape {
+        let options = Self::ALL.iter().map(|ratio| pengvin_core::config::Choice::new(ratio, ratio.label())).collect();
+        pengvin_core::config::Shape::Choice { options, open: true }
     }
 }
 
@@ -918,6 +1023,22 @@ pengvin_core::section! {
         #[title = "DualSense Speaker"]
         #[help = "Play voices over USB or Bluetooth, with the main output as a fallback."]
         pub controller_speaker: bool = true,
+        #[title = "Bluetooth Speaker Gain (dB)"]
+        #[help = "USB keeps its usual volume."]
+        pub speaker_gain_db: pengvin_game::haptics::SpeakerGain = pengvin_game::haptics::SpeakerGain::default(),
+        #[help = "Play new dispatch calls through the controller speaker."]
+        pub police_radio: bool = true,
+        #[help = "Play nearby police chatter through the controller speaker."]
+        pub police_scanner: bool = true,
+        #[title = "Audio Haptics"]
+        #[help = "Turn off to use ordinary rumble on a DualSense."]
+        pub controller_haptics: bool = true,
+        #[title = "Mix Rumble with Audio Haptics"]
+        #[help = "Add the title’s rumble while DualSense haptics play."]
+        pub mix_rumble: bool = true,
+        #[title = "Bluetooth Haptics Gain (dB)"]
+        #[help = "Lower this to soften feedback without changing USB strength."]
+        pub haptics_gain_db: pengvin_game::haptics::HapticsGain = pengvin_game::haptics::HapticsGain::default(),
         #[title = "Speakers"]
         #[help = "Auto uses the default output’s speaker layout and falls back to stereo."]
         pub speakers: pengvin_hle::settings::Speakers = pengvin_hle::settings::Speakers::Auto,
@@ -997,14 +1118,17 @@ pengvin_core::section! {
         #[title = "Trigger Strength"]
         #[help = "Set to 0 to release the DualSense triggers."]
         pub trigger_strength: pengvin_game::pad_effects::TriggerStrength = pengvin_game::pad_effects::TriggerStrength::default(),
+        #[title = "Accelerator Resistance Point"]
+        #[help = "Adds a resistance point partway through R2 while driving."]
+        pub throttle_notch: bool = true,
         #[title = "Rumble Strength"]
         #[help = "Set to 0 to turn off rumble."]
         pub rumble_strength: pengvin_hle::settings::RumbleStrength = pengvin_hle::settings::RumbleStrength::default(),
         #[title = "Steam Controller HD Haptics"]
         #[help = "Use PengVIn’s rumble strength for detailed grip feedback over USB or the Puck."]
         pub steam_haptics: bool = true,
-        #[title = "USB Haptics Strength"]
-        #[help = "How strongly a wired DualSense's haptics play."]
+        #[title = "DualSense Haptics Strength"]
+        #[help = "How strongly a DualSense's haptics play."]
         pub haptics_strength: pengvin_game::haptics::HapticsStrength = pengvin_game::haptics::HapticsStrength::default(),
         #[title = "Light Bar Color"]
         #[help = "Follow the title or choose a fixed light bar color."]
@@ -1271,13 +1395,13 @@ pengvin_core::section! {
         #[help = "Save the last 60 seconds on exit. Shift+F3 captures another 30 seconds during play."]
         pub performance_history: bool = false,
         #[title = "Reserved RAM"]
-        #[help = "Memory reserved for other applications, e.g. 8G."]
+        #[help = "Memory reserved for other applications."]
         pub keep_free: Memory = Memory::from_mib(8192),
         #[title = "Reserved RAM While Compiling"]
-        #[help = "Memory reserved for other applications while shaders compile before the title starts, as for a benchmark or an experiment, e.g. 2G."]
+        #[help = "Memory reserved for other applications while shaders compile before the title starts, as for a benchmark or an experiment."]
         pub compile_keep_free: Memory = Memory::from_mib(2048),
         #[title = "Swap Limit"]
-        #[help = "Maximum swap usage, e.g. 2G."]
+        #[help = "Maximum swap usage."]
         pub swap_max: Memory = Memory::from_mib(2048),
     }
 }
@@ -1789,12 +1913,15 @@ pub struct Resolved {
 /// The title of the setting at `key`, as the launcher and the pause menu show it.
 pub fn title(key: &str) -> &'static str {
     static TITLES: std::sync::OnceLock<std::collections::HashMap<String, String>> = std::sync::OnceLock::new();
-    let titles = TITLES.get_or_init(|| {
-        let mut out = Vec::new();
-        Settings::default().entries("", &Origins::default(), &mut out);
-        out.into_iter().map(|entry| (entry.key, entry.title)).collect()
-    });
+    let titles = TITLES.get_or_init(|| defaults().into_iter().map(|entry| (entry.key, entry.title)).collect());
     titles.get(key).map_or("", String::as_str)
+}
+
+/// Every setting as it is without a config.
+pub fn defaults() -> Vec<Entry> {
+    let mut out = Vec::new();
+    Settings::default().entries("", &Origins::default(), &mut out);
+    out
 }
 
 impl Resolved {
@@ -3160,12 +3287,18 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     });
     pengvin_game::pad_effects::set_adaptive_triggers(s.input.adaptive_triggers);
     pengvin_game::pad_effects::set_trigger_strength(s.input.trigger_strength);
+    pengvin_game::pad_effects::set_throttle_notch(s.input.throttle_notch);
     pengvin_hle::modules::set_rumble_strength(s.input.rumble_strength);
     for (from, to) in s.input.buttons.pairs() {
         rico::pad::layout::set(from, to);
     }
     pengvin_linux::input::steam::grips::set_enabled(s.input.steam_haptics);
-    pengvin_game::haptics::set_haptics_strength(s.input.haptics_strength);
+    pengvin_game::haptics::set_actuators(pengvin_game::haptics::Actuators {
+        enabled: s.audio.controller_haptics,
+        mix: s.audio.mix_rumble,
+        strength: s.input.haptics_strength,
+        gain: s.audio.haptics_gain_db,
+    });
     pengvin_game::pad_effects::set_light_bar_color(s.input.light_bar_color);
     pengvin_game::pad_effects::set_light_bar_level(s.input.light_bar_level);
     pengvin_game::pad_effects::set_light_bar_brightness(s.input.light_bar_brightness);
@@ -3173,6 +3306,9 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
     pengvin_linux::input::icons::set(s.input.controller_icons.icons());
     rico::pad::layout::set_stick_drives(s.input.drive_with_stick);
     pengvin_game::haptics::set_audio_muted(s.audio.mute);
+    pengvin_game::haptics::set_speaker_gain_db(s.audio.speaker_gain_db);
+    pengvin_game::haptics::set_police_radio(s.audio.police_radio);
+    pengvin_game::haptics::set_police_scanner(s.audio.police_scanner);
     pengvin_game::haptics::set_controller_speaker(s.audio.controller_speaker);
     pengvin_gpu::console::set(s.title.console);
     crate::mips::set_texture_detail(s.display.texture_detail.drop());

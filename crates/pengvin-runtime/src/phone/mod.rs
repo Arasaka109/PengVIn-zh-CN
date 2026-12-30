@@ -20,7 +20,7 @@ mod layout;
 mod open;
 mod pages;
 mod penguins;
-mod picture;
+pub(crate) mod picture;
 mod places;
 mod screen;
 mod scroll;

@@ -45,9 +45,9 @@ extern "C" {
 #endif
 
 #define PENGVIN_MOD_ABI_VERSION 1u
-/* Newest minor ABI version this header describes (1.10); a mod names the one it needs as
+/* Newest minor ABI version this header describes (1.12); a mod names the one it needs as
  * `abi = "1.8"` in mod.toml, and a host refuses one newer than its own. */
-#define PENGVIN_MOD_ABI_MINOR 10u
+#define PENGVIN_MOD_ABI_MINOR 12u
 #define PENGVIN_MOD_ENTRY_SYMBOL "pengvin_mod_entry"
 
 /* Borrowed UTF-8 byte view (no trailing NUL required). */
@@ -1616,6 +1616,38 @@ typedef struct pengvin_line_api {
     uint32_t (*state)(uintptr_t ctx);
 } pengvin_line_api_t;
 
+/* --- ABI v1.11: mod-owned native image properties --- */
+typedef struct pengvin_native_textures_api {
+    uintptr_t ctx;
+    /* Create a 2D straight RGBA8 row-major image (1..=1024 each side, exact width*height*4
+       bytes). Called from mod tick after title graphics are ready. Returns a nonzero process-local
+       property key when accepted for asynchronous upload, or 0 when refused.
+       Limits are 64 keys and 16 MiB per mod, 256 keys and 64 MiB total. Creation
+       can also fail on unsupported titles or while old GPU images retire. */
+    uint64_t (*create)(uintptr_t ctx, uint32_t width, uint32_t height, const uint8_t *rgba, size_t len);
+    /* Replace pixels of the immutable-size image. Retry a busy upload on a later tick. */
+    bool (*update)(uintptr_t ctx, uint64_t key, const uint8_t *rgba, size_t len);
+    /* Release this mod's key on a tick. If the renderer is acquiring the picture,
+       returns false and leaves the key live for a later tick.
+       After a successful release, a widget that already holds the picture
+       can keep showing it until you assign another one.
+       Keys are never reused. Unreleased pictures live until process exit.
+       Shutdown callbacks cannot release pictures. */
+    bool (*release)(uintptr_t ctx, uint64_t key);
+} pengvin_native_textures_api_t;
+
+/* --- ABI v1.12: how many pictures went to the screen --- */
+
+/* Any thread. */
+typedef struct pengvin_presents_api {
+    uintptr_t ctx;
+    /* How many pictures were sent to the screen since launch: the title's own frames and those frame
+       generation makes. Frame Warp's repeats do not count. It only grows; the difference between two
+       reads is what was sent between them. The screen may skip a picture that a newer one replaces. 0
+       before the first. */
+    uint64_t (*sent)(uintptr_t ctx);
+} pengvin_presents_api_t;
+
 /* --- Root HostApi & ModCallbacks --- */
 
 typedef struct pengvin_host_api {
@@ -1678,6 +1710,10 @@ typedef struct pengvin_host_api {
     pengvin_calls_api_t calls;
     /* ABI v1.10 */
     pengvin_line_api_t line;
+    /* ABI v1.11 */
+    pengvin_native_textures_api_t native_textures;
+    /* ABI v1.12 */
+    pengvin_presents_api_t presents;
 } pengvin_host_api_t;
 
 typedef struct pengvin_mod_callbacks {
@@ -1764,7 +1800,9 @@ PENGVIN_STATIC_ASSERT(sizeof(pengvin_files_api_t) == 24, "pengvin_files_api_t si
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_call_t) == 64, "pengvin_call_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_calls_api_t) == 24, "pengvin_calls_api_t size mismatch");
 PENGVIN_STATIC_ASSERT(sizeof(pengvin_line_api_t) == 16, "pengvin_line_api_t size mismatch");
-PENGVIN_STATIC_ASSERT(sizeof(pengvin_host_api_t) == 1768, "pengvin_host_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_native_textures_api_t) == 32, "pengvin_native_textures_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_presents_api_t) == 16, "pengvin_presents_api_t size mismatch");
+PENGVIN_STATIC_ASSERT(sizeof(pengvin_host_api_t) == 1816, "pengvin_host_api_t size mismatch");
 #endif
 
 #ifdef __cplusplus

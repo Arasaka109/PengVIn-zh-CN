@@ -443,7 +443,9 @@ fn ensure_mirror_atlas(vk: &backend::VkBackend, st: &State, raw: &NativeImage) -
         sync::init_image(img.clone());
         *guard = Some(img);
     }
-    Ok(guard.as_ref().unwrap().clone())
+    let atlas = guard.as_ref().unwrap();
+    atlas.note_use();
+    Ok(atlas.clone())
 }
 
 fn handle_patch_cb(

@@ -984,17 +984,22 @@ impl Session {
             let mode = match quality {
                 Fsr4Preset::NativeAA => dlss::Quality::Dlaa,
                 // NGX refuses its own UltraQuality. Quality takes the larger render size.
-                Fsr4Preset::UltraQuality | Fsr4Preset::Quality => dlss::Quality::Quality,
-                Fsr4Preset::Balanced => dlss::Quality::Balanced,
-                Fsr4Preset::Performance => dlss::Quality::Performance,
-                Fsr4Preset::UltraPerformance => dlss::Quality::UltraPerformance,
+                Fsr4Preset::UltraQuality | Fsr4Preset::Quality | Fsr4Preset::Custom(67..) => dlss::Quality::Quality,
+                Fsr4Preset::Balanced | Fsr4Preset::Custom(59..) => dlss::Quality::Balanced,
+                Fsr4Preset::Performance | Fsr4Preset::Custom(50..) => dlss::Quality::Performance,
+                Fsr4Preset::UltraPerformance | Fsr4Preset::Custom(_) => dlss::Quality::UltraPerformance,
             };
             match dlss::Upscaler::new(&files, Some(mode), description.flags, render, description.max_output) {
                 Ok(engine) => self.dlss = Some(engine),
                 Err(why) if self.dlss.is_some() => tracing::warn!(%why, "DLSS model unavailable, keeping the previous model"),
                 Err(why) => {
                     tracing::error!(%why, "DLSS unavailable, using FidelityFX");
-                    say_fsr_took_over(["DLSS couldn't start. FSR is used now.", "Reinstall DLSS in the launcher and restart."]);
+                    let why = match why.cause {
+                        dlss::Cause::Device => "This card or driver doesn't support it.",
+                        dlss::Cause::Files => "Reinstall DLSS in the launcher and restart.",
+                        dlss::Cause::Other => "The log has the reason.",
+                    };
+                    say_fsr_took_over(["DLSS couldn't start. FSR is used now.", why]);
                 }
             }
         }

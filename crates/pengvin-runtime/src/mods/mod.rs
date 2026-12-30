@@ -19,6 +19,7 @@ mod input_ext;
 pub(crate) mod native_watch;
 mod natives_ext;
 mod texture_layers;
+mod native_textures;
 mod file_hooks;
 mod files;
 pub(crate) mod guard;
@@ -403,7 +404,7 @@ impl LogWorker {
                                 vac.insert(opened)
                             }
                         };
-                        let _ = writeln!(file, "{text}");
+                        let _ = file.write_all(&pengvin_core::identity::without_home(format!("{text}\n").as_bytes()));
                     }
                 }) {
                 Ok(handle) => {
@@ -723,6 +724,8 @@ impl ModContext {
             files: files::api(ctx_ptr),
             calls: calls::api(ctx_ptr),
             line: calls::line(ctx_ptr),
+            native_textures: native_textures::api(ctx_ptr),
+            presents: window::presents(ctx_ptr),
         }
     }
 
@@ -765,6 +768,8 @@ impl ModContext {
         files::close_owner(&self.calls);
         session.fibers.cancel_owner(self.owner());
         self.draw2d.close();
+        // Leave native pictures to process exit. Releasing them here would take
+        // the title's UI lock, which a suspended thread may still hold.
         if services.graphics { layers::clear_owner(self.owner()); }
         self.input.close();
         self.audio.close();
@@ -2497,6 +2502,9 @@ pub unsafe fn load(
         tracing::warn!(%why, "mods: script native discovery unavailable for this build");
     }
     crate::phone::start(base, title_dir, folder);
+    if services.graphics && let Err(why) = crate::phone::picture::native::install(base) {
+        tracing::warn!(%why, "mods: native textures unavailable");
+    }
 
     let mut env = InitEnv::new(folder, base, info.size_of_image, info.timestamp, services, input::state().clone());
     env.set_title_dir(title_dir);

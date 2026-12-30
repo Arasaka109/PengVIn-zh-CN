@@ -141,9 +141,15 @@ pub fn import(text: &str, resolved: &Resolved) -> Result<Import, String> {
     Ok(Import { changes, unknown: if mark.is_some() { leaves(&table) } else { 0 }, refused })
 }
 
-/// Groups pre-selected when sharing a config as text: visual, display, and system settings.
-pub fn default_share_group(group: &str) -> bool {
-    matches!(group, "Display" | "System") || layout::graphics(group)
+/// Settings pre-selected when sharing a config as text: the picture, the display and the hardware, but nothing that is
+/// the player's own taste, such as skipped videos, overlays and the controls.
+pub fn default_share(key: &str) -> bool {
+    match key {
+        "display.fast_shaders" | "display.hud" | "display.hud_config" => false,
+        "title.console" | "title.affinity" | "title.docked_power" | "run.keep_free" | "run.compile_keep_free"
+        | "run.swap_max" | "run.performance_history" => true,
+        _ => !key.starts_with("display.perf_hud") && matches!(key.split('.').next(), Some("display" | "graphics" | "driver" | "dev")),
+    }
 }
 
 fn is_url_safe_b64(byte: u8) -> bool {
@@ -275,6 +281,7 @@ fn quality_short(quality: Fsr4Preset) -> &'static str {
         Fsr4Preset::Balanced => "Balanced",
         Fsr4Preset::Performance => "Performance",
         Fsr4Preset::UltraPerformance => "Ultra Perf",
+        Fsr4Preset::Custom(_) => quality.name(),
     }
 }
 
@@ -523,7 +530,7 @@ mod tests {
         );
         let picked: Vec<_> = exported(&source)
             .into_iter()
-            .filter(|(key, _)| layout::find(key).is_some_and(|(row, _)| default_share_group(row.group)))
+            .filter(|(key, _)| default_share(key))
             .collect();
         let token = encode_share(&picked).unwrap();
         assert!(token.starts_with(SHARE_PREFIX), "{token}");
@@ -589,7 +596,7 @@ mod tests {
         );
         let picked: Vec<_> = exported(&resolved)
             .into_iter()
-            .filter(|(key, _)| layout::find(key).is_some_and(|(row, _)| default_share_group(row.group)))
+            .filter(|(key, _)| default_share(key))
             .collect();
         let summary = summarize_share(&picked, &resolved.settings, Some((3440, 1440)));
 

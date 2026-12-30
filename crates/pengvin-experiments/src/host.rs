@@ -510,7 +510,7 @@ impl Host {
                 continue;
             }
             let over_ram: bool = db.prepare_cached(
-                "SELECT EXISTS(SELECT 1 FROM nvk_pairs WHERE experiment=?1 AND max_ram_gb*1000000000<?2)",
+                "SELECT EXISTS(SELECT 1 FROM nvk_pairs WHERE experiment=?1 AND max_ram_gb*1073741824<?2)",
             )?.query_row(params![id, i64::try_from(c.hardware.ram)?], |r| r.get(0))?;
             if over_ram {
                 continue;
@@ -532,19 +532,29 @@ impl Host {
             let Some(offer) = Self::listing(db, id, exp)?.and_then(|l| c.offer(l)) else {
                 continue;
             };
+            // Somebody who starts it by hand may try again a day later, except after a card fault.
+            let faulted: bool = db.query_row(
+                "SELECT EXISTS(SELECT 1 FROM executions e JOIN sample_versions USING(id) JOIN execution_failures ef USING(id)
+                 WHERE e.experiment=?1 AND e.participant=?2 AND revision=?3 AND ef.kind='Gpu')",
+                params![id, peer, offer.experiment.revision()],
+                |r| r.get(0),
+            )?;
+            let since = if c.until.is_none() && !faulted { now - RECOVERY } else { 0 };
             let used: bool = db.query_row(
                 "SELECT count(*) FILTER(WHERE e.outcome IN ('completed','supplemental'))>0
-                     OR count(*) FILTER(WHERE e.outcome='failed' AND coalesce(ef.kind, '') != 'Download')
+                     OR count(*) FILTER(WHERE e.outcome='failed' AND coalesce(ef.kind, '') != 'Download' AND e.submitted>?7)
                       + coalesce((SELECT attempts FROM interruptions JOIN attempt_versions USING(participant,experiment)
-                                  WHERE experiment=?1 AND participant=?2 AND revision=?6),0)
+                                  WHERE experiment=?1 AND participant=?2 AND revision=?6
+                                  AND (?7=0 OR EXISTS(SELECT 1 FROM runtime WHERE experiment=?1 AND participant=?2 AND updated>?7))),0)
                       + (SELECT count(*) FROM reservations JOIN sample_versions USING(id)
                           WHERE experiment=?1 AND participant=?2 AND revision=?6
-                          AND expires BETWEEN 1 AND ?4 AND id IS NOT ?5) >= ?3
+                          AND expires>?7 AND expires<=?4 AND id IS NOT ?5
+                          AND coalesce(json_extract(progress,'$.stage'),'reserving') NOT IN ('reserving','downloading')) >= ?3
                  FROM executions e
                  JOIN sample_versions sv ON sv.id = e.id
                  LEFT JOIN execution_failures ef ON ef.id = e.id
                  WHERE e.experiment=?1 AND e.participant=?2 AND sv.revision=?6",
-                params![id, peer, model::FAILURE_LIMIT, now, renewing, offer.experiment.revision()],
+                params![id, peer, model::FAILURE_LIMIT, now, renewing, offer.experiment.revision(), since],
                 |r| r.get(0),
             )?;
             if !used {
@@ -573,18 +583,23 @@ impl Host {
         let (peer, experiment) = retry.unzip();
         let mut removed = db.prepare_cached(
             "DELETE FROM reservations WHERE expires<=?1 AND (?2 IS NULL OR (participant=?2 AND experiment=?3))
-             RETURNING participant,experiment,expires",
+             RETURNING participant,experiment,expires>0 AND coalesce(json_extract(progress,'$.stage'),'reserving') NOT IN ('reserving','downloading')",
         )?;
         let mut rows = removed.query(params![before, peer, experiment])?;
         while let Some(row) = rows.next()? {
-            if row.get::<_, i64>(2)? > 0 {
-                db.execute(
-                    "INSERT INTO interruptions VALUES(?1,?2,1) ON CONFLICT(participant,experiment)
-                     DO UPDATE SET attempts=attempts+1",
-                    params![row.get::<_, String>(0)?, row.get::<_, i64>(1)?],
-                )?;
+            // One that ended before the build says nothing about the experiment.
+            if row.get(2)? {
+                Self::interrupted(db, row.get_ref(0)?.as_str()?, row.get(1)?)?;
             }
         }
+        Ok(())
+    }
+    fn interrupted(db: &Connection, peer: &str, id: i64) -> Result<()> {
+        db.execute(
+            "INSERT INTO interruptions VALUES(?1,?2,1) ON CONFLICT(participant,experiment)
+             DO UPDATE SET attempts=attempts+1",
+            params![peer, id],
+        )?;
         Ok(())
     }
     fn purge(&mut self) -> Result<()> {
@@ -974,14 +989,17 @@ impl Host {
             Request::List(mut c) => {
                 c.protocol = protocol;
                 c.validate()?;
-                db.execute(
-                    "UPDATE participants SET capabilities=?2,seen=?3 WHERE id=?1",
-                    params![peer, serde_json::to_string(&c)?, now],
-                )?;
+                // Somebody who only looks at the list doesn't wait for a run.
+                if c.until.is_some() {
+                    db.execute(
+                        "UPDATE participants SET capabilities=?2,seen=?3 WHERE id=?1",
+                        params![peer, serde_json::to_string(&c)?, now],
+                    )?;
+                }
                 Ok(Response::Available(
                     Self::offers(db, peer, &c, now, None, None)?
                         .into_iter()
-                        .take(64)
+                        .take(model::LISTED)
                         .collect(),
                 ))
             }
@@ -1044,8 +1062,11 @@ impl Host {
                      DO UPDATE SET revision=excluded.revision WHERE revision<>excluded.revision",
                     params![peer, id, revision],
                 )?;
-                if changed != 0 {
-                    tx.execute("DELETE FROM interruptions WHERE participant=?1 AND experiment=?2", params![peer,id])?;
+                let since = if changed != 0 { i64::MAX } else { now - RECOVERY };
+                if changed != 0 || capabilities.until.is_none() {
+                    tx.execute("DELETE FROM interruptions WHERE participant=?1 AND experiment=?2
+                                AND NOT EXISTS(SELECT 1 FROM runtime WHERE participant=?1 AND experiment=?2 AND updated>?3)",
+                               params![peer, id, since])?;
                 }
                 tx.execute(
                     "INSERT INTO runtime VALUES(?1,?2,?3,0) ON CONFLICT(participant,experiment)
@@ -1183,11 +1204,8 @@ impl Host {
                 Self::account(&tx, peer, offer.id, now)?;
                 let within_budget:bool=tx.query_row("SELECT elapsed<=345600 FROM runtime WHERE participant=?1 AND experiment=?2",params![peer,offer.id],|r|r.get(0)).optional()?.unwrap_or(false);
                 if !within_budget {
-                    tx.execute(
-                        "UPDATE reservations SET expires=?2 WHERE id=?1",
-                        params![lease, now],
-                    )?;
-                    Self::retire(&tx, now, Some((peer, offer.id)))?;
+                    tx.execute("DELETE FROM reservations WHERE id=?1", [&lease])?;
+                    Self::interrupted(&tx, peer, offer.id)?;
                     tx.commit()?;
                     return Ok(Response::Expired);
                 }
@@ -1324,8 +1342,8 @@ impl Host {
             params![peer, id],
         )?;
         tx.execute(
-            "DELETE FROM runtime WHERE participant=?1 AND experiment=?2",
-            params![peer, id],
+            "UPDATE runtime SET updated=?3,elapsed=0 WHERE participant=?1 AND experiment=?2",
+            params![peer, id, now],
         )?;
         if outcome == "completed" {
             Self::finish_sample(&tx, id, &current, now)?;

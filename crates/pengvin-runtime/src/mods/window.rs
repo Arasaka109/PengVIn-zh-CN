@@ -1,12 +1,12 @@
 //! ABI v1.6 `window`: the pointer over the title window and the picture it shows. `ctx` is the
-//! mod's pinned [`input::Client`].
+//! mod's pinned [`input::Client`]. v1.12 `presents`: how many pictures it was sent.
 
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Duration;
 
 use pengvin_vk::frame::Samples;
-use pengvin_mod::window::{SAMPLE_SHOWN_MAX, WindowApi, WindowPoint};
+use pengvin_mod::window::{PresentsApi, SAMPLE_SHOWN_MAX, WindowApi, WindowPoint};
 
 use super::input::Client;
 
@@ -21,6 +21,13 @@ pub(super) unsafe fn api(client: &Client) -> WindowApi {
         set_cursor_hidden: set_cursor_hidden_ffi,
         sample_shown: sample_shown_ffi,
     }
+}
+
+pub(super) fn presents(ctx: usize) -> PresentsApi {
+    unsafe extern "C" fn sent(_: usize) -> u64 {
+        pengvin_vk::upscaler::sent()
+    }
+    PresentsApi { ctx, sent }
 }
 
 // SAFETY: `ctx` is a live pinned `Client` address when non-zero.

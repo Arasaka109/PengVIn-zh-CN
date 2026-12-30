@@ -71,10 +71,86 @@ fn bytes(path: &Path) -> u64 {
     size
 }
 
+/// Whether something is mounted at or below `path`, which then holds more than this cache's own files.
+fn mounted(path: &Path) -> bool {
+    let Ok(path) = path.canonicalize() else { return true };
+    let Some(path) = path.to_str() else { return true };
+    let path = path.replace('\\', "\\134").replace(' ', "\\040").replace('\t', "\\011").replace('\n', "\\012");
+    fs::read("/proc/self/mountinfo").map_or(true, |mounts| {
+        String::from_utf8_lossy(&mounts)
+            .lines()
+            .filter_map(|line| line.split(' ').nth(4))
+            .any(|point| point.strip_prefix(&path).is_some_and(|rest| rest.is_empty() || rest.starts_with('/')))
+    })
+}
+
+/// A name that `tempfile` gives.
+fn temporary(name: &str) -> bool {
+    name.strip_prefix(".tmp")
+        .is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
+}
+
+/// Whether `path` holds nothing but what a run keeps in its folder: its passes and the cache they start from.
+fn run_folder(path: &Path) -> bool {
+    fs::read_dir(path).is_ok_and(|mut items| {
+        items.all(|item| {
+            item.is_ok_and(|item| {
+                item.file_type().is_ok_and(|kind| kind.is_dir())
+                    && item.file_name().to_str().is_some_and(|name| name == "seed" || temporary(name))
+            })
+        })
+    })
+}
+
+/// Overlayfs leaves its work folder without any permissions, which stops a recursive delete.
+fn unlock_overlays(run: &Path) {
+    use std::os::unix::fs::PermissionsExt;
+    for pass in fs::read_dir(run).into_iter().flatten().flatten() {
+        let pass = pass.path();
+        let scratch = pass.join("scratch");
+        let work = scratch.join("work");
+        if directory(&pass) && directory(&scratch) && directory(&work) {
+            let _ = fs::set_permissions(work, fs::Permissions::from_mode(0o700));
+        }
+    }
+}
+
+/// The checkpoints without a finished pass. A run starts those over, so nothing in them is read again.
+fn unstarted_checkpoints(root: &Path) -> Vec<PathBuf> {
+    let root = root.join("checkpoints");
+    if !directory(&root) {
+        return Vec::new();
+    }
+    fs::read_dir(root)
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|item| {
+            let path = item.path();
+            item.file_type().is_ok_and(|kind| kind.is_dir())
+                && item.file_name().to_str().is_some_and(|name| model::hex(name, 64))
+                && path.join("completed").symlink_metadata().is_err_and(|e| e.kind() == std::io::ErrorKind::NotFound)
+                && fs::read_dir(&path).is_ok_and(|mut items| {
+                    items.all(|item| {
+                        item.is_ok_and(|item| {
+                            item.file_name().to_str().is_some_and(|name| {
+                                item.file_type().is_ok_and(|kind| {
+                                    kind.is_dir() && name == "seed" || kind.is_file() && temporary(name)
+                                })
+                            })
+                        })
+                    })
+                })
+                && !mounted(&path)
+        })
+        .map(|item| item.path())
+        .collect()
+}
+
 fn disposable() -> Result<Vec<PathBuf>> {
     let root = storage::cache();
     if !root.try_exists()? { return Ok(Vec::new()); }
-    let mut dirs = Vec::new();
+    let mut dirs = unstarted_checkpoints(&root);
     for item in fs::read_dir(root)? {
         let item = item?;
         if !item.file_type()?.is_dir() { continue; }
@@ -82,8 +158,9 @@ fn disposable() -> Result<Vec<PathBuf>> {
         let Some(name) = name.to_str() else { continue; };
         let path = item.path();
         if matches!(name, "builds" | "shader-sets" | "radv" | "nvk" | "bridges")
-            || (name.strip_prefix(".tmp").is_some_and(|s| s.len() == 6 && s.bytes().all(|b| b.is_ascii_alphanumeric()))
-                && path.join("base.tar").is_file() && path.join("source.diff").is_file())
+            || (temporary(name)
+                && (path.join("base.tar").is_file() && path.join("source.diff").is_file()
+                    || run_folder(&path) && !mounted(&path)))
         {
             dirs.push(path);
         }
@@ -99,10 +176,14 @@ pub fn clear_cache() -> Result<()> {
     let root = storage::cache();
     if !root.try_exists()? { return Ok(()); }
     let _lock = storage::lock(&root.join("execute.lock"))?.context("An experiment is using the cache.")?;
+    let mut result = Ok(());
     for dir in disposable()? {
-        fs::remove_dir_all(dir).context("Could not clear the experiment cache.")?;
+        unlock_overlays(&dir);
+        if let Err(error) = fs::remove_dir_all(dir) {
+            result = Err(error).context("Could not clear the experiment cache.");
+        }
     }
-    Ok(())
+    result
 }
 
 pub fn driver_bytes(path: &Path) -> Option<u64> {

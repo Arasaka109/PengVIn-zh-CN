@@ -85,28 +85,33 @@ pub fn pci_window(dir: &Path) -> Option<u64> {
 }
 
 pub fn gpus() -> Vec<Gpu> {
-    let Ok(devices) = std::fs::read_dir("/sys/bus/pci/devices") else {
-        return Vec::new();
-    };
-    let mut found: Vec<Gpu> = devices
-        .flatten()
-        .filter_map(|entry| {
-            let dir = entry.path();
-            if !read(dir.join("class"))?.starts_with("0x03") {
-                return None;
-            }
-            Some(Gpu {
-                vendor: u32::try_from(hex(&read(dir.join("vendor"))?)?).ok()?,
-                device: read(dir.join("device")).unwrap_or_default(),
-                revision: read(dir.join("revision")).unwrap_or_default(),
-                boot: read(dir.join("boot_vga")).is_some_and(|flag| flag == "1"),
-                memory: memory(&dir),
-                sysfs: dir,
-            })
-        })
-        .collect();
-    found.sort_by(|a, b| a.sysfs.cmp(&b.sysfs));
+    let mut found: Vec<Gpu> = entries("/sys/bus/pci/devices").filter_map(gpu).collect();
+    if found.is_empty() {
+        found = entries("/sys/class/drm")
+            .filter_map(|node| gpu(std::fs::canonicalize(node.join("device")).ok()?))
+            .collect();
+    }
+    found.sort_by(|a, b| a.sysfs.file_name().cmp(&b.sysfs.file_name()));
+    found.dedup_by(|a, b| a.sysfs == b.sysfs);
     found
+}
+
+fn entries(dir: &str) -> impl Iterator<Item = PathBuf> + use<> {
+    std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path())
+}
+
+fn gpu(dir: PathBuf) -> Option<Gpu> {
+    if !read(dir.join("class"))?.starts_with("0x03") {
+        return None;
+    }
+    Some(Gpu {
+        vendor: u32::try_from(hex(&read(dir.join("vendor"))?)?).ok()?,
+        device: read(dir.join("device")).unwrap_or_default(),
+        revision: read(dir.join("revision")).unwrap_or_default(),
+        boot: read(dir.join("boot_vga")).is_some_and(|flag| flag == "1"),
+        memory: memory(&dir),
+        sysfs: dir,
+    })
 }
 
 impl Gpu {

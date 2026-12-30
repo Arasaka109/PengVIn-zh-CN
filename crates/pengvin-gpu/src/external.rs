@@ -235,6 +235,7 @@ const DXGI_R32_UINT: u32 = 42;
 fn own_image(width: u32, height: u32, format: u32, what: &str) -> Option<Arc<NativeImage>> {
     let mut own = OWN.lock().unwrap_or_else(|e| e.into_inner());
     if let Some(img) = own.iter().find(|i| i.desc.width == width && i.desc.height == height && i.desc.dxgi_format == format) {
+        img.note_use();
         return Some(img.clone());
     }
     let img = fresh_image(width, height, format, what)?;

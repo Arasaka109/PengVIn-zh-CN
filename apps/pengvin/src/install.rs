@@ -11,7 +11,7 @@ use std::time::Duration;
 use pengvin_core::paths;
 use rustix::fs::{self as at, AtFlags, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
-use rustix::process::{Pid, PidfdFlags, Signal, pidfd_open, pidfd_send_signal};
+use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal};
 
 use crate::revision;
 use crate::run::Reporter;
@@ -36,6 +36,26 @@ pub(crate) fn versions() -> PathBuf {
 
 pub fn current() -> PathBuf {
     paths::data_home().join("current")
+}
+
+/// The running program as it can be typed in a shell, for messages that name a command: nothing puts it on the PATH. An
+/// installed build goes by its link, which stays when an update replaces the build.
+pub fn typed() -> String {
+    let running = std::env::current_exe().unwrap_or_else(|_| EXE.into());
+    let path = if tool::by_nix() {
+        // The installed one can be a wrapper in a folder of its own, which brings more tools, as the flake's `nvk` is. What runs
+        // only knows the wrapper beside it.
+        let folders = std::env::var_os("PATH").unwrap_or_default();
+        std::env::split_paths(&folders)
+            .map(|folder| folder.join(EXE))
+            .find(|exe| std::fs::canonicalize(exe).is_ok_and(|real| real.starts_with("/nix/store")))
+            .unwrap_or_else(|| running.with_file_name(EXE))
+    } else if std::fs::canonicalize(versions()).is_ok_and(|versions| running.starts_with(versions)) {
+        current().join(EXE)
+    } else {
+        running
+    };
+    crate::space::quoted(&path.to_string_lossy())
 }
 
 #[derive(clap::Args)]
@@ -101,8 +121,8 @@ pub fn installed() -> Option<Installed> {
     exe.is_file().then_some(Installed { commit, exe, channel })
 }
 
-/// What install.sh recorded in the build's folder: the branch and the full commit it installed. A record for
-/// another commit belongs to an earlier install and does not count.
+/// What install.sh recorded in the build's folder: the branch, or `host` for another host's main, and the full commit
+/// it installed. A record for another commit belongs to an earlier install and does not count.
 fn recorded_channel(record: &str, commit: &str) -> Channel {
     match record.trim().split_once(' ') {
         Some(("unstable", full)) if full.len() == 40 && short(full) == commit => Channel::Unstable,
@@ -114,7 +134,7 @@ fn channel_of(folder: &Path, commit: &str) -> Channel {
     std::fs::read_to_string(folder.join("channel")).map_or(Channel::Stable, |record| recorded_channel(&record, commit))
 }
 
-/// Whether this process is a stable release, rather than a nightly or a build of one's own.
+/// Whether this process is Radicle's stable release, rather than a nightly, a build of one's own or another host's.
 pub fn stable_release() -> bool {
     runs_installed()
         && installed().is_some_and(|installed| {
@@ -630,9 +650,16 @@ pub fn available_quietly(channel: Channel, source: &UpdateSource, ended: impl Fn
             Ok(())
         });
     }
-    let child = command.spawn().at("update check")?;
+    let mut child = command.spawn().at("update check")?;
     // Unlike its number, which is free again once the child is waited for, this only ever means the child.
-    let process = pidfd_open(Pid::from_child(&child), PidfdFlags::empty()).map_err(io::Error::from).at("update check")?;
+    let process = match pidfd_open(Pid::from_child(&child), PidfdFlags::empty()) {
+        Ok(process) => process,
+        Err(error) => {
+            let _ = kill_process(Pid::from_child(&child), Signal::TERM);
+            let _ = child.wait();
+            return Err(io::Error::from(error)).at("update check");
+        }
+    };
     let done = AtomicBool::new(false);
     let output = std::thread::scope(|scope| {
         scope.spawn(|| {

@@ -13,6 +13,7 @@ use crate::spirv::raw_reflections::Edits;
 use crate::spirv::roots::Chosen;
 use crate::spirv::sun_alpha::ConeRead;
 use crate::spirv::{ShaderOptions, ShaderStage};
+use crate::RayNodes;
 
 pub(super) const VCC: u8 = 106;
 pub(super) const M0: u8 = 124;
@@ -183,6 +184,8 @@ pub(super) struct Lane<'a> {
     pub guarded: Vec<V>,
     pub together: HashSet<usize>,
     pub torn: HashSet<usize>,
+    /// The branches a lane exchange is under while lanes it may read are not there: they stay whole if one is left after the first cleaning.
+    pub reaching: HashSet<usize>,
     near: Option<Set>,
     pub piece: usize,
     pub over: Vec<Option<At>>,
@@ -488,6 +491,7 @@ impl<'a> Lane<'a> {
             guarded: Vec::new(),
             together: HashSet::default(),
             torn: HashSet::default(),
+            reaching: HashSet::default(),
             near: None,
             piece: 0,
             over: Vec::new(),
@@ -763,6 +767,26 @@ impl<'a> Lane<'a> {
             && matches!(&inst.fields(self.wave64), Fields::Sop { src, .. } if self.is_mask(&src[0]) && self.far(&src[0]))
     }
 
+    /// Whether the title waits here for its own writes, so that other groups find them once it says so. NVK moves writes past each other.
+    fn publishes(&self, inst: &Instruction) -> bool {
+        self.walks_own_trees() && inst.name() == Some("s_waitcnt_vscnt")
+    }
+
+    /// Whether the title builds its ray trees and walks them in its own programs, as it does on an NVIDIA card with no ray tracing units.
+    fn walks_own_trees(&self) -> bool {
+        let target = &self.opts.target;
+        target.nvk_ir && target.ray_nodes == RayNodes::Lowered && self.opts.stage == ShaderStage::Compute
+    }
+
+    /// Whether anything made since `from` hands values from lane to lane while `exec` may hold lanes that are not here: those have no value to give.
+    fn asks_far(&self, from: usize) -> bool {
+        let asks = |op: Op| matches!(op, Op::Shuffle | Op::LaneXor(_) | Op::QuadLane(_));
+        let exec = pair(EXEC, self.wave64);
+        self.walks_own_trees()
+            && self.near.is_some_and(|near| near & exec != exec)
+            && self.f.insts[from..].iter().any(|inst| asks(inst.op))
+    }
+
     pub fn mask_words(&mut self, op: &Operand) -> Result<[V; 2], Refused> {
         if self.wave64 {
             return self.scalar64(op);
@@ -897,7 +921,10 @@ impl<'a> Lane<'a> {
         let exec = self.exec();
         let v = self.f.cast(v, Ty::Half);
         let (this, other) = if high { (Reg::High(reg), Reg::Low(reg)) } else { (Reg::Low(reg), Reg::High(reg)) };
+        // The other half of a register the program never wrote holds some finite leftover on the console. Left
+        // undefined, the driver can hand back NaN: a corona sprite exported such an upper half as its alpha.
         let kept = self.read(other);
+        let kept = if self.f.undefined(kept) { self.f.half(0.0) } else { kept };
         let v = if self.f.is(exec, 1) {
             v
         } else {
@@ -1322,11 +1349,18 @@ impl<'a> Lane<'a> {
             self.note_picks();
             for inst in body.insts.iter() {
                 self.offset = inst.offset;
+                if self.publishes(inst) {
+                    self.f.anchor(self.at, Op::Fence, Ty::None, &[]);
+                }
                 if self.counts_far(inst) {
                     self.torn.extend(shores[b].way);
                 }
                 self.near = self.near.map(|near| passed(near, inst, self.wave64));
+                let from = self.f.insts.len();
                 self.inst(inst).map_err(|why| why.at(inst))?;
+                if self.asks_far(from) {
+                    self.reaching.extend(shores[b].way);
+                }
             }
             match &body.term {
                 Terminator::Jump(to) => {

@@ -29,7 +29,17 @@ pub(super) fn mip_bias() -> i16 {
     if !SOFT_ROADS.on() || !RECONSTRUCTS.load(Ordering::Relaxed) {
         return 0;
     }
-    (-crate::frame::world_mip_bias().clamp(-LEVELS, 0.0) * STEPS).round() as i16 * (256 / STEPS as i16)
+    in_steps(crate::frame::world_mip_bias())
+}
+
+/// What roads get at each of DLSS's quality steps with Ray Reconstruction, and nothing without it.
+pub(super) fn mip_biases() -> impl Iterator<Item = i16> {
+    let steps = super::imposters::SCALES.into_iter().map(|scale| if scale < 1.0 { scale.log2() - 1.0 } else { 0.0 });
+    steps.filter(|_| SOFT_ROADS.on()).map(in_steps)
+}
+
+fn in_steps(bias: f32) -> i16 {
+    (-bias.clamp(-LEVELS, 0.0) * STEPS).round() as i16 * (256 / STEPS as i16)
 }
 
 pub(super) fn softer(program: u32, mip_bias: i16) -> u8 {

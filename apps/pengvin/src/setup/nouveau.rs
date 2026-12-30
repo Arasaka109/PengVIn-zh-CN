@@ -20,7 +20,7 @@ macro_rules! patches {
     };
 }
 
-const FILES: [(&str, &[u8]); 34] = patches![
+const FILES: [(&str, &[u8]); 42] = patches![
     "build-nouveau.sh",
     "nouveau.sed",
     "nouveau.patch",
@@ -55,6 +55,14 @@ const FILES: [(&str, &[u8]); 34] = patches![
     "nouveau-wake.patch",
     "nouveau-leaks.patch",
     "nouveau-laptop-power.patch",
+    "nouveau-dp-edid.patch",
+    "nouveau-dp-dsc.patch",
+    "nouveau-dp-dual.patch",
+    "nouveau-dp-link-status.patch",
+    "nouveau-dp-hdr.patch",
+    "nouveau-dp-vrr.patch",
+    "nouveau-dp-stale-infoframes.patch",
+    "nouveau-dp-rtx50.patch",
 ];
 /// Goes with `FILES` only on a computer whose small RTX 50 card needs the newer firmware.
 const NEWER_FIRMWARE: (&str, &[u8]) = patches!["gb206-r580.patch"][0];
@@ -197,7 +205,12 @@ impl Module {
             return "current".into();
         }
         match Source::of(&self.kernel) {
-            Some(source) => format!("would fetch the source of {} into {}. `pengvin driver nouveau --patched` builds it", source.name(), self.root.display()),
+            Some(source) => format!(
+                "would fetch the source of {} into {}. `{} driver nouveau --patched` builds it",
+                source.name(),
+                self.root.display(),
+                pengvin_core::paths::program()
+            ),
             None => format!("cannot build for Linux {}", self.kernel),
         }
     }

@@ -570,7 +570,9 @@ impl Drop for Ended<'_> {
     fn drop(&mut self) {
         self.0.dead.store(true, std::sync::atomic::Ordering::Relaxed);
         // Notified under the lock: a waiter that saw the thread still running is already waiting.
-        let _wanted = self.0.wanted.lock().unwrap_or_else(|e| e.into_inner());
+        let mut wanted = self.0.wanted.lock().unwrap_or_else(|e| e.into_inner());
+        wanted.uploading = false;
+        wanted.levels = None;
         self.0.ready.notify_all();
     }
 }
@@ -587,12 +589,13 @@ struct Rumbler {
 
 impl Rumbler {
     /// `motors`: the levels the motors are known to hold now (`None`: unknown, so the first levels
-    /// asked are always sent). `upload` runs only on the rumble thread and returns the levels sent.
+    /// asked are always sent). `upload` runs only on the rumble thread. It updates the levels if a
+    /// stop supersedes an upload, even if the stop itself is refused.
     fn spawn(
         path: PathBuf,
         xbox_ble: bool,
         motors: Option<(u16, u16)>,
-        upload: impl FnMut(&RumbleShared, (u16, u16)) -> io::Result<(u16, u16)> + Send + 'static,
+        upload: impl FnMut(&RumbleShared, &mut (u16, u16)) -> io::Result<()> + Send + 'static,
     ) -> io::Result<Rumbler> {
         let shared = std::sync::Arc::new(RumbleShared {
             wanted: std::sync::Mutex::new(Wanted {
@@ -620,8 +623,10 @@ impl Rumbler {
             wanted.levels = None;
             return;
         }
-        wanted.levels = Some(levels);
-        self.shared.ready.notify_all();
+        if wanted.levels != Some(levels) {
+            wanted.levels = Some(levels);
+            self.shared.ready.notify_all();
+        }
     }
 
     /// Keeps uploads from starting while held, so an ioctl on the pad does not wait for one; `None`
@@ -644,32 +649,30 @@ impl Drop for Rumbler {
     }
 }
 
-/// Bluetooth can lose a stop after evdev accepted the write. Repeat only stops, on
-/// the same effect, and cancel the repeats as soon as another level is taken.
+/// Keep duplicate requests on the same schedule, even if the last write was refused.
+/// Only a new start gets another full set of attempts.
 #[derive(Default)]
-struct BluetoothPace {
-    next_change: Option<std::time::Instant>,
-    stop: Option<(std::time::Instant, u8)>,
+struct StopRetries {
+    next: Option<std::time::Instant>,
+    attempts: u8,
+    accepted: bool,
 }
 
-impl BluetoothPace {
-    fn sent(&mut self, levels: (u16, u16), now: std::time::Instant) {
-        if levels == (0, 0) {
-            self.next_change = None;
-            let left = self.stop.map_or(4, |(_, left)| left - 1);
-            self.stop = (left != 0).then_some((now + std::time::Duration::from_millis(250), left));
+impl StopRetries {
+    fn retry(&mut self, xbox_ble: bool, result: &io::Result<()>, now: std::time::Instant) -> bool {
+        self.accepted |= result.is_ok();
+        self.attempts = self.attempts.saturating_add(1);
+        let delay = if xbox_ble {
+            std::time::Duration::from_millis(250)
+        } else if result.as_ref().is_err_and(|e| e.kind() == io::ErrorKind::TimedOut) {
+            // Give an unresponsive device the same recovery window as for an upload.
+            RUMBLE_RETRY
         } else {
-            self.next_change = Some(now + std::time::Duration::from_millis(50));
-            self.stop = None;
-        }
-    }
-
-    fn deadline(&self, requested: Option<(u16, u16)>) -> Option<std::time::Instant> {
-        match requested {
-            Some((0, 0)) => None,
-            Some(_) => self.next_change,
-            None => self.stop.map(|(at, _)| at),
-        }
+            std::time::Duration::from_millis(50)
+        };
+        self.next = Some(now + delay);
+        // Xbox Bluetooth can lose a stop after evdev accepted it. Elsewhere only retry refusals.
+        self.attempts <= 4 && (xbox_ble || !self.accepted)
     }
 }
 
@@ -679,89 +682,92 @@ fn run_rumble(
     shared: &RumbleShared,
     path: &Path,
     xbox_ble: bool,
-    mut upload: impl FnMut(&RumbleShared, (u16, u16)) -> io::Result<(u16, u16)>,
+    mut upload: impl FnMut(&RumbleShared, &mut (u16, u16)) -> io::Result<()>,
 ) {
-    let mut pace = BluetoothPace::default();
-    let mut retry: Option<(u16, u16)> = None;
-    // After a timed-out upload: until then only a stop is sent, which takes no upload.
-    let mut pause: Option<std::time::Instant> = None;
+    let mut stop = StopRetries::default();
+    let mut next_change = None;
+    let mut refused = None;
+    let mut pause = None;
     let mut answered = false;
     let mut last_error: Option<i32> = None;
     loop {
-        let levels = {
+        let mut levels = {
             let mut wanted = shared.wanted.lock().unwrap_or_else(|e| e.into_inner());
-            let levels = loop {
+            loop {
                 if wanted.closed {
                     return;
                 }
-                let now = std::time::Instant::now();
-                pause = pause.filter(|&until| now < until);
-                let Some(until) = pause else {
-                    if let Some(at) = pace.deadline(wanted.levels.or(retry)) {
-                        if now < at {
-                            wanted = shared
-                                .ready
-                                .wait_timeout(wanted, at - now)
-                                .unwrap_or_else(|e| e.into_inner())
-                                .0;
-                            continue;
-                        }
-                        if wanted.levels.is_none() && retry.is_none() {
-                            break (0, 0);
-                        }
-                    }
-                    // Newer levels asked replace the ones a timed-out upload left to try again.
-                    if let Some(levels) = wanted.levels.take() {
-                        retry = None;
-                        break levels;
-                    }
-                    if let Some(levels) = retry.take() {
-                        break levels;
-                    }
+                let Some(levels) = wanted.levels else {
                     wanted = shared.ready.wait(wanted).unwrap_or_else(|e| e.into_inner());
                     continue;
                 };
-                // The effect the timed-out upload meant to replace is still playing: a stop asked
-                // during the pause reaches it at once.
-                if wanted.levels == Some((0, 0)) {
-                    wanted.levels = None;
-                    retry = None;
-                    break (0, 0);
+                // A stop takes no upload. Even after an upload timed out it goes out at once,
+                // with its own deadline for retries.
+                let due = if levels == (0, 0) {
+                    stop.next
+                } else {
+                    let retry = refused.and_then(|(old, at)| (old == levels).then_some(at));
+                    pause.max(next_change).max(retry)
+                };
+                let now = std::time::Instant::now();
+                if let Some(at) = due.filter(|&at| now < at) {
+                    wanted = shared
+                        .ready
+                        .wait_timeout(wanted, at - now)
+                        .unwrap_or_else(|e| e.into_inner())
+                        .0;
+                    continue;
                 }
-                // Woken early by a stop asked or the pad let go.
-                wanted = shared
-                    .ready
-                    .wait_timeout(wanted, until - now)
-                    .unwrap_or_else(|e| e.into_inner())
-                    .0;
-            };
-            wanted.uploading = true;
-            wanted.held = None;
-            levels
-        };
-        // A failed write must not leave an expired timer spinning or restart an old effect.
-        if levels != (0, 0) {
-            pace.stop = None;
-        }
-        let result = upload(shared, levels);
-        if xbox_ble {
-            // A rejected stop leaves the old effect playing. Count the attempt against
-            // the same bounded retry budget, without marking the motors as stopped.
-            if levels == (0, 0) {
-                pace.sent(levels, std::time::Instant::now());
-            } else if let Ok(sent) = result {
-                pace.sent(sent, std::time::Instant::now());
+                wanted.levels = None;
+                wanted.uploading = true;
+                wanted.held = None;
+                break levels;
             }
+        };
+        if levels != (0, 0) {
+            stop = StopRetries::default();
         }
+        let repeated = refused.take().is_some_and(|(old, _)| old == levels);
+        let result = upload(shared, &mut levels);
+        let now = std::time::Instant::now();
+        let code = result.as_ref().err().and_then(io::Error::raw_os_error);
+        let stopping = levels == (0, 0);
+        let retry = if stopping {
+            next_change = None;
+            stop.retry(xbox_ble, &result, now)
+        } else if code == Some(libc::ETIMEDOUT) && answered {
+            pause = Some(now + RUMBLE_RETRY);
+            true
+        } else if result.as_ref().is_err_and(|error| {
+            matches!(
+                error.kind(),
+                io::ErrorKind::WouldBlock | io::ErrorKind::Interrupted | io::ErrorKind::WriteZero
+            )
+        }) {
+            // The caller may only send a strength change once. Retry a busy or short write once,
+            // after one input poll or the Bluetooth interval. New levels need not wait for it.
+            let delay = if xbox_ble { 50 } else { 8 };
+            refused = Some((levels, now + std::time::Duration::from_millis(delay)));
+            !repeated
+        } else {
+            if xbox_ble && result.is_ok() {
+                next_change = Some(now + std::time::Duration::from_millis(50));
+            }
+            false
+        };
         {
             let mut wanted = shared.wanted.lock().unwrap_or_else(|e| e.into_inner());
             wanted.uploading = false;
-            // Only levels the pad took count as held: a failed upload is sent again when asked again.
-            if let Ok(levels) = result {
+            if (stopping || result.is_ok()) && wanted.levels == Some(levels) {
+                wanted.levels = None;
+            }
+            if retry {
+                // A retry is just another pending request. Never overwrite newer levels, and let
+                // the next request replace it (including a stop during an upload timeout).
+                wanted.levels.get_or_insert(levels);
+            } else if result.is_ok() || stopping && stop.accepted {
+                // Refusing a supplemental Bluetooth stop cannot undo one already accepted.
                 wanted.held = Some(levels);
-                if wanted.levels == Some(levels) {
-                    wanted.levels = None;
-                }
             }
             shared.ready.notify_all();
         }
@@ -770,27 +776,16 @@ fn run_rumble(
             last_error = None;
             continue;
         };
-        let code = error.raw_os_error();
         if code != last_error {
             tracing::warn!(path = %path.display(), %error, "evdev pad refused rumble");
             last_error = code;
         }
         match code {
-            // The pad has no usable force feedback, or is gone: never asked again (the thread's end
-            // marks the pad dead).
+            // The pad has no usable force feedback, or is gone.
             Some(libc::EINVAL | libc::ENOSYS | libc::ENODEV) => return,
-            // A Bluetooth stop is a write, not an upload. Its retries are already scheduled.
-            Some(libc::ETIMEDOUT) if xbox_ble && levels == (0, 0) => {}
-            // A uinput pad whose maker never answers force feedback (a remapper's virtual pad) times
-            // out every upload after the kernel's 30 s, holding the pad's evdev lock throughout: a
-            // pad that never took an upload is not asked again.
-            Some(libc::ETIMEDOUT) if !answered => return,
-            // One that did is asked again with the newest levels after a pause, which the pad let
-            // go ends early.
-            Some(libc::ETIMEDOUT) => {
-                retry = Some(levels);
-                pause = Some(std::time::Instant::now() + RUMBLE_RETRY);
-            }
+            // A uinput pad whose maker never answers force feedback holds evdev for the kernel's
+            // 30 s on each upload. Do not retry its first upload.
+            Some(libc::ETIMEDOUT) if !stopping && !answered => return,
             _ => {}
         }
     }
@@ -918,12 +913,13 @@ fn upload_rumble(
     event: &File,
     effect_id: &mut Option<i16>,
     shared: &RumbleShared,
-    (strong, weak): (u16, u16),
-) -> io::Result<(u16, u16)> {
+    levels: &mut (u16, u16),
+) -> io::Result<()> {
+    let (strong, weak) = *levels;
     if (strong, weak) == (0, 0) {
         return match *effect_id {
-            Some(id) => play_effect(event, id, false).map(|()| (0, 0)),
-            None => Ok((0, 0)),
+            Some(id) => play_effect(event, id, false),
+            None => Ok(()),
         };
     }
     let mut effect = FfEffect {
@@ -940,20 +936,27 @@ fn upload_rumble(
         return Err(io::Error::last_os_error());
     }
     *effect_id = Some(effect.id);
-    finish_upload(event, effect.id, shared, (strong, weak))
+    finish_upload(event, effect.id, shared, levels)
 }
 
-fn finish_upload(event: &File, id: i16, shared: &RumbleShared, levels: (u16, u16)) -> io::Result<(u16, u16)> {
+fn finish_upload(
+    event: &File,
+    id: i16,
+    shared: &RumbleShared,
+    levels: &mut (u16, u16),
+) -> io::Result<()> {
     // A stop can arrive while EVIOCSFF waits for the driver. Do not restart the effect in
-    // that case. Release the queue lock before writing and report what was actually sent.
+    // that case. Count this as a stop attempt even if the write fails.
     let stop = {
         let wanted = shared.wanted.lock().unwrap_or_else(|e| e.into_inner());
         wanted.closed || wanted.levels == Some((0, 0))
     };
     // Played after each upload otherwise: the kernel copies a new effect in only after the driver's
     // upload returns, so a playing effect could keep its old levels.
-    play_effect(event, id, !stop)?;
-    Ok(if stop { (0, 0) } else { levels })
+    if stop {
+        *levels = (0, 0);
+    }
+    play_effect(event, id, !stop)
 }
 
 /// Starts or stops the effect `id` with an `EV_FF` event.
@@ -1060,7 +1063,7 @@ impl OutputShared {
     ) -> Option<io::Result<()>> {
         let sent = (!self.ended()).then(|| report(turn));
         if self.ended() {
-            self.free(turn);
+            let _ = self.free(turn);
         }
         sent
     }
@@ -1076,19 +1079,19 @@ impl OutputShared {
 
     /// Frees the triggers if an effect may be on them. The pad plays its last one until it is told
     /// to stop.
-    fn free(&self, turn: &mut Turn) {
+    fn free(&self, turn: &mut Turn) -> io::Result<()> {
         let free = Output { triggers: [Some(Trigger::Off); 2], ..Output::default() };
-        if let Some(hid) = turn.held.clone()
-            && self.write(turn, &hid, &free).is_ok()
-        {
+        if let Some(hid) = turn.held.clone() {
+            self.write(turn, &hid, &free)?;
             turn.held = None;
         }
+        Ok(())
     }
 
     /// Frees the triggers in this pad's turn, if it comes by `deadline`.
     fn free_by(&self, deadline: std::time::Instant) {
         if let Some(mut turn) = lock_by(&self.turn, deadline) {
-            self.free(&mut turn);
+            let _ = self.free(&mut turn);
         }
     }
 
@@ -1277,9 +1280,10 @@ impl SonyOutput {
         })
     }
 
-    /// Writes `out` unless the pad was sent it last. A DualSense gets nothing once the title is ending.
-    pub fn set_outputs(&mut self, out: &Output) -> io::Result<()> {
-        if self.sent.as_ref() == Some(out) {
+    /// Writes `out` unless the pad was sent it last and it need not `repeat`. A DualSense gets nothing once the title is
+    /// ending.
+    pub fn set_outputs(&mut self, out: &Output, repeat: bool) -> io::Result<()> {
+        if !repeat && self.sent.as_ref() == Some(out) {
             return Ok(());
         }
         let held = out.triggers.iter().flatten().any(|effect| *effect != Trigger::Off);
@@ -1310,10 +1314,20 @@ impl Drop for SonyOutput {
     /// effect.
     fn drop(&mut self) {
         let mut turn = lock(&self.shared.turn);
-        if self.shared.kind.is_dualsense() {
-            self.shared.free(&mut turn);
+        // A newer handle on this connection may already have set its own effect.
+        if let Some(hid) = &turn.held
+            && Arc::ptr_eq(hid, &self.hid)
+        {
+            if self.shared.kind.is_dualsense()
+                && let Err(error) = self.shared.free(&mut turn)
+                && error.kind() == io::ErrorKind::WouldBlock
+                && !self.shared.ended()
+            {
+                // This may be the last handle. Try once more in the same turn before closing it.
+                let _ = self.shared.free(&mut turn);
+            }
+            turn.held = None;
         }
-        turn.held = None;
     }
 }
 
@@ -1668,6 +1682,15 @@ impl Pad {
         self.input.abs.get(usize::from(code)).copied().flatten()
     }
 
+    pub(super) fn rumble_stopped(&self) -> bool {
+        let Some(rumbler) = &self.rumbler else {
+            return self.motors == Some((0, 0));
+        };
+        rumbler.quiet().is_some_and(|wanted| {
+            !rumbler.dead() && wanted.levels.is_none() && wanted.held == Some((0, 0))
+        })
+    }
+
     /// Asks the pad for these motor levels and returns at once: the upload runs on the pad's rumble
     /// thread, which also logs what the pad refuses.
     pub fn rumble(&mut self, strong: u16, weak: u16) -> io::Result<()> {
@@ -1677,6 +1700,13 @@ impl Pad {
                 "the pad offers no force feedback",
             ));
         }
+        // The 8BitDo fallback sends only the high bytes. A smaller request is a stop too,
+        // both for duplicate suppression and if the write has to be retried.
+        let (strong, weak) = if self.found.rumble {
+            (strong, weak)
+        } else {
+            (strong & 0xff00, weak & 0xff00)
+        };
         if self.rumbler.is_none() {
             // Nothing is playing before the first upload, so rest needs no stop.
             if (strong, weak) == (0, 0) {
@@ -1703,7 +1733,7 @@ impl Pad {
                     path,
                     false,
                     self.motors,
-                    move |_, levels| hid_rumble.upload(levels.0, levels.1).map(|()| levels),
+                    move |_, levels| hid_rumble.upload(levels.0, levels.1),
                 )?);
             } else {
                 let event = self.event.try_clone()?;

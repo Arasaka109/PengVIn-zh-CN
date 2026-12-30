@@ -74,8 +74,8 @@ msgid "Custom {preset}: some graphics settings differ from the preset."
 msgstr "自定义 {preset}：部分图形设置与预设不同。"
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "{preset} preset, from the Graphics page."
-msgstr "{preset} 预设，来自画质页面。"
+msgid "{preset} preset, from the Performance page."
+msgstr "{preset} 预设，来自性能页面。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Profile {name}"
@@ -606,7 +606,7 @@ msgid "No setting matches the search. Dev options adds the Profiling and Dev gro
 msgstr "没有匹配搜索条件的设置。开启“开发者选项”可显示性能分析与开发分组。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "CPU priority"
+msgid "CPU Priority"
 msgstr "CPU 优先级"
 
 #: crates/pengvin-gui/ui/app.slint
@@ -868,6 +868,10 @@ msgstr "所有程序将关闭，当前用户将注销。"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Log in again within 3 minutes to keep it until you restart. If the screen stays dark, wait: NVIDIA’s driver comes back by itself."
 msgstr "请在 3 分钟内重新登录，以保留该驱动直至重启。如果屏幕一直黑屏，请等待系统自动恢复 NVIDIA 驱动。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Your card may run slower if PengVIn can’t get the missing firmware for {folder}."
+msgstr "如果 PengVIn 无法获取 {folder} 中缺少的固件，显卡性能可能会下降。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Switch and log out"
@@ -8942,8 +8946,16 @@ msgid "A switch is still waiting for you to log in."
 msgstr "驱动切换仍在等待你登录。"
 
 #: apps/pengvin/src/run/nouveau.rs
-msgid "This PC has no login screen to come back to. Use “pengvin driver” from a console."
-msgstr "此电脑没有可返回的登录界面。请在控制台使用“pengvin driver”。"
+msgid "This PC has no login screen to come back to. Use “{command}” from a console."
+msgstr "此电脑没有可返回的登录界面。请在控制台使用“{command}”。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Preparing graphics firmware…"
+msgstr "正在准备显卡固件…"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "PengVIn couldn’t use the graphics firmware, so nothing changed."
+msgstr "PengVIn 无法使用显卡固件，未做任何更改。"
 
 #: apps/pengvin/src/run/nouveau.rs
 msgid "This desktop didn’t ask for your password."
@@ -9726,16 +9738,16 @@ msgid "Ray-Traced Reflections"
 msgstr "光追反射"
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray Tracing on Custom: reflections in glass, water and shiny surfaces."
-msgstr "光追为“自定义”时生效：玻璃、水面与光滑表面的反射。"
+msgid "Reflections in glass, water and shiny surfaces."
+msgstr "玻璃、水面与光滑表面的反射。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Ray-Traced Lighting"
 msgstr "光追光照"
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray Tracing on Custom: global illumination, light bouncing off nearby surfaces."
-msgstr "光追为“自定义”时生效：全局光照（光线在周围表面的反射）。"
+msgid "Global illumination, light bouncing off nearby surfaces."
+msgstr "全局光照（光线在周围表面的反射）。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Full-Resolution Reflections"
@@ -9758,8 +9770,8 @@ msgid "Ray-Traced Shadows"
 msgstr "光追阴影"
 
 #: apps/pengvin/src/settings.rs
-msgid "With Ray Tracing on Custom: the sun's and lights' ray-traced shadows, where the title casts them."
-msgstr "光追为“自定义”时生效：太阳与光源的光线追踪阴影。"
+msgid "The sun's and lights' ray-traced shadows, where the title casts them."
+msgstr "太阳与光源的光线追踪阴影。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Sharp Sun Shadows"
@@ -10062,6 +10074,14 @@ msgid "Set to 0 to release the DualSense triggers."
 msgstr "设为 0 释放 DualSense 自适应扳机阻力。"
 
 #: apps/pengvin/src/settings.rs
+msgid "Accelerator Resistance Point"
+msgstr "油门阻力点"
+
+#: apps/pengvin/src/settings.rs
+msgid "Adds a resistance point partway through R2 while driving."
+msgstr "驾驶时在 R2 行程中段增加一个阻力点。"
+
+#: apps/pengvin/src/settings.rs
 msgid "Rumble Strength"
 msgstr "震动强度"
 
@@ -10078,12 +10098,12 @@ msgid "Use PengVIn’s rumble strength for detailed grip feedback over USB or th
 msgstr "通过 USB 或 Puck 连接时，使用 PengVIn 的振动强度设置提供细腻的握把反馈。"
 
 #: apps/pengvin/src/settings.rs
-msgid "USB Haptics Strength"
-msgstr "USB 触觉反馈强度"
+msgid "DualSense Haptics Strength"
+msgstr "DualSense 触觉反馈强度"
 
 #: apps/pengvin/src/settings.rs
-msgid "How strongly a wired DualSense's haptics play."
-msgstr "有线连接 DualSense 时的触觉反馈强度。"
+msgid "How strongly a DualSense's haptics play."
+msgstr "DualSense 的触觉反馈强度。"
 
 #: apps/pengvin/src/settings.rs
 msgid "Light Bar Color"

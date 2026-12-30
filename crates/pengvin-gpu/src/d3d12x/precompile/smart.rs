@@ -138,26 +138,36 @@ pub(in crate::d3d12x) fn background(game: &Path, predict: bool, smart: bool) -> 
         return Ok(());
     }
     let jobs = ordered(jobs, first, &programs.uses, use_jobs.into_iter(), &history, &costs);
+    let mut jobs: VecDeque<_> = jobs.into_iter().map(|(_, job)| (job, false)).collect();
     let blocked = catalog.blocked();
     let mut built = HashSet::new();
     let mut total = 0;
-    for (_, job) in jobs {
+    while let Some((job, recorded)) = jobs.pop_front() {
         warm::yield_to_title();
         if !vk.keeps_objects() {
             break;
         }
-        if let Job::Use(i) = job
+        if !recorded
+            && let Job::Use(i) = job
             && programs.uses[i].key != [0; 32]
             && catalog.covered(&programs.uses[i].key)
         {
+            // Its record can speak for one upscaler quality alone: looked at once nothing else is missing.
+            if programs.uses[i].kind == first_use::GRAPHICS {
+                jobs.push_back((job, true));
+            }
             continue;
         }
         let Ok(ready) = prepare(&programs, job) else { continue };
+        let one_record = !ready.has_mip_biases();
+        if recorded && one_record {
+            continue;
+        }
         let Some(key) = ready.key() else { continue };
         if ready.covered_by_group(vk) {
             continue;
         }
-        if !built.insert(key) || catalog.covered(&key) || blocked.contains_key(&key) {
+        if !built.insert(key) || one_record && catalog.covered(&key) || blocked.contains_key(&key) {
             continue;
         }
         if classify_job(&programs, job).weight == JobWeight::Heavy && warm::available() < (6 << 30) {

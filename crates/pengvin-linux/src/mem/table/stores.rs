@@ -127,7 +127,10 @@ impl Stored {
     pub(super) fn reach(&self, piece: &Piece, access: Access) -> Result<(), Refused> {
         let (fd, prot) = (self.pages.fd, access.bits());
         let to = piece.at as *mut c_void;
-        if !self.pages.whole || piece.within == 0 {
+        // Of a window the driver's pages are mapped aside and moved there: where the driver refuses one, `MAP_FIXED` has
+        // already taken out what was there, and another thread's mapping can get the place.
+        let moved_in = !self.pages.ours && self.in_window(piece.at);
+        if !moved_in && (!self.pages.whole || piece.within == 0) {
             let from = (piece.page + piece.within as u64) as libc::off_t;
             let flags = libc::MAP_SHARED | libc::MAP_FIXED;
             // SAFETY: MAP_FIXED over `piece`, guest pages this table holds (a reservation or the
@@ -163,8 +166,10 @@ impl Stored {
         let moved = unsafe { libc::mremap(part, piece.len, piece.len, flags, to) } == to;
         let refused = (!moved).then(Refused::kernel);
         let left = if moved { piece.within } else { span };
-        // SAFETY: `aside..aside + left` is what is left of our own mapping after the move.
-        unsafe { libc::munmap(aside, left) };
+        if left > 0 {
+            // SAFETY: `aside..aside + left` is what is left of our own mapping after the move.
+            unsafe { libc::munmap(aside, left) };
+        }
         refused.map_or(Ok(()), Err)
     }
 
@@ -186,6 +191,10 @@ impl Stored {
             }
             done += n;
         }
+    }
+
+    fn in_window(&self, at: usize) -> bool {
+        self.window != 0 && (self.window..self.window + self.pages.bytes).contains(&at)
     }
 
     fn window_page(&self, page: usize) -> Result<(), Refused> {

@@ -6,6 +6,7 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::Path;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
 
 use super::native::NativeDescriptors;
@@ -76,6 +77,8 @@ const LITERAL_SAMPLERS: u32 = 1024;
 /// Where the programs' own `S#` are kept, in [`object_store::shaders_dir`]: [`LITERALS_MAGIC`], then each `S#`
 /// as four little-endian words followed by a comparison byte, in slot order starting at 2.
 const LITERALS_FILE: &str = "literal-samplers.bin";
+/// A run that cannot lock the file builds every shader again, so one that is still ending gets time to let go.
+const LITERALS_WAIT: Duration = Duration::from_secs(10);
 const LITERALS_MAGIC: &[u8; 8] = b"VLITSMP3";
 const LITERAL_RECORD_SIZE: usize = 17;
 const WANTED: &str = "wanted";
@@ -1648,10 +1651,19 @@ fn open_literals(
         held_elsewhere();
         return (Vec::new(), None);
     };
-    match file.try_lock() {
+    let deadline = Instant::now() + LITERALS_WAIT;
+    let mut locked = file.try_lock();
+    if matches!(locked, Err(std::fs::TryLockError::WouldBlock)) {
+        tracing::warn!("another PengVIn process holds the saved shaders: waiting for it");
+    }
+    while matches!(locked, Err(std::fs::TryLockError::WouldBlock)) && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(50));
+        locked = file.try_lock();
+    }
+    match locked {
         Ok(()) => {}
         Err(std::fs::TryLockError::WouldBlock) => {
-            tracing::warn!("indexed descriptors: literal samplers held by another run");
+            tracing::warn!("another PengVIn process still holds the saved shaders: this run builds its own and saves none");
             held_elsewhere();
             return (Vec::new(), None);
         }

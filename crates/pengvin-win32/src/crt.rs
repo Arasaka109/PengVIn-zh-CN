@@ -1347,6 +1347,7 @@ pub(crate) unsafe extern "win64" fn _crt_at_quick_exit(
 
 pub(crate) unsafe extern "win64" fn quick_exit(code: c_int) -> ! {
     run_exits(&AT_QUICK_EXIT);
+    tracing::warn!(code, "title exits");
     pengvin_linux::sys::exit_now(code)
 }
 
@@ -1438,10 +1439,12 @@ pub(crate) unsafe extern "win64" fn _cexit() {
 
 pub(crate) unsafe extern "win64" fn exit(code: c_int) -> ! {
     run_exits(&ATEXIT);
+    tracing::warn!(code, "title exits");
     std::process::exit(code)
 }
 
 pub(crate) unsafe extern "win64" fn _exit(code: c_int) -> ! {
+    tracing::warn!(code, "title exits");
     pengvin_linux::sys::exit_now(code)
 }
 

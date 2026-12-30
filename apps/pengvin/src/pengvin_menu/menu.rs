@@ -1926,7 +1926,7 @@ pub fn install(base: usize, cave_cursor: &mut usize) {
     super::display::install();
     super::icon::install(base);
     super::theme::install(base, cave_cursor);
-    super::ultrawide::install(base, cave_cursor);
+    super::ultrawide::install(base);
     super::engine::install(base);
     let page = super::page::install(base, cave_cursor);
     restart::enable(actions && page);

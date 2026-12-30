@@ -1855,7 +1855,6 @@ fn lift<'a>(
             return Err(SpirvError::Lowering("merged programs make no ray queries".into()));
         }
         if rq.is_active() {
-            rq.share_gather_stacks(&cfg, code, options);
             if options.target.moves_tsharp_words() {
                 rq.follow_tsharps(&cfg, options.wave64);
             }

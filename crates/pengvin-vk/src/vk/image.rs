@@ -2071,6 +2071,14 @@ impl NativeImage {
         self.allocation.as_ref().filter(|a| a.address != 0).map(|a| (a.address, a.size))
     }
 
+    /// Counts memory of the image's own as in use. What the title binds is counted from its tables, but an image of ours
+    /// is in none of them: on a full card it looks idle and is sent to RAM, however often the card reads it.
+    pub fn note_use(&self) {
+        if let Some((at, bytes)) = self.address() {
+            crate::um::used("an image of ours", at, bytes);
+        }
+    }
+
     pub fn paged(&self) -> bool {
         self.paged.is_some()
     }

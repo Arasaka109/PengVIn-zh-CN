@@ -34,7 +34,7 @@ fn options(architecture: Architecture) -> &'static [&'static str] {
 
 fn list_of(library: &str, architecture: Architecture) -> String {
     let raw = if options(architecture).is_empty() { "" } else { "-raw" };
-    format!("{}{raw}.txt", &library[..16])
+    format!("{}{raw}-unrolled.txt", &library[..16])
 }
 
 pub fn download() -> Download {
@@ -76,6 +76,7 @@ fn sources(library: &Path, architecture: Architecture) -> Result<Vec<Kernel>, Fa
             source = retarget(source, written_for, sm).ok_or_else(unreadable)?;
         }
         source.truncate(source.iter().rposition(|&byte| byte != 0).map_or(0, |last| last + 1));
+        let source = unroll(source).ok_or_else(unreadable)?;
         kernels.push(Kernel { name, source });
     }
     Ok(kernels)
@@ -85,6 +86,13 @@ fn retarget(source: Vec<u8>, from: u32, to: u32) -> Option<Vec<u8>> {
     let text = String::from_utf8(source).ok()?;
     let target = format!(".target sm_{from}");
     text.contains(&target).then(|| text.replacen(&target, &format!(".target sm_{to}"), 1).into_bytes())
+}
+
+/// Frame generation's convolutions fetch their weights in loops of four steps, marked to stay loops. The compiler then
+/// passes every weight through scratch memory, which takes half the time of the largest one. Without the mark it unrolls
+/// them and keeps the weights in registers, with the same result.
+fn unroll(source: Vec<u8>) -> Option<Vec<u8>> {
+    Some(String::from_utf8(source).ok()?.replace(".pragma \"nounroll\";", "").into_bytes())
 }
 
 fn compiler(work: &Path, reporter: &Reporter) -> Result<(), Failure> {

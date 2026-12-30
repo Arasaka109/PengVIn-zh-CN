@@ -38,6 +38,7 @@ struct Stored {
     snow: bool,
     /// The title's splash screen in the Christmas look while the launcher has it.
     christmas_splash: bool,
+    while_playing: WhilePlaying,
     /// The last year the Christmas theme turned itself on, on December 25.
     christmas_year: i32,
     /// Where updates come from.
@@ -49,6 +50,23 @@ struct Stored {
     /// How Browse orders the catalog. It was `newest_mods_first`, on for the mods updated last.
     #[serde(alias = "newest_mods_first", deserialize_with = "catalog_order")]
     catalog_order: CatalogOrder,
+}
+
+/// What the launcher does while Play runs the title.
+#[derive(Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum WhilePlaying {
+    Open,
+    /// Its window closes, and opens again when the title ends.
+    #[default]
+    Hide,
+    /// As `Hide`, but the launcher quits when the title ends without a failure.
+    Quit,
+}
+
+impl WhilePlaying {
+    /// In the order Settings lists them.
+    pub const ALL: [Self; 3] = [Self::Open, Self::Hide, Self::Quit];
 }
 
 /// How Browse orders the catalog.
@@ -99,6 +117,7 @@ impl Default for Stored {
             nvidia_preview: false,
             snow: true,
             christmas_splash: true,
+            while_playing: WhilePlaying::default(),
             christmas_year: 0,
             update_source: UpdateSource::default(),
             favorite_mods: std::collections::BTreeSet::new(),
@@ -367,6 +386,14 @@ impl Preferences {
 
     pub fn set_christmas_splash(&mut self, on: bool) -> Result<(), Failure> {
         self.update(|stored| stored.christmas_splash = on)
+    }
+
+    pub fn while_playing(&self) -> WhilePlaying {
+        self.stored.while_playing
+    }
+
+    pub fn set_while_playing(&mut self, choice: WhilePlaying) -> Result<(), Failure> {
+        self.update(|stored| stored.while_playing = choice)
     }
 
     /// On December 25 (`today` as year, month, day), puts on the Christmas theme once that year; the player can change

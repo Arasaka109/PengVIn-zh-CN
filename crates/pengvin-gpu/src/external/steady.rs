@@ -114,5 +114,6 @@ fn image(width: u32, height: u32) -> Option<Arc<NativeImage>> {
     if steadied.as_ref().is_none_or(|image| [image.desc.width, image.desc.height] != [width, height]) {
         *steadied = Some(fresh_image(width, height, DXGI_R16G16B16A16_FLOAT, "the upscaler's colour with steady lights")?);
     }
+    steadied.as_ref()?.note_use();
     steadied.clone()
 }

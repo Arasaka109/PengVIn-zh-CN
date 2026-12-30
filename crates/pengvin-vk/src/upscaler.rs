@@ -67,6 +67,12 @@ pub(crate) fn paced() {
     PACED.fetch_add(1, Ordering::Relaxed);
 }
 
+/// Pictures Vulkan took for the screen since launch: the title's own and generated ones, without the
+/// repeats of Frame Warp. The screen may still skip one that a newer picture replaces.
+pub fn sent() -> u64 {
+    DIRECT.load(Ordering::Relaxed) + PACED.load(Ordering::Relaxed) + pengvin_win32::vk_thunk::dll_presents()
+}
+
 pub(crate) fn generation_state() -> (crate::vk::framegen::FrameGen, u64) {
     crate::vk::dlssg::state().unwrap_or_else(crate::vk::framegen::state)
 }

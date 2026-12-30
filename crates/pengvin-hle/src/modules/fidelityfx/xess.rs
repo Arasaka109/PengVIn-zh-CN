@@ -230,11 +230,11 @@ fn create(api: &Api, desc: &CreateUpscale, preset: Fsr4Preset) -> Result<Context
     let vk = VkContext::global().map_err(|e| e.to_string())?;
     let quality = match preset {
         Fsr4Preset::NativeAA => 106,
-        Fsr4Preset::UltraQuality => 104,
-        Fsr4Preset::Quality => 103,
-        Fsr4Preset::Balanced => 102,
-        Fsr4Preset::Performance => 101,
-        Fsr4Preset::UltraPerformance => 100,
+        Fsr4Preset::UltraQuality | Fsr4Preset::Custom(77..) => 104,
+        Fsr4Preset::Quality | Fsr4Preset::Custom(67..) => 103,
+        Fsr4Preset::Balanced | Fsr4Preset::Custom(59..) => 102,
+        Fsr4Preset::Performance | Fsr4Preset::Custom(50..) => 101,
+        Fsr4Preset::UltraPerformance | Fsr4Preset::Custom(_) => 100,
     };
     let mut handle = 0;
     check("xessVKCreateContext", unsafe {

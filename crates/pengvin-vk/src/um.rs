@@ -81,6 +81,9 @@ pengvin_core::switch!(FEW_STOPS = "dev.gpu.few_stops", Nvk, Live,
 /// there memory moves as it does without the switch.
 const SHORT_FROM: u64 = 4 * RESIDENCY_STEP;
 const SHORT_UNTIL: u64 = RESIDENCY_STEP;
+/// How long less than that may wait beside free room before the card counts as short as well, for as long again at most. A card
+/// that is never idle refuses memory without a use seen every time, and while it waits the streamed models give up their share.
+const SHORT_AFTER_TICKS: u32 = 50;
 static CARD_SHORT: AtomicBool = AtomicBool::new(false);
 
 fn card_short() -> bool {
@@ -4014,6 +4017,10 @@ struct Mirror {
     pressure: nvk::Pressure,
     last_shortage: Option<std::time::Instant>,
     shortages: u64,
+    /// [`SHORT_FROM`] was reached and [`SHORT_UNTIL`] not yet.
+    short: bool,
+    /// Since which tick at least [`SHORT_UNTIL`] waits in RAM.
+    waits_since: Option<u32>,
     seq: Option<u64>,
     snapshot: Snapshot,
     dirty: Vec<(usize, usize)>,
@@ -5042,7 +5049,14 @@ impl Um {
         }
         PRESSED.store(picked.left_out || free < 2 * reserve, Ordering::Relaxed);
         GEOMETRY_WAITS.store(picked.waits, Ordering::Relaxed);
-        CARD_SHORT.store(picked.waits >= if card_short() { SHORT_UNTIL } else { SHORT_FROM }, Ordering::Relaxed);
+        mirror.short = picked.waits >= if mirror.short { SHORT_UNTIL } else { SHORT_FROM };
+        let fits = free >= before_streaming + picked.waits;
+        let waited = (fits && picked.waits >= SHORT_UNTIL)
+            .then(|| tick.wrapping_sub(*mirror.waits_since.get_or_insert(tick)));
+        if waited.is_none_or(|ticks| ticks >= 2 * SHORT_AFTER_TICKS) {
+            mirror.waits_since = None;
+        }
+        CARD_SHORT.store(mirror.short || waited.is_some_and(|ticks| ticks >= SHORT_AFTER_TICKS), Ordering::Relaxed);
         GEOMETRY_COLD_WAITS.store(picked.cold_waits, Ordering::Relaxed);
         if !picked.refused.is_empty() {
             tell_refused(snapshot, &picked.refused);

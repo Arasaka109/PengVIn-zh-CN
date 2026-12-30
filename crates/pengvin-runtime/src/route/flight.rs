@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use pengvin_core::bench_stats::ShaderObjectCache;
 use pengvin_core::measurement::rush_hour::{COOLDOWN, DURATION, Failure, WARMUP};
 use pengvin_game::pad_effects::BenchmarkControl;
-use pengvin_vk::hud::{BenchmarkLayer, Labels, Report, ResultsExport};
+use pengvin_vk::hud::{BenchmarkLayer, Curtain, Labels, Report, ResultsExport};
 use pengvin_probe::Mutex;
 
 use super::{Ped, Scene, World, call, flag, lock, put, rush_hour, stamp, turn_to, vector};
@@ -604,8 +604,11 @@ static BENCHMARK_READY: AtomicBool = AtomicBool::new(false);
 /// Whether a run was asked for and is not done; until then no flight code runs on the script thread.
 static BENCHMARK_ACTIVATED: AtomicBool = AtomicBool::new(false);
 static BENCHMARK_LOADING: AtomicBool = AtomicBool::new(false);
+/// The loading curtain is up for the way back after a benchmark, not for its start.
+static BENCHMARK_GOING_BACK: AtomicBool = AtomicBool::new(false);
 static ASKS: AtomicU64 = AtomicU64::new(0);
 static BENCHMARK_PREPARING: AtomicBool = AtomicBool::new(false);
+static BENCHMARK_BEHIND_PAUSE: AtomicBool = AtomicBool::new(false);
 static BENCHMARK_PREPARATION: Mutex<Option<BenchmarkPreparation>> = Mutex::new(None);
 static BENCHMARK_PREPARATION_ERROR: Mutex<Option<(Instant, Arc<str>)>> = Mutex::new(None);
 static FLIGHT: Mutex<Option<Flight>> = Mutex::new(None);
@@ -916,9 +919,9 @@ impl Screen {
         }
     }
 
-    fn report(&self, curtain: bool) -> Option<BenchmarkLayer> {
-        if curtain {
-            return Some(BenchmarkLayer::Curtain);
+    fn report(&self, curtain: Option<Curtain>) -> Option<BenchmarkLayer> {
+        if let Some(curtain) = curtain {
+            return Some(BenchmarkLayer::Curtain(curtain));
         }
         let card = self.card.as_ref()?;
         Some(BenchmarkLayer::Results(card.report.clone(), card.export, card.focus, labels()))
@@ -1004,7 +1007,7 @@ fn labels() -> Labels {
 
 pub fn benchmark_layer() -> BenchmarkLayer {
     if requested() {
-        if let Some(layer) = lock(&SCREEN).report(benchmark_curtain_active()) {
+        if let Some(layer) = lock(&SCREEN).report(benchmark_curtain()) {
             return layer;
         }
         if let Some(reason) = benchmark_preparation_error() {
@@ -1149,7 +1152,24 @@ pub(crate) fn enable_benchmark() {
 }
 
 pub fn benchmark_curtain_active() -> bool {
-    BENCHMARK_LOADING.load(Ordering::Acquire) || BENCHMARK_PREPARING.load(Ordering::Acquire)
+    benchmark_curtain().is_some()
+}
+
+fn benchmark_curtain() -> Option<Curtain> {
+    if !BENCHMARK_LOADING.load(Ordering::Acquire) {
+        return BENCHMARK_PREPARING.load(Ordering::Acquire).then_some(Curtain::Loading);
+    }
+    if BENCHMARK_GOING_BACK.load(Ordering::Acquire) {
+        Some(Curtain::GoingBack)
+    } else {
+        Some(Curtain::Loading)
+    }
+}
+
+/// Hides the world while the title puts the player back where they were before the benchmark.
+fn show_going_back_curtain() {
+    BENCHMARK_GOING_BACK.store(true, Ordering::Release);
+    BENCHMARK_LOADING.store(true, Ordering::Release);
 }
 
 pub fn benchmark_preparation_error() -> Option<Arc<str>> {
@@ -1347,6 +1367,9 @@ impl Benchmark {
     }
 
     fn set_curtain(&self, shown: bool, reason: &str, reveal: Option<(u32, Pose)>) {
+        if shown {
+            BENCHMARK_GOING_BACK.store(false, Ordering::Release);
+        }
         update_curtain(&BENCHMARK_LOADING, shown, || {
             let at_ns = self.hooks.now();
             let present_id = latest_present_id();
@@ -1817,7 +1840,14 @@ fn service_benchmark_preparation() {
     *pending = None;
     let result = route.and_then(|route| {
         let hooks = *BENCHMARK_HOOKS.get().ok_or("no benchmark evidence sink")?;
-        replace_with_benchmark(&mut lock(&FLIGHT), hooks, request, || Ok(route))
+        let mut slot = lock(&FLIGHT);
+        replace_with_benchmark(&mut slot, hooks, request, || Ok(route))?;
+        // Without a saved place the last run never got past the title's first menu, which is not a pause.
+        let reached_play = slot.as_ref().is_some_and(|flight| flight.return_to.is_some());
+        if matches!(request, BenchmarkRequest::RunAgain) && reached_play && title_menu_open() {
+            BENCHMARK_BEHIND_PAUSE.store(true, Ordering::Release);
+        }
+        Ok(())
     });
     if let Err(why) = result {
         tracing::warn!(%why, "benchmark preparation failed");
@@ -1864,6 +1894,11 @@ fn replace_with_benchmark(
     Ok(())
 }
 
+/// Whether a repeated run has just begun to wait behind the pause menu that Escape opened when it stopped the last one.
+pub fn take_benchmark_behind_pause() -> bool {
+    BENCHMARK_BEHIND_PAUSE.load(Ordering::Acquire) && BENCHMARK_BEHIND_PAUSE.swap(false, Ordering::AcqRel)
+}
+
 /// The return teleport needs a running world; an open menu would stall it until the tick cap.
 fn title_menu_open() -> bool {
     rico::keyboard_events::capture().menu
@@ -1874,7 +1909,7 @@ pub fn restore_after_benchmark() -> Result<(), String> {
     let flight = slot.as_mut().ok_or("no benchmark flight")?;
     flight.request_restore()?;
     if matches!(flight.phase, Phase::RestoreRequested) && !title_menu_open() {
-        BENCHMARK_LOADING.store(true, Ordering::Release);
+        show_going_back_curtain();
     }
     Ok(())
 }
@@ -2226,7 +2261,7 @@ impl Flight {
                 } else {
                     state.restore_conditions(n, true);
                     let (at, heading) = (state.at, state.heading);
-                    BENCHMARK_LOADING.store(true, Ordering::Release);
+                    show_going_back_curtain();
                     self.phase = Phase::Restore(Teleport::new(n, at, heading));
                 }
             }

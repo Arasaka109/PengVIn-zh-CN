@@ -568,7 +568,7 @@ pub(crate) fn frame_number_row_bounds(canvas: &Canvas, at: (i32, i32)) -> (usize
 pub enum BenchmarkLayer {
     #[default]
     None,
-    Curtain,
+    Curtain(super::results::Curtain),
     Landing(std::sync::Arc<BenchmarkAvailability>, Labels),
     PreparationError(std::sync::Arc<str>),
     /// The gym screens' typing test (`keyboard_events::typing`): the word to type, large.

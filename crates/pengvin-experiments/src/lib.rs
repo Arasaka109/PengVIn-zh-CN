@@ -39,7 +39,7 @@ use std::{
 pub use cache::{cache_size, clear_cache};
 pub use evidence::{Diagnosis, ReportIssue};
 pub use executor::Report;
-pub use model::{Config, Effective};
+pub use model::{Config, Effective, crashed};
 pub use sandbox::Profile;
 pub use study::{Precompile, Scalar};
 type ProfileLoader = dyn Fn(Option<&str>) -> Result<Profile> + Send + Sync;

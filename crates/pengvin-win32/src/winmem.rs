@@ -1236,6 +1236,12 @@ fn local_free(p: *mut c_void) -> bool {
     ours
 }
 
+/// Takes a `GlobalAlloc` block over from the title: `LocalFree` and `GlobalReAlloc` refuse it
+/// from here on, and the caller frees it. False for anything else.
+pub(crate) fn local_take(p: *mut c_void) -> bool {
+    crate::locked(&LOCAL).remove(&(p as usize)).is_some()
+}
+
 pub mod exports {
     use super::*;
 

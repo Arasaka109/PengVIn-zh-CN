@@ -33,6 +33,8 @@ const CAR: [f32; 3] = [-792.8, -17.5, 2.15];
 const DOOR: [f32; 3] = [-794.45, -17.35, 2.2];
 const ENTER: f32 = 13.35;
 const ENTER_REACH: f32 = 1.8;
+/// The title starts to board within 0.7 s of a press that counts. A press it missed is given again after this.
+const ENTER_AGAIN: f32 = 0.9;
 const DEPARTURE: f32 = DRIVE as f32 - 0.2;
 const ENTRY_GRACE: f32 = 1.5;
 const PARK: f32 = EXIT as f32 - 0.4;
@@ -655,9 +657,14 @@ fn walk(
     stick: &mut LookStick,
     dt: f32,
     forward: [f32; 3],
+    car: Option<[f32; 3]>,
 ) {
     let mut input = Pad::default();
     let yaw = stick.follow(t, dt, forward, &mut input);
+    if car.is_some() && stick.entered_at.is_some_and(|start| t >= start + ENTER_AGAIN) {
+        tracing::info!(t, "Rush hour: getting in again");
+        stick.entered_at = None;
+    }
     let shots = [6.22, 8.02, 9.8, 10.35];
     let aim = (5.32..6.85).contains(&t) || (7.23..8.6).contains(&t) || (9.06..10.8).contains(&t);
     if at[0] <= -757.7 && t < -0.6 && stick.vault.is_none() {
@@ -703,6 +710,16 @@ fn walk(
         if !aim {
             velocity(n, ped, vx, vy);
         }
+    }
+    // The title boards the car the stick points at. With the stick at rest it can take the one queued behind instead.
+    if let Some(car) = car
+        && stick.entered_at.is_some_and(|start| t < start + 0.6)
+    {
+        let (dx, dy) = (car[0] - at[0], car[1] - at[1]);
+        let length = dx.hypot(dy).max(0.01);
+        let (s, c) = yaw.sin_cos();
+        input.left_x = (dx * c + dy * s) / length;
+        input.left_y = (dy * c - dx * s) / length;
     }
     controls(Some(input));
 }
@@ -790,6 +807,10 @@ pub(super) enum Step {
     Playing(f32),
 }
 
+fn title_clock(n: &Natives<'_>) -> u32 {
+    call(n, Native::GetGameTimer, &[], 1)[0] as u32
+}
+
 pub(super) struct Run {
     ped: Ped,
     waiting: Instant,
@@ -799,7 +820,10 @@ pub(super) struct Run {
     waiting_for: Option<&'static str>,
     car: Option<Ped>,
     getaway: Option<Ped>,
-    started: Option<Instant>,
+    /// The title's clock (GET_GAME_TIMER) when the lap started. Below 15 FPS it runs slower than the wall clock, and
+    /// throws, steps and turns take the title's time.
+    started: Option<u32>,
+    ticked: Option<Instant>,
     last: f32,
     checks: Checks,
     /// When the last frame of 100 ms or more ended.
@@ -842,6 +866,7 @@ impl Run {
             car: None,
             getaway: None,
             started: None,
+            ticked: None,
             last: -WARMUP,
             checks: Checks {
                 next: -WARMUP,
@@ -996,7 +1021,7 @@ impl Run {
                     .map_err(|why| (Failure::Loading, why))?;
                 tracing::info!(player=?n.coords(self.ped), car=?n.coords(car), "Rush hour ready");
                 rain(n, 0.);
-                self.started = Some(Instant::now());
+                self.started = Some(title_clock(n));
                 return Ok(Step::Started);
             }
         } else if self.spawn.is_some() {
@@ -1033,7 +1058,8 @@ impl Run {
             traffic(n);
             return self.load(n);
         };
-        let elapsed = started.elapsed().as_secs_f32();
+        let elapsed = title_clock(n).wrapping_sub(started) as f32 / 1000.;
+        let frame = self.ticked.replace(Instant::now()).map_or(0., |ticked| ticked.elapsed().as_secs_f32());
         let t = elapsed - WARMUP;
         traffic(n);
         let first = self.car.expect("the car is ready");
@@ -1045,7 +1071,8 @@ impl Run {
             first
         };
         let at = n.coords(self.ped);
-        let out = vehicle_of(n, self.ped) != car;
+        let vehicles = lane::Vehicles::read(n, self.ped, first, self.getaway);
+        let out = vehicles.current != car;
         if out != self.view_held {
             self.view_held = out;
             hold_view(n, out);
@@ -1080,9 +1107,9 @@ impl Run {
             }
         }
         self.lights.advance(n, t);
-        self.lane.reserve(n, self.ped, first, self.getaway, t);
+        self.lane.reserve(n, self.ped, &vehicles, t);
         if t < DURATION && (out || (PARK - 1.0..PARK + 3.).contains(&t)) {
-            self.lane.cross(n, self.ped, at, first, self.getaway, t);
+            self.lane.cross(n, self.ped, at, &vehicles, t);
         } else {
             self.lane.resume(n);
         }
@@ -1095,7 +1122,7 @@ impl Run {
         let last = self.last;
         let dt = t - last;
         self.last = t;
-        if dt >= 0.1 && t >= 0. {
+        if frame >= 0.1 && t >= 0. {
             self.long_frame_ended = Some(t);
         }
         if last < 42. && t >= 42. {
@@ -1117,12 +1144,13 @@ impl Run {
                     format!("The player jumped at {t:.1} s near {at:?}"),
                 ));
             }
-            walk(n, self.ped, last, t, at, &mut self.stick, dt, forward);
+            let boards = vehicles.on_foot().then(|| n.coords(first));
+            walk(n, self.ped, last, t, at, &mut self.stick, dt, forward, boards);
             on_foot(t)
         } else if (PARK..LAUNCH).contains(&t) {
             self.boarded = false;
             self.waiting_entry = false;
-            self.pursuit.tick(n, first, at, last, t)?;
+            self.pursuit.tick(n, first, at, vehicles.on_foot(), last, t)?;
             pursuit::target(t)
         } else {
             let start = if t >= LAUNCH { LAUNCH } else { DEPARTURE };
@@ -1168,6 +1196,9 @@ impl Run {
                 ?camera,
                 ?forward,
                 ?in_car,
+                ?car,
+                current = ?vehicles.current,
+                entering = ?vehicles.entering,
                 running = call(n, Native::IsRunning, &self.ped, 1)[0] & 255 != 0,
                 sprinting = call(n, Native::IsSprinting, &self.ped, 1)[0] & 255 != 0,
                 engine = in_car && call(n, Native::EngineRunning, &car, 1)[0] & 255 != 0,
@@ -1219,6 +1250,7 @@ impl Run {
             call(n, Native::ResetJunction, &[*id], 0);
         }
         self.lane.resume(n);
+        self.lane.release(n);
         rain(n, -1.);
         let [a, b] = self.ped;
         let present = call(n, Native::DoesEntityExist, &self.ped, 1)[0] & 255 != 0;

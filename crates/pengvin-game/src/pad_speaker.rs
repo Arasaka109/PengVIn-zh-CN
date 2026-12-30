@@ -41,7 +41,7 @@ extern "win64" fn scanner_voice(
     handle: usize,
     settings: usize,
 ) -> usize {
-    if active_index().is_some() && settings != 0 {
+    if active_index().is_some() && crate::haptics::police_radio() && settings != 0 {
         // SAFETY: the verified call passes the title's initialized settings;
         // the corresponding PS5 field is the byte at +0x394.
         unsafe { std::ptr::write((settings + 0x394) as *mut u8, 6) };
@@ -57,7 +57,7 @@ extern "win64" fn scanner_positional_voice(
     handle: usize,
     settings: usize,
 ) -> usize {
-    if active_index().is_some() && settings != 0 {
+    if active_index().is_some() && crate::haptics::police_scanner() && settings != 0 {
         // SAFETY: this call passes the same initialized voice-settings type.
         unsafe { std::ptr::write((settings + 0x394) as *mut u8, 6) };
     }

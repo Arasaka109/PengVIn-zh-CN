@@ -249,6 +249,24 @@ shaders! {
         uses_raw_desc: true,
     }
 
+    jump_flood("jump_flood.comp", []) {
+        stage: Compute(Raw, F32),
+        matches: compute::JUMP_FLOOD,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 0,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    wind_field("wind_field.comp", []) {
+        stage: Compute(Raw, F32),
+        matches: compute::WIND_FIELD,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 216,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
     fluid_projection("fluid_projection.comp", []) {
         stage: Compute(Raw, F32),
         matches: fluid_projection::matches,
@@ -2302,9 +2320,36 @@ shaders! {
         uses_raw_desc: false,
     }
 
+    shadow_dilate_3_gfx12("shadow_dilate.comp", ["-DPENGVIN_GFX12", "-DREACH=3"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::SHADOW_DILATE_3,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 448,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    shadow_dilate_1_gfx12("shadow_dilate.comp", ["-DPENGVIN_GFX12", "-DREACH=1"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::SHADOW_DILATE_1,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 256,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
+    shadow_dilate_gfx12("shadow_dilate.comp", ["-DPENGVIN_GFX12"]) {
+        stage: Compute(Raw, F32),
+        matches: compute::SHADOW_DILATE_5,
+        architectures: &[Architecture::Rdna4],
+        lds_dwords: 2432,
+        uses_raw_desc: true,
+        automatic: true,
+    }
+
     shadow_dilate_nvk("shadow_dilate.comp", []) {
         stage: Compute(Module, Card),
-        matches: shadow_dilate::matches,
+        matches: compute::SHADOW_DILATE_5,
         architectures: &[Architecture::Nvk],
         lds_dwords: 2304,
         uses_raw_desc: false,
@@ -2312,7 +2357,7 @@ shaders! {
 
     shadow_dilate_nvk_heap("shadow_dilate.comp", ["-DPENGVIN_NVK_HEAP"]) {
         stage: Compute(Module, Card),
-        matches: shadow_dilate::matches,
+        matches: compute::SHADOW_DILATE_5,
         architectures: &[Architecture::NvkHeap],
         lds_dwords: 2304,
         uses_raw_desc: false,

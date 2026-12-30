@@ -48,7 +48,7 @@ pub struct Inputs {
 
 /// The file jobs ([`file_jobs`]) and the pass jobs ([`pair_jobs`]) a full pass plans, as its
 /// stamp names them. A change to what either plans changes its name here.
-const JOB_KINDS: &[u8] = b"\0jobs: files v2, drawn masked and dual-source\0jobs: effect passes v1";
+const JOB_KINDS: &[u8] = b"\0jobs: files v2, drawn masked and dual-source\0jobs: effect passes v1\0jobs: mip biases v1";
 
 pub fn native_shader_hash(automatic: bool) -> Option<blake3::Hash> {
     super::native::hash(automatic)
@@ -429,6 +429,16 @@ impl Ready {
             Ready::Variant(pso, targets) => pso.variant_key(targets),
             Ready::Compute(cs, counted) => Some(pipeline::compute_key(cs, *counted)),
             Ready::Merged(_, counted) => Some(pipeline::merged_compute_key(&self.members(), *counted)),
+        }
+    }
+
+    /// Its record names what one upscaler quality draws with, and playing writes that record too:
+    /// it says nothing about the other qualities.
+    fn has_mip_biases(&self) -> bool {
+        match self {
+            Ready::Shipped(s) => s.has_mip_biases(),
+            Ready::Variant(pso, _) => pso.has_mip_biases(),
+            Ready::Compute(..) | Ready::Merged(..) => false,
         }
     }
 
@@ -3682,9 +3692,8 @@ fn build_prepared(
                 let started = Instant::now();
                 let vk = super::backend::initialized().unwrap();
                 let catalog = vk.object_store.catalog.as_ref().filter(|_| vk.keeps_objects());
-                let skip =
-                    !matches!(ready, Ready::Merged(..)) && catalog.is_some_and(|c| c.covered(&key))
-                        || ready.covered_by_group(vk);
+                let recorded = !matches!(ready, Ready::Merged(..)) && !ready.has_mip_biases();
+                let skip = recorded && catalog.is_some_and(|c| c.covered(&key)) || ready.covered_by_group(vk);
                 let (((built, refusal), objects, recovered), inside) = super::backend::time_job(|| {
                     super::object_store::catalog::recording(|| {
                         if skip {
@@ -3914,27 +3923,47 @@ fn adding<I, K: Copy + Eq + std::hash::Hash>(made: &mut HashSet<K>, candidates: 
 /// The title resolves an ordinary shadow draw before it can batch it. The journal only
 /// holds that ordinary use. Plan one more job per distinct batched mesh stage, without
 /// replacing the journal entry or making its key depend on this host's batching support.
-fn shadow_jobs(programs: &Programs, made: &mut HashSet<ObjectKey>) -> Vec<Job> {
+fn shadow_jobs(programs: &Programs, made: &mut HashSet<ObjectKey>) -> Result<Vec<Job>, String> {
     if !super::SHADOW_BATCH.load(Ordering::Relaxed) {
-        return Vec::new();
+        return Ok(Vec::new());
     }
     let gfx = super::backend::shader_target().gfx;
-    let candidates = programs.uses.iter().enumerate().flat_map(|(i, u)| {
+    let wanted = |u: &Use| {
         let colors = matches!(gfx, pengvin_shader::HostGfx::Gfx10_3 | pengvin_shader::HostGfx::Gfx11 | pengvin_shader::HostGfx::Gfx12) && u.targets.count != 0 && u.targets.topology_type == 0;
-        if u.kind != first_use::GRAPHICS || !(colors || u.targets.mesh_pass(gfx)) || u.targets.mesh_statistics
-            || u.targets.masked && u.targets.count == 0
-        {
-            return [None, None];
-        }
-        let Some(pso) = u.origin.and_then(|id| replay(programs, id).ok()) else { return [None, None] };
+        (colors || u.targets.mesh_pass(gfx)) && !u.targets.mesh_statistics && !(u.targets.masked && u.targets.count == 0)
+    };
+    let candidates = replayed(programs, wanted, |i, u, pso| {
         let rows = Targets { mesh_rows: true, ..u.targets };
         let table = Targets { mesh_table: true, ..u.targets };
         [
-            (u.targets.mesh_pass(gfx) && pso.batches_mesh(&u.targets)).then(|| (Job::Shadow(i), pipeline::stage_keys(&pso, &rows))),
-            pipeline::rows::may_take_rows(&pso, &u.targets).then(|| (Job::Table(i), pipeline::stage_keys(&pso, &table))),
+            (u.targets.mesh_pass(gfx) && pso.batches_mesh(&u.targets)).then(|| (Job::Shadow(i), pipeline::stage_keys(pso, &rows))),
+            pipeline::rows::may_take_rows(pso, &u.targets).then(|| (Job::Table(i), pipeline::stage_keys(pso, &table))),
         ]
-    });
-    adding(made, candidates.flatten())
+    })?;
+    Ok(adding(made, candidates.into_iter().flatten().flatten()))
+}
+
+/// What `each` makes of the graphics first uses `wanted`, in their order, given each one's index and
+/// pipeline. Uses share pipelines: every pipeline is replayed once.
+fn replayed<R: Send>(
+    programs: &Programs,
+    wanted: impl Fn(&Use) -> bool,
+    each: impl Fn(usize, &Use, &PipelineState) -> R + Sync,
+) -> Result<Vec<R>, String> {
+    let mut by_origin: BTreeMap<[u8; 32], Vec<usize>> = BTreeMap::new();
+    for (i, u) in programs.uses.iter().enumerate().filter(|(_, u)| u.kind == first_use::GRAPHICS && wanted(u)) {
+        if let Some(origin) = u.origin {
+            by_origin.entry(origin).or_default().push(i);
+        }
+    }
+    let by_origin: Vec<_> = by_origin.into_iter().collect();
+    let made = chunked(&by_origin, |(origin, uses)| {
+        let Ok(pso) = replay(programs, *origin) else { return Vec::new() };
+        uses.iter().map(|&i| (i, each(i, &programs.uses[i], &pso))).collect()
+    })?;
+    let mut made: Vec<_> = made.into_iter().flatten().collect();
+    made.sort_unstable_by_key(|(i, _)| *i);
+    Ok(made.into_iter().map(|(_, made)| made).collect())
 }
 
 /// A stage object as [`pipeline::stage_keys`] names it.
@@ -3952,11 +3981,21 @@ fn drawn_keys(programs: &Programs, source: Material, drawn: u8, materials: &mut 
 }
 
 fn chunked<T: Sync, R: Send>(items: &[T], each: impl Fn(&T) -> R + Sync) -> Result<Vec<R>, String> {
-    let (per, each) = (items.len().div_ceil(compiler::pass_threads()).max(1), &each);
-    std::thread::scope(|scope| {
-        let parts: Vec<_> = items.chunks(per).map(|chunk| scope.spawn(move || chunk.iter().map(each).collect::<Vec<R>>())).collect();
+    let next = AtomicUsize::new(0);
+    let work = || {
+        let mut done = Vec::new();
+        loop {
+            let at = next.fetch_add(1, Ordering::Relaxed);
+            let Some(item) = items.get(at) else { return done };
+            done.push((at, each(item)));
+        }
+    };
+    let mut rows = std::thread::scope(|scope| {
+        let parts: Vec<_> = (0..compiler::pass_threads().min(items.len())).map(|_| scope.spawn(work)).collect();
         super::shipped::collect_chunks(parts)
-    })
+    })?;
+    rows.sort_unstable_by_key(|(at, _)| *at);
+    Ok(rows.into_iter().map(|(_, row)| row).collect())
 }
 
 type FileJobs = (Vec<Job>, usize, HashSet<ObjectKey>, BuiltPasses);
@@ -3987,11 +4026,7 @@ fn file_jobs(programs: &Programs, mut made: HashSet<ObjectKey>) -> Result<FileJo
         (k, native, drawings, materials)
     })?;
     made.extend(looked.iter().flat_map(|(_, own, _, _)| own.iter().copied()));
-    for u in programs.uses.iter().filter(|u| u.kind == first_use::GRAPHICS) {
-        if let Some(pso) = u.origin.and_then(|o| replay(programs, o).ok()) {
-            made.extend(pipeline::stage_keys(&pso, &u.targets));
-        }
-    }
+    made.extend(replayed(programs, |_| true, |_, u, pso| pipeline::stage_keys(pso, &u.targets))?.into_iter().flatten());
     let materials = adding(&mut made, looked.iter_mut().flat_map(|(_, _, _, jobs)| jobs.drain(..)));
     let with_files = looked.iter().filter(|(_, _, f, _)| f[0].is_some()).count();
     let built = looked
@@ -4081,7 +4116,8 @@ fn plan_from_files(programs: &mut Programs, game: &Path, batched: HashSet<Object
     programs.laid.clear();
     let files_read = started.elapsed();
     let started = Instant::now();
-    programs.layouts = pipeline::file_layouts(&programs.db, &programs.files, threads)?;
+    let fetched = pipeline::out_of_line(&programs.files, threads)?;
+    programs.layouts = pipeline::file_layouts(&programs.db, &programs.files, &fetched, threads)?;
     let recovered = programs.layouts.len();
     let declared = super::ui_layouts::read(game, &EMBEDDED, &read.techniques)?;
     if declared.is_empty() && !read.techniques.is_empty() {
@@ -4096,12 +4132,12 @@ fn plan_from_files(programs: &mut Programs, game: &Path, batched: HashSet<Object
     // technique of the table names, those `by_file` gives no one layout among them.
     let ui = super::ui_layouts::files_named(&declared, &read.techniques);
     let shared = super::ui_layouts::shared(&declared);
-    let mut again = super::code_layouts::passes(&shared, &programs.pairs, &programs.files, |file, bytes| ui.contains(file) && pipeline::fetches_out_of_line(bytes));
+    let mut again = super::code_layouts::passes(&shared, &programs.pairs, &programs.files, |file| ui.contains(file) && fetched.contains_key(file));
     note(&format!("the title's UI table has {} different input layouts: {} passes to try with them", shared.len(), again.len()));
     let reading = Instant::now();
     match super::code_layouts::read(game, &EMBEDDED, threads)? {
         Some(found) => {
-            let wants = |file: &[u8; 16], bytes: &[u8]| !ui.contains(file) && pipeline::fetches_out_of_line(bytes);
+            let wants = |file: &[u8; 16]| !ui.contains(file) && fetched.contains_key(file);
             let more = super::code_layouts::passes(&found.layouts, &programs.pairs, &programs.files, wants);
             note(&format!(
                 "the title's code makes {} input layouts from constants, at all but {} of {} places: {} passes to try with them ({:.1} s)",
@@ -4121,20 +4157,23 @@ fn plan_from_files(programs: &mut Programs, game: &Path, batched: HashSet<Object
     }
     let files = &programs.files;
     use pengvin_shader::linkage::InputElement;
-    let fits = |file: &[u8; 16], r: &[InputElement], t: &[InputElement]| files.get(file).is_some_and(|f| pipeline::declares_what_is_read(f, r, t));
+    let fits = |file: &[u8; 16], r: &[InputElement], t: &[InputElement]| files.get(file).zip(fetched.get(file)).is_some_and(|(f, vs)| pipeline::declares_what_is_read(f, vs, r, t));
     let (from_table, left) = super::ui_layouts::put_over(&mut programs.layouts, table, fits);
     if left != 0 {
         note(&format!(
             "{left} vertex files keep the input layout of the archive's pipelines: the title's UI table reads an input of theirs from another place"
         ));
     }
+    let layouts_made = started.elapsed();
+    let started = Instant::now();
     let (mut jobs, with_files, mut made, built) = file_jobs(programs, batched)?;
     note(&format!(
-        "shader files: {} read, {} of them an entry's or a pass's ({:.1} s), {recovered} vertex files with an input layout from the archive's pipelines, {from_table} with the one the title's UI table gives, {} in all; {} graphics entries also built with their stages from them, of {with_files} with a file for every stage ({:.1} s)",
+        "shader files: {} read, {} of them an entry's or a pass's ({:.1} s), {recovered} vertex files with an input layout from the archive's pipelines, {from_table} with the one the title's UI table gives, {} in all ({:.1} s); {} graphics entries also built with their stages from them, of {with_files} with a file for every stage ({:.1} s)",
         read.read,
         programs.files.len(),
         files_read.as_secs_f64(),
         programs.layouts.len(),
+        layouts_made.as_secs_f64(),
         jobs.iter().filter(|job| matches!(job, Job::Files(..))).count(),
         started.elapsed().as_secs_f64()
     ));
@@ -4748,9 +4787,10 @@ pub fn run(
         ));
     }
     let mut batched = HashSet::new();
-    let shadows = shadow_jobs(&programs, &mut batched);
+    let opened = t0.elapsed();
+    let shadows = shadow_jobs(&programs, &mut batched)?;
     if !shadows.is_empty() {
-        note(&format!("{} distinct batched draws from the first uses", shadows.len()));
+        note(&format!("{} distinct batched draws from the first uses ({:.1} s)", shadows.len(), (t0.elapsed() - opened).as_secs_f64()));
         played.extend(&shadows);
         jobs.extend(shadows);
     }
@@ -4820,6 +4860,7 @@ pub fn run(
         WorkQueue::Standard(Box::new(PrecompileQueue::new(items, |&(job, words)| job_work(&programs.uses, job, words))))
     };
     drop(sizing);
+    note(&format!("{total} jobs planned {:.1} s after the start, {:.1} s of it before the first uses' batched draws", t0.elapsed().as_secs_f64(), opened.as_secs_f64()));
     let building = span_us("prep.build_us");
     let (tick, updates) = mpsc::sync_channel(1);
     let shared = Arc::new(Shared {

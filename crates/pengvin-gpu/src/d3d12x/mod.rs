@@ -289,6 +289,7 @@ pub(crate) fn on_failure(report: fn(&str) -> !) {
 
 static ON_DEVICE_LOST: std::sync::OnceLock<fn(&str)> = std::sync::OnceLock::new();
 static ON_CARD_STOPPED: std::sync::OnceLock<fn(String)> = std::sync::OnceLock::new();
+static ON_FIRST_PRESENT: std::sync::OnceLock<fn()> = std::sync::OnceLock::new();
 
 pub fn on_shader_object_cache_opened(report: fn(pengvin_core::bench_stats::ShaderObjectCache)) {
     object_store::on_cache_opened(report);
@@ -300,6 +301,11 @@ pub fn shader_object_cache() -> Option<pengvin_core::bench_stats::ShaderObjectCa
 
 pub fn on_device_lost(tell: fn(&str)) {
     let _ = ON_DEVICE_LOST.set(tell);
+}
+
+/// Called once, when the title's first frame is on its way to the screen.
+pub fn on_first_present(tell: fn()) {
+    let _ = ON_FIRST_PRESENT.set(tell);
 }
 
 pub fn on_card_stopped(tell: fn(String)) {

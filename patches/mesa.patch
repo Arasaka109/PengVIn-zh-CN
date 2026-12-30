@@ -37886,7 +37886,7 @@ diff --git a/src/nouveau/vulkan/nvk_bvh.h b/src/nouveau/vulkan/nvk_bvh.h
 new file mode 100644
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_bvh.h
-@@ -0,0 +1,152 @@
+@@ -0,0 +1,153 @@
 +#ifndef NVK_BVH_H
 +#define NVK_BVH_H
 +
@@ -37895,6 +37895,7 @@ new file mode 100644
 +};
 +
 +#define BLOCK 128
++#define SLOTS 12
 +#define PAGE 0x480
 +#define NODE_INSTANCES 0xa0
 +#define NODE_TRIANGLES 0x60
@@ -42481,7 +42482,7 @@ diff --git a/src/nouveau/vulkan/nvk_event.h b/src/nouveau/vulkan/nvk_event.h
  #endif /* define NVK_EVENT_H */
 diff --git a/src/nouveau/vulkan/nvk_fan.comp b/src/nouveau/vulkan/nvk_fan.comp
 new file mode 100644
-index 0000000..cd0ecc9
+index 0000000..7953c70
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_fan.comp
 @@ -0,0 +1,301 @@
@@ -42494,8 +42495,6 @@ index 0000000..cd0ecc9
 +#define VK_USED_BUILD_FLAGS 0
 +#include "vk_bvh_helpers.h"
 +
-+#define WIDTH 12u
-+
 +layout(local_size_x = 32) in;
 +layout(push_constant, scalar) uniform Widen {
 +   uint64_t dst;
@@ -42507,6 +42506,7 @@ index 0000000..cd0ecc9
 +   uint page_start;
 +   uint size;
 +   uint ref_scheme;
++   uint width;
 +   uint boxes;
 +   uint cluster;
 +   uint slots;
@@ -42629,12 +42629,12 @@ index 0000000..cd0ecc9
 +void spare_tree(uint top, uint place)
 +{
 +   uint lane = gl_SubgroupInvocationID;
-+   if (lane > WIDTH)
++   if (lane > width)
 +      return;
-+   bool over = lane == WIDTH;
-+   uint first = leaf_start / BLOCK - 1 - WIDTH;
++   bool over = lane == width;
++   uint first = leaf_start / BLOCK - 1 - width;
 +   uint index = over ? top : first + lane;
-+   uint leaf = leaf_count - spares + lane * WIDTH;
++   uint leaf = leaf_count - spares + lane * width;
 +   uint64_t block = dst + BLOCK + uint64_t(index) * BLOCK;
 +   uvec2 cursor = uvec2(0);
 +   if (!over)
@@ -42647,10 +42647,11 @@ index 0000000..cd0ecc9
 +   node.w[5] = (cursor.y & 0x1ffff) | (over ? place : lane) << 28;
 +   node.w[6] = over ? 0u - top : top - index;
 +   node.w[7] = over ? first - top : 1;
-+   for (uint j = 0; j < WIDTH; j++) {
++   for (uint j = 0; j < SLOTS; j++) {
 +      node.w[8 + 2 * j] = NULL_LOW;
-+      node.w[9 + 2 * j] = over ? UNSEEN_HIGH : UNSEEN_HIGH | uint(LEAF_ONE_ITEM) << 24;
-+      if (!over)
++      node.w[9 + 2 * j] = j >= width ? NULL_HIGH :
++                          over       ? UNSEEN_HIGH : UNSEEN_HIGH | uint(LEAF_ONE_ITEM) << 24;
++      if (!over && j < width)
 +         Words(dst + slots).w[leaf + j] = leaf + j;
 +   }
 +   if (over)
@@ -42668,7 +42669,7 @@ index 0000000..cd0ecc9
 +   uint kids = left == VK_BVH_INVALID_NODE ? 0 : right == VK_BVH_INVALID_NODE ? 1 : 2;
 +   Child c = child(lane >= kids ? uint(VK_BVH_INVALID_NODE) : lane == 0 ? left : right);
 +   uint spare = index == 0 && spares != 0 ? 1 : 0;
-+   while (kids < WIDTH - spare) {
++   while (kids < width - spare) {
 +      float cost = subgroupMax(c.cost);
 +      if (cost < 0.0)
 +         break;
@@ -42735,7 +42736,7 @@ index 0000000..cd0ecc9
 +      words = mask != 0 ? child_words(bounds, box, exponents, tag, mask) :
 +                          uvec2(NULL_LOW, UNSEEN_HIGH | tag << 24);
 +   }
-+   if (lane < WIDTH) {
++   if (lane < SLOTS) {
 +      Words(block).w[8 + lane * 2] = words.x;
 +      Words(block).w[9 + lane * 2] = words.y;
 +   }
@@ -44631,10 +44632,10 @@ index d49a103..97dc784 100644
 
 diff --git a/src/nouveau/vulkan/nvk_refit.comp b/src/nouveau/vulkan/nvk_refit.comp
 new file mode 100644
-index 0000000..43e40fc
+index 0000000..52631aa
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_refit.comp
-@@ -0,0 +1,187 @@
+@@ -0,0 +1,186 @@
 +#version 460
 +#pragma use_vulkan_memory_model
 +#extension GL_KHR_shader_subgroup_basic : require
@@ -44643,8 +44644,6 @@ index 0000000..43e40fc
 +#define VK_USED_BUILD_FLAGS 0
 +#include "vk_bvh_helpers.h"
 +#include "nvk_bvh_instance.h"
-+
-+#define WIDTH 12u
 +
 +layout(local_size_x = 128) in;
 +layout(push_constant, scalar) uniform Refit {
@@ -44658,6 +44657,7 @@ index 0000000..43e40fc
 +   uint page_start;
 +   uint size;
 +   uint ref_scheme;
++   uint width;
 +   uint slots;
 +   uint reaches;
 +   uint instance_count;
@@ -44703,7 +44703,7 @@ index 0000000..43e40fc
 +child_high(uint node)
 +{
 +   uint lane = gl_SubgroupInvocationID;
-+   return lane < WIDTH ? Words(frame + BLOCK + uint64_t(node) * BLOCK).w[9 + 2 * lane] :
++   return lane < SLOTS ? Words(frame + BLOCK + uint64_t(node) * BLOCK).w[9 + 2 * lane] :
 +                         NULL_HIGH;
 +}
 +
@@ -44723,9 +44723,9 @@ index 0000000..43e40fc
 +{
 +   uint lane = gl_SubgroupInvocationID;
 +   uint nodes = Words(frame).w[20];
-+   uint first = leaf_start / BLOCK - 1 - WIDTH;
++   uint first = leaf_start / BLOCK - 1 - width;
 +   uint node = gl_WorkGroupID.x * 4 + gl_SubgroupID;
-+   if (node >= nodes + WIDTH)
++   if (node >= nodes + width)
 +      return;
 +   if (node >= nodes)
 +      node = first + node - nodes;
@@ -44778,7 +44778,7 @@ index 0000000..43e40fc
 +         now.w[6] = was.w[6];
 +         now.w[7] = to_children;
 +      }
-+      if (lane < WIDTH) {
++      if (lane < SLOTS) {
 +         uint tag = there ? high >> 24 : 0;
 +         uvec2 words = !there    ? uvec2(NULL_LOW, NULL_HIGH) :
 +                       mask != 0 ? child_words(b, box, exponents, tag, mask) :
@@ -45565,7 +45565,6 @@ new file mode 100644
 +#include "vk_bvh_helpers.h"
 +
 +#define LANES 32
-+#define WIDTH 12
 +#define CORNERS 9
 +
 +layout(local_size_x = LANES) in;
@@ -45579,16 +45578,17 @@ new file mode 100644
 +   uint page_start;
 +   uint size;
 +   uint ref_scheme;
++   uint width;
 +   uint boxes;
 +   uint cluster;
 +};
 +
 +#include "nvk_bvh.h"
 +
-+shared uint kid[LANES * WIDTH];
-+shared uint kid_left[LANES * WIDTH];
-+shared uint kid_right[LANES * WIDTH];
-+shared float kid_cost[LANES * WIDTH];
++shared uint kid[LANES * SLOTS];
++shared uint kid_left[LANES * SLOTS];
++shared uint kid_right[LANES * SLOTS];
++shared float kid_cost[LANES * SLOTS];
 +shared vec3 corner[LANES * CORNERS];
 +
 +bool is_box(uint id)
@@ -45623,7 +45623,7 @@ new file mode 100644
 +
 +void put_kid(uint slot, uint id)
 +{
-+   uint at = gl_LocalInvocationID.x * WIDTH + slot;
++   uint at = gl_LocalInvocationID.x * SLOTS + slot;
 +   kid[at] = id;
 +   kid_cost[at] = -1.0;
 +   if (!is_box(id))
@@ -45649,7 +45649,7 @@ new file mode 100644
 +
 +uint triangle_leaf(uint64_t addr, uint leaf, uint slot, out vk_aabb box)
 +{
-+   uint at = gl_LocalInvocationID.x * WIDTH + slot;
++   uint at = gl_LocalInvocationID.x * SLOTS + slot;
 +   uint id[3] = uint[3](kid[at], VK_BVH_INVALID_NODE, VK_BVH_INVALID_NODE);
 +   uint count = 1;
 +   if (is_box(id[0])) {
@@ -45727,14 +45727,14 @@ new file mode 100644
 +
 +void widen(vk_ir_box_node node, uint index, bool root)
 +{
-+   uint lane = gl_LocalInvocationID.x * WIDTH;
++   uint lane = gl_LocalInvocationID.x * SLOTS;
 +   bool instances = type == VK_GEOMETRY_TYPE_INSTANCES_KHR;
 +   uint kids = 0;
 +   for (uint k = 0; k < 2; k++)
 +      if (node.children[k] != VK_BVH_INVALID_NODE)
 +         put_kid(kids++, node.children[k]);
 +
-+   while (kids < WIDTH) {
++   while (kids < width) {
 +      uint widest = 0;
 +      float cost = -1.0;
 +      for (uint k = 0; k < kids; k++) {
@@ -45779,7 +45779,7 @@ new file mode 100644
 +             data + next_leaf * (instances ? 64 : BLOCK) - block, root ? 15 : node.flags >> 28,
 +             root ? 0 : (node.flags & 0x0fffffff) - index, next_inner - index);
 +
-+   for (uint k = 0; k < WIDTH; k++) {
++   for (uint k = 0; k < SLOTS; k++) {
 +      uvec2 words = uvec2(NULL_LOW, NULL_HIGH);
 +      if (k < kids) {
 +         uint id = kid[lane + k];
@@ -72104,7 +72104,25 @@ diff --git a/src/nouveau/compiler/nak/calc_instr_deps.rs b/src/nouveau/compiler/
  
          // Wait on rd/wr barriers
          if let Some(bar) = instr.deps.rd_bar() {
-@@ -846,13 +861,15 @@ impl BlockDelayScheduler<'_> {
+@@ -821,11 +836,15 @@ impl BlockDelayScheduler<'_> {
+ 
+         reg_uses.for_each_instr_dst_mut(instr, |i, u| {
+             for (orig, delay) in u.iter_writes() {
++                let next = &self.f[orig.loc];
+                 let l = self.sm.waw_latency(
+                     &instr.op,
+                     i,
+-                    !instr.pred.pred_ref.is_none(),
+-                    &self.f[orig.loc].op,
++                    // A predicated second write does not cancel the first
++                    // one, so it has to land after it just the same.
++                    !instr.pred.pred_ref.is_none()
++                        || !next.pred.pred_ref.is_none(),
++                    &next.op,
+                     orig.src_dst_idx as usize,
+                 );
+                 let s = self.dependency_to_cycle(loc, orig, *delay, l);
+@@ -846,13 +865,15 @@ impl BlockDelayScheduler<'_> {
                  min_start = max(min_start, s);
              }
  
@@ -72127,7 +72145,7 @@ diff --git a/src/nouveau/compiler/nak/calc_instr_deps.rs b/src/nouveau/compiler/
          });
  
          reg_uses.for_each_instr_pred_mut(instr, |c| {
-@@ -910,6 +927,7 @@ impl BlockDelayScheduler<'_> {
+@@ -910,6 +931,7 @@ impl BlockDelayScheduler<'_> {
              }
          }
  
@@ -72135,7 +72153,7 @@ diff --git a/src/nouveau/compiler/nak/calc_instr_deps.rs b/src/nouveau/compiler/
          self.current_cycle = min_start;
      }
  }
-@@ -946,6 +964,7 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
+@@ -946,6 +968,7 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
                  // We can safely assume that no barrier is active at the
                  // start and end of the block
                  bars: [0_u32; 6],
@@ -72143,7 +72161,7 @@ diff --git a/src/nouveau/compiler/nak/calc_instr_deps.rs b/src/nouveau/compiler/
                  current_cycle: 0_u32,
                  instr_cycles: &mut instr_cycles,
              };
-@@ -1010,7 +1029,7 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
+@@ -1010,7 +1033,7 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
          for (ip, i) in b.instrs.iter_mut().enumerate() {
              let delay = cycles[ip] - cycles.get(ip + 1).copied().unwrap_or(0);
              let delay: u8 = delay.try_into().expect("Delay overflow");
@@ -72152,7 +72170,7 @@ diff --git a/src/nouveau/compiler/nak/calc_instr_deps.rs b/src/nouveau/compiler/
          }
      }
  
-@@ -1043,7 +1062,7 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
+@@ -1043,7 +1066,7 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
          } else if matches!(instr.op, Op::SrcBar(_)) {
              instr.op = Op::Nop(OpNop { label: None });
              [instr].into()
@@ -72161,7 +72179,7 @@ diff --git a/src/nouveau/compiler/nak/calc_instr_deps.rs b/src/nouveau/compiler/
              // It's unclear exactly why but the blob inserts a Nop with a delay
              // of 2 after every instruction which has an exec latency.  Perhaps
              // it has something to do with .yld?  In any case, the extra 2
-@@ -1056,6 +1075,15 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
+@@ -1056,6 +1079,15 @@ fn calc_delays(f: &mut Function, sm: &ShaderModelInfo) -> u64 {
          }
      });
  
@@ -72177,7 +72195,7 @@ diff --git a/src/nouveau/compiler/nak/calc_instr_deps.rs b/src/nouveau/compiler/
      min_num_static_cycles
  }
  
-@@ -1079,8 +1107,8 @@ impl Shader<'_> {
+@@ -1079,8 +1111,8 @@ impl Shader<'_> {
                              instr.deps.set_wr_bar(0);
                              wt |= 1 << 0;
                          }
@@ -72188,7 +72206,7 @@ diff --git a/src/nouveau/compiler/nak/calc_instr_deps.rs b/src/nouveau/compiler/
                          {
                              instr.deps.set_rd_bar(1);
                              wt |= 1 << 1;
-@@ -1103,7 +1131,11 @@ impl Shader<'_> {
+@@ -1103,7 +1135,11 @@ impl Shader<'_> {
          } else {
              let mut min_num_static_cycles = 0u64;
              for f in &mut self.functions {
@@ -74140,10 +74158,10 @@ index 17e54d1..9c903a2 100644
 
  #ifdef __cplusplus
 diff --git a/src/nouveau/vulkan/nvk_acceleration_structure.c b/src/nouveau/vulkan/nvk_acceleration_structure.c
-index dba1c1f..429e49a 100644
+index dba1c1f..09475c5 100644
 --- a/src/nouveau/vulkan/nvk_acceleration_structure.c
 +++ b/src/nouveau/vulkan/nvk_acceleration_structure.c
-@@ -13,3 +13,688 @@ nvk_GetAccelerationStructureOpaqueCaptureDescriptorDataEXT(
+@@ -13,3 +13,697 @@ nvk_GetAccelerationStructureOpaqueCaptureDescriptorDataEXT(
  {
     return VK_SUCCESS;
  }
@@ -74182,7 +74200,6 @@ index dba1c1f..429e49a 100644
 +};
 +
 +#define NVK_BVH_BLOCK 128
-+#define NVK_BVH_WIDTH 12
 +#define NVK_BVH_INSTANCE_LEAF 64
 +#define NVK_BVH_BOX_LEAF 8
 +#define NVK_BVH_PAGE 0x480
@@ -74193,7 +74210,6 @@ index dba1c1f..429e49a 100644
 +#define NVK_EXTENT_SIZE 28
 +#define NVK_ARRIVAL_SIZE 4
 +#define NVK_TOP_REACH_SIZE 32
-+#define NVK_TOP_SPARES (NVK_BVH_WIDTH * NVK_BVH_WIDTH)
 +
 +enum nvk_bvh_pipeline {
 +   NVK_BVH_ENCODE = VK_META_OBJECT_KEY_DRIVER_OFFSET + 1,
@@ -74215,6 +74231,7 @@ index dba1c1f..429e49a 100644
 +   uint32_t page_start;
 +   uint32_t size;
 +   uint32_t ref_scheme;
++   uint32_t width;
 +};
 +
 +struct nvk_top_frame {
@@ -74283,6 +74300,14 @@ index dba1c1f..429e49a 100644
 +   return nvk_device_physical(dev)->debug_flags;
 +}
 +
++/* Turing visits only the first ten children of a node. */
++static uint32_t
++nvk_bvh_width(VkDevice device)
++{
++   VK_FROM_HANDLE(nvk_device, dev, device);
++   return nvk_device_physical(dev)->info.sm == 75 ? 10 : 12;
++}
++
 +static bool
 +nvk_bvh_fans(const struct nvk_physical_device *pdev)
 +{
@@ -74340,7 +74365,7 @@ index dba1c1f..429e49a 100644
 +   const bool quick = state->build_info->flags &
 +                      VK_BUILD_ACCELERATION_STRUCTURE_PREFER_FAST_BUILD_BIT_KHR;
 +   const bool wide = nvk_bvh_is_frame(state) ||
-+                     (state->leaf_node_count > NVK_BVH_WIDTH &&
++                     (state->leaf_node_count > nvk_bvh_width(device) &&
 +                      type != VK_GEOMETRY_TYPE_AABBS_KHR && !refits && !quick &&
 +                      !(nvk_bvh_debug(device) & NVK_DEBUG_FLAT_BVH));
 +
@@ -74378,16 +74403,17 @@ index dba1c1f..429e49a 100644
 +static uint32_t
 +nvk_bvh_max_nodes(VkDevice device, const struct vk_acceleration_structure_build_state *state)
 +{
++   const uint32_t width = nvk_bvh_width(device);
 +   if (nvk_bvh_is_wide(state)) {
 +      const uint32_t least = nvk_bvh_cluster(device, state) + 1;
-+      return (state->leaf_node_count / least * NVK_BVH_WIDTH + least) /
-+             (NVK_BVH_WIDTH - 1) + 1;
++      return (state->leaf_node_count / least * width + least) /
++             (width - 1) + 1;
 +   }
 +
 +   uint32_t level = state->leaf_node_count;
 +   uint32_t nodes = 0;
 +   do {
-+      level = MAX2(DIV_ROUND_UP(level, NVK_BVH_WIDTH), 1);
++      level = MAX2(DIV_ROUND_UP(level, width), 1);
 +      nodes += level;
 +   } while (level > 1);
 +   return nodes;
@@ -74409,6 +74435,7 @@ index dba1c1f..429e49a 100644
 +      .leaf_count = count,
 +      .leaf_start = (1 + nvk_bvh_max_nodes(device, state)) * NVK_BVH_BLOCK,
 +      .ref_scheme = nvk_bvh_ref_scheme(state),
++      .width = nvk_bvh_width(device),
 +   };
 +   bvh.page_start = align(bvh.leaf_start + stride * count, NVK_BVH_BLOCK);
 +   bvh.size = align(bvh.page_start + pages * NVK_BVH_PAGE, 256);
@@ -74659,9 +74686,9 @@ index dba1c1f..429e49a 100644
 +         const struct nvk_top_frame frame = nvk_top_frame(&push.bvh);
 +         push.slots = frame.slots;
 +         push.reaches = frame.reaches;
-+         push.spares = NVK_TOP_SPARES;
++         push.spares = push.bvh.width * push.bvh.width;
 +      }
-+      const uint32_t batch = NVK_BVH_WIDTH * push.cluster;
++      const uint32_t batch = push.bvh.width * push.cluster;
 +      const uint32_t groups = fan ? MIN2(workers, DIV_ROUND_UP(s->leaf_node_count, batch)) :
 +                                    DIV_ROUND_UP(s->internal_node_count, 32);
 +      nvk_bvh_dispatch(commandBuffer, device, layout, &push, sizeof(push), groups);
@@ -74714,7 +74741,7 @@ index dba1c1f..429e49a 100644
 +         .source = update ? NVK_ENCODE_MOVED_LEAVES : NVK_ENCODE_NEW_LEAVES,
 +         .child_count = s->leaf_node_count,
 +      };
-+      push.node_count = MAX2(DIV_ROUND_UP(push.child_count, NVK_BVH_WIDTH), 1);
++      push.node_count = MAX2(DIV_ROUND_UP(push.child_count, push.bvh.width), 1);
 +      push.level_start = nvk_bvh_layout_nodes(&push.bvh) - push.node_count;
 +      nvk_bvh_dispatch(commandBuffer, device, layout, &push, sizeof(push),
 +                       DIV_ROUND_UP(push.node_count, 4 * nodes_per_warp));
@@ -74735,7 +74762,7 @@ index dba1c1f..429e49a 100644
 +   *sizes = (VkTopSizesPENGVIN) {
 +      .frameSize = nvk_top_frame(&bvh).size,
 +      .structureSize = bvh.size,
-+      .spareSlots = NVK_TOP_SPARES,
++      .spareSlots = bvh.width * bvh.width,
 +      .frameFlag = NVK_BUILD_TOP_FRAME,
 +   };
 +}
@@ -76381,10 +76408,10 @@ index 168e00a..8166853 100644
 
 diff --git a/src/nouveau/vulkan/nvk_encode.comp b/src/nouveau/vulkan/nvk_encode.comp
 new file mode 100644
-index 0000000..fae9353
+index 0000000..ee790a8
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvk_encode.comp
-@@ -0,0 +1,235 @@
+@@ -0,0 +1,236 @@
 +#version 460
 +#pragma use_vulkan_memory_model
 +#extension GL_KHR_shader_subgroup_shuffle : require
@@ -76407,6 +76434,7 @@ index 0000000..fae9353
 +   uint page_start;
 +   uint size;
 +   uint ref_scheme;
++   uint width;
 +   uint node_count;
 +   uint child_count;
 +   uint level_start;
@@ -76489,7 +76517,7 @@ index 0000000..fae9353
 +{
 +   uint lane = gl_SubgroupInvocationID;
 +   uint index = level.start + n;
-+   uint first = 12 * n;
++   uint first = width * n;
 +   uint i = first + j;
 +   uint child = level.start + level.nodes + first;
 +   bool root = index == 0;
@@ -76502,7 +76530,7 @@ index 0000000..fae9353
 +   vk_aabb b = vk_aabb(vec3(0), vec3(0));
 +   uint tag = 0;
 +   uint child_mask = 0;
-+   if (j < 12 && i < level.children) {
++   if (j < width && i < level.children) {
 +      if (leaves && source == MOVED_LEAVES) {
 +         uint before = node.w[9 + 2 * j] >> 24;
 +         if (before != 0) {
@@ -76569,15 +76597,15 @@ index 0000000..fae9353
 +      if (leaves)
 +         cursor = instances || triangles ? data + first * (instances ? 64 : BLOCK) - block : first + 1;
 +      node_head(block, instances ? NODE_INSTANCES : triangles ? NODE_TRIANGLES : NODE_BOXES,
-+                box, exponents, cursor, root ? 15 : n % 12,
-+                root ? 0 : n / 12 - (level.nodes + 11) / 12 - n, leaves ? 1 : child - index);
++                box, exponents, cursor, root ? 15 : n % width,
++                root ? 0 : n / width - (level.nodes + width - 1) / width - n, leaves ? 1 : child - index);
 +   }
-+   if (j < 12) {
++   if (j < SLOTS) {
 +      uvec2 words = uvec2(NULL_LOW, NULL_HIGH);
 +      if (child_mask != 0)
 +         words = child_words(b, box, exponents, tag,
 +                             instances || triangles || !leaves ? child_mask : 0);
-+      else if (i < level.children && (tag != 0 || !leaves))
++      else if (j < width && i < level.children && (tag != 0 || !leaves))
 +         words = uvec2(NULL_LOW, UNSEEN_HIGH | tag << 24);
 +      node.w[8 + 2 * j] = words.x;
 +      node.w[9 + 2 * j] = words.y;
@@ -76609,10 +76637,10 @@ index 0000000..fae9353
 +      encode_node(level, n, j);
 +      if (level.nodes == 1)
 +         return;
-+      uint parent = n / 12;
-+      uint above = (level.nodes + 11) / 12;
++      uint parent = n / width;
++      uint above = (level.nodes + width - 1) / width;
 +      uint start = level.start - above;
-+      if (!last_of_parent(start + parent, min(12u, level.nodes - 12 * parent), j))
++      if (!last_of_parent(start + parent, min(width, level.nodes - width * parent), j))
 +         return;
 +      memoryBarrier(gl_ScopeDevice, gl_StorageSemanticsBuffer,
 +                    gl_SemanticsAcquire | gl_SemanticsMakeVisible);
@@ -81070,7 +81098,17 @@ diff --git a/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs b/src/nouveau/
          }
  
          uses.for_each_instr_dst_mut(instr, |i, u| {
-@@ -91,11 +92,16 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
+@@ -72,7 +73,8 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
+                 let mut latency = sm.waw_latency(
+                     &instr.op,
+                     i,
+-                    !instr.pred.pred_ref.is_none(),
++                    !instr.pred.pred_ref.is_none()
++                        || !instrs[w_ip].pred.pred_ref.is_none(),
+                     &instrs[w_ip].op,
+                     w_dst_idx,
+                 );
+@@ -91,11 +93,16 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
                  };
  
                  latency =
@@ -81088,7 +81126,7 @@ diff --git a/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs b/src/nouveau/
          uses.for_each_instr_src_mut(instr, |i, u| {
              if let Some((w_ip, w_dst_idx)) = u.write {
                  let mut latency =
-@@ -103,6 +109,12 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
+@@ -103,6 +110,12 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
                  if sm.op_needs_scoreboard(&instr.op) {
                      // Barriers take two cycles to become active
                      latency = max(latency, 2);
@@ -81101,7 +81139,7 @@ diff --git a/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs b/src/nouveau/
                  }
                  g.add_edge(ip, w_ip, EdgeLabel { latency });
              }
-@@ -125,7 +137,7 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
+@@ -125,7 +138,7 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
              .max()
              .unwrap_or(0);
  
@@ -81110,7 +81148,7 @@ diff --git a/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs b/src/nouveau/
              + sm.exec_latency(&instrs[instrs.len() - 1].op);
          ready_cycle = max(ready_cycle, var_latency);
  
-@@ -134,7 +146,7 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
+@@ -134,7 +147,7 @@ fn generate_dep_graph(sm: &ShaderModelInfo, instrs: &[Instr]) -> DepGraph {
          label.ready_cycle = ready_cycle;
      }
  
@@ -81119,7 +81157,7 @@ diff --git a/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs b/src/nouveau/
  }
  
  fn generate_order(
-@@ -200,36 +212,256 @@ fn generate_order(
+@@ -200,36 +213,256 @@ fn generate_order(
      (instr_order, u64::from(current_cycle))
  }
  
@@ -81386,7 +81424,7 @@ diff --git a/src/nouveau/compiler/nak/opt_instr_sched_postpass.rs b/src/nouveau/
              let block_weight = estimate_block_weight(&self.blocks, i);
              num_static_cycles = cycle_count
                  .checked_mul(block_weight)
-@@ -249,8 +481,10 @@ impl Shader<'_> {
+@@ -249,8 +482,10 @@ impl Shader<'_> {
      /// Chapter 12.3 "Local scheduling"
      pub fn opt_instr_sched_postpass(&mut self) {
          self.info.num_static_cycles = 0;
@@ -97909,3 +97947,32 @@ index 8a1e86f..5e264cc 100644
     chain->base.release_images = wsi_wl_swapchain_release_images;
     chain->base.set_present_mode = wsi_wl_swapchain_set_present_mode;
     chain->base.set_timing_request = wsi_wl_swapchain_set_timing_request;
+diff --git a/src/nouveau/vulkan/nvk_edb_bview_cache.c b/src/nouveau/vulkan/nvk_edb_bview_cache.c
+--- a/src/nouveau/vulkan/nvk_edb_bview_cache.c
++++ b/src/nouveau/vulkan/nvk_edb_bview_cache.c
+@@ -28,7 +28,10 @@ view_size_B(enum pipe_format format)
+ {
+    const uint8_t el_size_B = util_format_get_blocksize(format);
+    if (util_is_power_of_two_nonzero(el_size_B)) {
+-      return 4ull << 30;
++      /* tld reads 0 from element 2^30 on, whatever the width in the descriptor
++       * says, so views of small elements have to be shorter than 4GB.
++       */
++      return MIN2(4ull << 30, (uint64_t)el_size_B << 30);
+    } else {
+       /* On Ampere (but not Turing or Maxwell for some reason), we're limited
+        * to 3GB for RGB32 buffers.
+@@ -197,9 +200,10 @@ nvk_edb_bview_cache_get_descriptor(struct nvk_device *dev,
+                                    enum pipe_format format)
+ {
+    /* The actual hardware limit for buffer image/texture descriptors is 4GB
+-    * regardless of format.  This cache works by covering the address space
+-    * with 4GB buffer descriptors at 2GB offsets.  In order for this to work
+-    * properly, the size if the client's buffer view must be at most 2 GB.
++    * or 2^30 elements, whichever is less.  This cache works by covering the
++    * address space with descriptors of that size, each starting at the middle
++    * of the one before.  In order for this to work properly, the size of the
++    * client's buffer view must be at most half of that.
+     */
+    assert(size_B <= view_stride_B(format));
+ 

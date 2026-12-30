@@ -163,11 +163,14 @@ radicle() {
   timeout 12 rad node status --only nid >/dev/null 2>&1 || answer=$?
   # install.sh does without a node that is busy (124) or does not start.
   if ((answer != 0 && answer != 124)); then
+    local said
     # The node outlives a switch of the graphics driver. If it inherits one of the driver's fences, the kernel crashes when it ends.
-    (
+    said=$(
       for file in /proc/"$BASHPID"/fd/*; do file=${file##*/}; ((file < 3)) || exec {file}>&-; done
-      exec setsid --wait timeout 45 rad node start </dev/null >/dev/null 2>&1
-    ) || :
+      exec setsid --wait timeout 45 rad node start </dev/null 2>/dev/null
+    ) || said=
+    # It also succeeds when a node runs already, but names the process only of one it started.
+    [[ $said != *'Node started'*'Process ID'* || ! ${said#*Process ID} =~ [0-9]+ ]] || own_node=${BASH_REMATCH[0]}
   fi
 }
 
@@ -182,7 +185,15 @@ mkdir -p "$data/staging"
 exec 8>>"$data/installer.lock"
 flock -n 8 || fail 'Another installation is running.'
 work=$(mktemp -d "$data/staging/setup.XXXXXXXX")
-trap 'rm -rf -- "$work"' EXIT
+own_node=
+finish() {
+  # Left alone, the node can keep a whole processor thread busy beside the title. The player's own is never stopped.
+  if [[ -n $own_node && $(cat "/proc/$own_node/comm" 2>/dev/null) == radicle-node ]]; then
+    timeout -k 3 15 rad node stop </dev/null >/dev/null 2>&1 || :
+  fi
+  rm -rf -- "$work"
+}
+trap finish EXIT
 cd "$work"
 packages
 rust

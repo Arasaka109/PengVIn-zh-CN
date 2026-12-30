@@ -77,15 +77,15 @@ const TAB_RESET_PROP_HASH: u32 = 0xb565da65;
 const SETTINGS_PAGE_HEADER_HASH: u32 = 0x7021d371;
 
 const TAB_GENERAL_ID: u32 = 0x5056_1007;
-const TAB_DISPLAY_ID: u32 = 0x5056_1001;
-const TAB_GRAPHICS_ID: u32 = 0x5056_1003;
+const TAB_GRAPHICS_ID: u32 = 0x5056_1012;
+const TAB_PERFORMANCE_ID: u32 = 0x5056_1003;
 const TAB_ADVANCED_ID: u32 = 0x5056_1005;
-const TAB_MORE_GRAPHICS_ID: u32 = 0x5056_100e;
+const TAB_CAMERA_ID: u32 = 0x5056_1011;
 const TAB_CUSTOM_GRAPHICS_ID: u32 = 0x5056_1010;
 const TAB_MODS_ID: u32 = 0x5056_1006;
 const TAB_INPUT_ID: u32 = 0x5056_1009;
-const TAB_OVERLAYS_ID: u32 = 0x5056_100b;
 const TAB_QUALITY_ID: u32 = 0x5056_100f;
+const TAB_PENGVIN_ID: u32 = 0x5056_1013;
 
 // Graphics strings, each base plus an index: the group of a tab and section title, the row of a title and description.
 const H_GFX_GROUP: u32 = 0x5058_0000;
@@ -116,15 +116,15 @@ macro_rules! menu_text {
 
 menu_text! {
     H_TAB_GENERAL = 0x5056_0002, c"GENERAL";
-    H_TAB_DISPLAY = 0x5056_0001, c"DISPLAY";
-    H_TAB_INPUT = 0x5056_0004, c"INPUT";
-    H_TAB_GRAPHICS = 0x5056_0003, c"GRAPHICS";
-    H_TAB_MORE_GRAPHICS = 0x5056_000a, c"ADVANCED GRAPHICS";
+    H_TAB_INPUT = 0x5056_0004, c"CONTROLS";
+    H_TAB_GRAPHICS = 0x5056_000c, c"GRAPHICS";
+    H_TAB_PERFORMANCE = 0x5056_0003, c"PERFORMANCE";
+    H_TAB_CAMERA = 0x5056_000b, c"CAMERA & HUD";
     H_TAB_CUSTOM_GRAPHICS = 0x5056_0009, c"CUSTOM GRAPHICS";
     H_TAB_MODS = 0x5056_0007, c"MODS";
     H_TAB_ADVANCED = 0x5056_0005, c"DIAGNOSTICS";
-    H_TAB_OVERLAYS = 0x5056_0006, c"OVERLAYS";
-    H_TAB_QUALITY = 0x5056_0008, c"QUALITY OF LIFE";
+    H_TAB_QUALITY = 0x5056_000d, c"QUALITY OF LIFE";
+    H_TAB_PENGVIN = 0x5056_0006, c"PENGVIN";
     pub(super) H_EXIT_TITLE = 0x5056_0801, c"EXIT GAME";
     pub(super) H_EXIT_BODY = 0x5056_0802, c"Are you sure you want to exit the game?";
     pub(super) H_EXIT_CONFIRM = 0x5056_0803, c"CONFIRM";
@@ -133,7 +133,7 @@ menu_text! {
     pub(super) H_RES_BODY = 0x5056_0806, c"Apply this resolution?";
     pub(super) H_RES_BODY_NEXT_LAUNCH = 0x5056_0807, c"This resolution takes effect on the next launch. Save it?";
     pub(super) H_PRESET_TITLE = 0x5056_0808, c"APPLY PRESET";
-    pub(super) H_PRESET_BODY = 0x5056_0809, c"Apply this preset across all three graphics pages? Distance and motion blur change when you close this menu. The rest apply on next launch.";
+    pub(super) H_PRESET_BODY = 0x5056_0809, c"Apply this preset across every graphics page? Distance and motion blur change when you close this menu. The rest apply on next launch.";
     pub(super) H_RESTART_TITLE = 0x5056_080a, c"RESTART REQUIRED";
     pub(super) H_RESTART_SAVE = 0x5056_080b, c"Save changes that require a restart?";
     pub(super) H_RESTART_WARNING = 0x5056_080c, c"If you restart now, you will lose all progress since your last save.";

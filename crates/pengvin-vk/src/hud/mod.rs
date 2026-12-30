@@ -18,7 +18,7 @@ mod results;
 mod stats;
 pub(crate) mod theme;
 
-pub use results::{Report, Results, ResultsExport, ResultsSettings, SystemInfo};
+pub use results::{Curtain, Report, Results, ResultsExport, ResultsSettings, SystemInfo};
 
 use std::sync::{Arc, Mutex, OnceLock, Weak, mpsc};
 
@@ -340,7 +340,7 @@ pub struct FrameInput {
 impl BenchmarkLayer {
     fn same_picture(&self, other: &Self) -> bool {
         match (self, other) {
-            (Self::Curtain, Self::Curtain) => true,
+            (Self::Curtain(a), Self::Curtain(b)) => a == b,
             (Self::Landing(a, a_labels), Self::Landing(b, b_labels)) => Arc::ptr_eq(a, b) && a_labels == b_labels,
             (Self::PreparationError(a), Self::PreparationError(b)) => Arc::ptr_eq(a, b),
             (Self::Typing(a), Self::Typing(b)) => a == b,
@@ -699,7 +699,7 @@ impl Hud {
         {
             let mut regions = None;
             let canvas = match &layer {
-                BenchmarkLayer::Curtain => results::curtain(output),
+                BenchmarkLayer::Curtain(curtain) => results::curtain(output, *curtain),
                 BenchmarkLayer::Landing(availability, labels) => layout::landing_hint(output, availability, *labels),
                 BenchmarkLayer::PreparationError(reason) => {
                     layout::benchmark_hint(output, "Benchmark could not start", Some(reason))
@@ -759,7 +759,7 @@ impl Hud {
             output,
             panel.regions.as_deref(),
         );
-        matches!(panel.layer, BenchmarkLayer::Curtain)
+        matches!(panel.layer, BenchmarkLayer::Curtain(_))
     }
 
     fn buffer<'a>(

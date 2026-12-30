@@ -102,9 +102,16 @@ extern "win64" fn add_ref_instance<T>(this: *const Instance<T>) -> u32 {
 }
 
 extern "win64" fn release<T>(this: *mut Instance<T>) -> u32 {
+    release_with(this, |_| {})
+}
+
+/// `last` sees the state before the last reference frees it.
+fn release_with<T>(this: *mut Instance<T>, last: impl FnOnce(&T)) -> u32 {
     // SAFETY: as above.
     let left = unsafe { &*this }.refs.fetch_sub(1, Ordering::AcqRel) - 1;
     if left == 0 {
+        // SAFETY: as above; no reference is left to write through.
+        last(&unsafe { &*this }.state);
         // SAFETY: the last reference; created by `Instance::create`.
         drop(unsafe { Box::from_raw(this) });
     }
@@ -358,6 +365,16 @@ impl File {
         if !self.fault_told.swap(true, Ordering::Relaxed) {
             report(self.name(), fault);
         }
+    }
+}
+
+impl Drop for File {
+    fn drop(&mut self) {
+        let object = std::ptr::from_ref(self).addr() - std::mem::offset_of!(Instance<File>, state);
+        OPENED_FILES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .retain(|(opened, _)| *opened != object);
     }
 }
 
@@ -1374,22 +1391,15 @@ impl FileRef {
 
 impl Drop for FileRef {
     fn drop(&mut self) {
-        if release(self.file) != 0 {
-            return;
-        }
-        static SAID: std::sync::Once = std::sync::Once::new();
-        SAID.call_once(|| {
-            let files = OPENED_FILES.lock().unwrap_or_else(|e| e.into_inner());
-            let path = files
-                .iter()
-                .rev()
-                .find(|f| f.0 == self.file as usize)
-                .map_or("?", |f| f.1.as_str());
-            tracing::warn!(
-                path,
-                destination = format_args!("{:#x}", self.destination),
-                "dstorage: the title released a file with a read of it outstanding; the console's last release waits for it, ours does not (first time only)"
-            );
+        release_with(self.file, |file| {
+            static SAID: std::sync::Once = std::sync::Once::new();
+            SAID.call_once(|| {
+                tracing::warn!(
+                    path = file.raw_path.as_str(),
+                    destination = format_args!("{:#x}", self.destination),
+                    "dstorage: the title released a file with a read of it outstanding; the console's last release waits for it, ours does not (first time only)"
+                );
+            });
         });
     }
 }

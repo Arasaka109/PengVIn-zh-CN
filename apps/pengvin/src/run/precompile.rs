@@ -420,7 +420,7 @@ pub fn beside(steps: &Steps, unit: &str, log: &File, over: &AtomicBool) {
         Ok(Passed::Failed(_)) => "shaders: preparing while the title runs stopped; the next run tries again".to_owned(),
         Err(why) => format!("shaders: preparing while the title runs failed: {}", why.message()),
     };
-    let _ = writeln!(&mut &*log, "{said}");
+    let _ = (&mut &*log).write_all(&crate::identity::without_home(format!("{said}\n").as_bytes()));
 }
 
 fn without_swap(settings: &Settings) -> Settings {

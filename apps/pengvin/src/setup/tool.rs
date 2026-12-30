@@ -1,4 +1,5 @@
 use std::collections::VecDeque;
+use std::ffi::OsString;
 use std::fs::File;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::os::unix::process::CommandExt;
@@ -7,7 +8,9 @@ use std::process::{Command, Stdio};
 
 use sha2::{Digest, Sha256};
 
+use anyhow::Context as _;
 use pengvin_core::config::en;
+use pengvin_core::paths;
 
 use crate::run::Event;
 use crate::run::Reporter;
@@ -35,6 +38,7 @@ pub struct Need {
 #[derive(Clone, Copy)]
 enum Kind {
     Tool,
+    Rustc,
     Python,
     Module,
     LlvmModule,
@@ -45,6 +49,11 @@ enum Kind {
 pub const fn tool(what: &'static str, arch: &'static str, fedora: &'static str, debian: &'static str) -> Need {
     Need { what, kind: Kind::Tool, arch, fedora, debian }
 }
+
+/// The oldest Rust that Mesa builds NVK with, which is also the first one with the 2024 edition.
+const RUST_VERSION: (u32, u32) = (1, 85);
+/// The Rust compiler, for steps that run it as [`rust`] says.
+pub const RUSTC: Need = Need { what: "rustc >= 1.85", kind: Kind::Rustc, arch: "rust", fedora: "rust", debian: "rustc" };
 
 pub const fn python(what: &'static str, arch: &'static str, fedora: &'static str, debian: &'static str) -> Need {
     Need { what, kind: Kind::Python, arch, fedora, debian }
@@ -83,6 +92,7 @@ impl Need {
     fn there(&self, config: &PkgConfig) -> bool {
         match self.kind {
             Kind::Tool => on_path(self.what) || Path::new(SBIN).join(self.what).is_file(),
+            Kind::Rustc => Rust::find().is_some() || std::env::split_paths(&search_path()).any(|dir| dir.join("rustup").is_file()),
             Kind::Python => quiet(Command::new("python3").args(["-c", &format!("import {}", self.what)])),
             Kind::Module => {
                 let mut probe = Command::new("pkg-config");
@@ -104,6 +114,82 @@ impl Need {
             Kind::Header => !on_path("cc") || compiles(&format!("#include <{}>\n", self.what)),
         }
     }
+}
+
+/// `PATH` with Rustup's folder at its end: a launcher started from the application menu often has a `PATH` without it.
+pub(crate) fn search_path() -> OsString {
+    let path = std::env::var_os("PATH").unwrap_or_default();
+    let mut dirs: Vec<PathBuf> = std::env::split_paths(&path).collect();
+    let cargo_home = std::env::var_os("CARGO_HOME")
+        .map(PathBuf::from)
+        .filter(|home| home.is_absolute())
+        .unwrap_or_else(|| paths::home().join(".cargo"));
+    let cargo_bin = cargo_home.join("bin");
+    if !dirs.contains(&cargo_bin) {
+        dirs.push(cargo_bin);
+    }
+    std::env::join_paths(dirs).unwrap_or(path)
+}
+
+/// The Rust version PengVIn is built with, which its installer sets up without making it Rustup's default.
+pub(crate) fn rust_channel() -> anyhow::Result<String> {
+    let toolchain: toml::Table = toml::from_str(include_str!("../../../../rust-toolchain.toml"))?;
+    toolchain["toolchain"]["channel"].as_str().map(str::to_owned).context("missing Rust toolchain")
+}
+
+/// How a build runs `rustc`.
+pub(super) struct Rust {
+    /// Its folder, if an earlier one in [`search_path`] has a `rustc` that is not the one to run.
+    ahead: Option<PathBuf>,
+    toolchain: Option<String>,
+}
+
+impl Rust {
+    /// The first `rustc` that runs and is new enough. Rustup may have no default toolchain, or an old one: then it is
+    /// told to use PengVIn's, if that is installed.
+    fn find() -> Option<Self> {
+        let path = search_path();
+        let dirs: Vec<PathBuf> = std::env::split_paths(&path).filter(|dir| dir.join("rustc").is_file()).collect();
+        [None, rust_channel().ok()].into_iter().find_map(|toolchain| {
+            let at = dirs.iter().position(|dir| rustc_fits(&dir.join("rustc"), toolchain.as_deref()))?;
+            Some(Self { ahead: (at != 0).then(|| dirs[at].clone()), toolchain })
+        })
+    }
+
+    pub(super) fn apply(&self, command: &mut Command) {
+        let set = command.get_envs().find(|(name, _)| *name == "PATH").and_then(|(_, path)| path.map(OsString::from));
+        let path = set.unwrap_or_else(search_path);
+        command.env("PATH", std::env::join_paths(self.ahead.iter().cloned().chain(std::env::split_paths(&path))).unwrap_or(path));
+        if let Some(toolchain) = &self.toolchain {
+            command.env("RUSTUP_TOOLCHAIN", toolchain);
+        }
+    }
+}
+
+/// Asked outside PengVIn's source, whose own choice of a toolchain does not reach a build elsewhere, and without Rustup
+/// installing one to answer.
+fn rustc_fits(rustc: &Path, toolchain: Option<&str>) -> bool {
+    let mut version = Command::new(rustc);
+    version.arg("--version").env("RUSTUP_AUTO_INSTALL", "0").current_dir("/");
+    if let Some(toolchain) = toolchain {
+        version.env("RUSTUP_TOOLCHAIN", toolchain);
+    }
+    output(version).is_ok_and(|version| {
+        let mut numbers = version.trim_start_matches("rustc ").split('.').map_while(|part| part.parse::<u32>().ok());
+        numbers.next().zip(numbers.next()) >= Some(RUST_VERSION)
+    })
+}
+
+/// The Rust for a build, from Rustup if PengVIn's version has to be installed first.
+pub(super) fn rust(reporter: &Reporter) -> Result<Rust, Failure> {
+    if let Some(rust) = Rust::find() {
+        return Ok(rust);
+    }
+    let channel = rust_channel().map_err(|why| Failure::Tool(why.to_string()))?;
+    let mut rustup = Command::new("rustup");
+    rustup.env("PATH", search_path()).args(["toolchain", "install", &channel, "--profile", "minimal", "--no-self-update"]);
+    fetched(&mut rustup, &format!("Rust {channel}"), reporter).map_err(Failure::Fetch)?;
+    Rust::find().ok_or_else(|| Failure::Tool(format!("rustc does not run with Rust {channel}")))
 }
 
 fn resolved_library(soname: &str, output: &str) -> bool {
@@ -233,6 +319,19 @@ fn distro() -> Option<Distro> {
     let text = std::fs::read_to_string("/etc/os-release").unwrap_or_default();
     let ostree_booted = Path::new("/run/ostree-booted").exists();
     detect_distro(&text, ostree_booted, in_container())
+}
+
+pub(crate) fn nvidia_firmware_package() -> &'static str {
+    let text = std::fs::read_to_string(host().join("etc/os-release")).unwrap_or_default();
+    match os_release_values(&text, "ID").next() {
+        Some("debian") => "firmware-nvidia-graphics",
+        Some("ubuntu" | "pop" | "linuxmint") => "linux-firmware",
+        _ => match detect_distro(&text, false, true) {
+            Some(Distro::Arch) => "linux-firmware-nvidia",
+            Some(Distro::Fedora) => "nvidia-gpu-firmware",
+            _ => "your distribution’s NVIDIA firmware package",
+        },
+    }
 }
 
 fn apt_shows(package: &str) -> Option<String> {

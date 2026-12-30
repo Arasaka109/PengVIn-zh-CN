@@ -5,7 +5,7 @@ use std::process::{Command, ExitCode, Stdio};
 use std::rc::Rc;
 
 use pengvin_gui::slint::ComponentHandle;
-use pengvin_gui::{AskWindow, Ink};
+use pengvin_gui::{AskWindow, DriverConfirmWindow, Ink};
 use pengvin_hle::settings::TextEntry;
 
 #[derive(clap::Args)]
@@ -59,6 +59,38 @@ pub fn run(args: &Args) -> ExitCode {
         Ok(None) => ExitCode::FAILURE,
         Err(error) => {
             eprintln!("pengvin: the text entry cannot open: {error}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+/// Asks whether the driver the PC was just switched to stays (`run::nouveau`), and prints `shown` once the window is
+/// there, then `keep` or `back`. A window closed without an answer prints nothing more and comes up again.
+pub fn driver(seconds: u32) -> ExitCode {
+    let say = |word: &str| {
+        let mut out = std::io::stdout().lock();
+        let _ = writeln!(out, "{word}").and_then(|()| out.flush());
+    };
+    let ask = || {
+        let ui = DriverConfirmWindow::new()?;
+        // The launcher's own, so the window has its icon on Wayland too.
+        pengvin_gui::slint::set_xdg_app_id("pengvin")?;
+        super::dress(ui.global::<Ink>(), ui.global::<pengvin_gui::Locale>());
+        ui.set_seconds(seconds.max(1).cast_signed());
+        ui.on_shown(move || say("shown"));
+        let weak = ui.as_weak();
+        ui.on_answered(move |keep| {
+            say(if keep { "keep" } else { "back" });
+            if let Some(ui) = weak.upgrade() {
+                let _ = ui.hide();
+            }
+        });
+        ui.run()
+    };
+    match ask() {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("pengvin: the driver question cannot open: {error}");
             ExitCode::FAILURE
         }
     }

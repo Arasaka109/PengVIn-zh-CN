@@ -451,7 +451,7 @@ fn execute(
                 matches!(e.kind(), io::ErrorKind::NotFound | io::ErrorKind::ConnectionRefused)
             });
             let message = if absent {
-                "No running title has its console on. Start one with: pengvin run --set dev.console_socket=true".to_owned()
+                format!("No running title has its console on. Start one with: {} run --set dev.console_socket=true", pengvin_core::paths::program())
             } else {
                 format!("Cannot reach the title's console: {e}")
             };

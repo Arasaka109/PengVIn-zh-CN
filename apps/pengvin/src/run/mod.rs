@@ -24,13 +24,14 @@ pub(crate) mod spec;
 mod vkbasalt;
 
 use std::fs::File;
-use std::os::fd::RawFd;
+use std::os::fd::{AsRawFd, RawFd};
 use std::path::PathBuf;
 use std::process::ExitCode;
 
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 
+use crate::identity::without_home;
 use crate::settings::{Flag, Precompile, Settings, SettingsLayer};
 use bench::{Bench, Benched};
 use channel::Message;
@@ -576,10 +577,11 @@ fn played(
         | plan::Note::DamagedFiles(_, text)
         | plan::Note::Bink(text)
         | plan::Note::Runtime(_, _, text)
+        | plan::Note::SlowClock(_, text)
         | plan::Note::MemoryRefused(text) = note
         {
             use std::io::Write;
-            let _ = writeln!(&log, "{text}");
+            let _ = (&log).write_all(&without_home(format!("{text}\n").as_bytes()));
         }
     }
     record::link(&log_path, "last.log");
@@ -632,12 +634,20 @@ fn played(
         .then(|| launcher.reserve(plan.game.path(), &plan.settings.paths.saves))
         .transpose();
     let instance = told(&mut diagnostics, instance)?;
+    let clean_crash_log = || {
+        if let Some((lock, dir)) = &instance
+            && let Err(error) = record::clean_crash_log(lock, dir)
+        {
+            tracing::warn!(%error, "Could not remove home paths from crashes.log");
+        }
+    };
+    clean_crash_log();
     let dump_path = logs.join(format!("{run}.gpu.dump"));
     let mut dumps = record::GpuDumps::default();
     dumps.collect(&plan.gpus, &dump_path, true, |message| reporter.note(message));
     let recording = Recording::start(plan, &logs.join(format!("{run}.pvprof")), &run, profile, profiling.then_some(Sampling::Throughout), reporter);
     let mut spec = title_spec(plan, &session.resolved, title_args, recording.probes());
-    spec.inherit.extend(instance);
+    spec.inherit.extend(instance.as_ref().map(|(lock, _)| lock.as_raw_fd()));
     let _saves = (wanted.bench == Some(Bench::RushHour) && !wanted.evidence)
         .then(|| benchmark_profile(plan, &mut spec.handoff))
         .transpose()?;
@@ -749,6 +759,7 @@ fn played(
         title()
     };
     drop(counting);
+    clean_crash_log();
     if title_pid.load(std::sync::atomic::Ordering::Relaxed) != 0 {
         if let Some(recorder) = &mut diagnostics {
             recorder.ended(result.as_ref().ok().and_then(Option::as_ref).map(|ran| ran.exit));
@@ -795,7 +806,14 @@ fn played(
         })
         .collect();
     let rebar_off = plan.bus.as_ref().and_then(bus::Bus::rebar) == Some(false);
-    let last_words = (ran.said.is_empty() && !matches!(exit, child::Exit::Code(0) | child::Exit::Signal(_)))
+    let explained = ran.said.iter().any(|message| {
+        matches!(
+            message,
+            Message::Failed { .. } | Message::OutOfMemory { .. } | Message::FileFault { .. } | Message::MapLimit { .. }
+        )
+    });
+    let shown = diagnostics.as_ref().is_some_and(crate::diagnostics::Recorder::shown);
+    let last_words = (!explained && !shown && !matches!(exit, child::Exit::Code(0) | child::Exit::Signal(_)))
         .then(|| last_words(&log_path))
         .flatten();
     let why = ran.said.iter().find_map(|message| match message {
@@ -897,7 +915,7 @@ fn played(
         "bench": benched,
         "scene": scened,
     });
-    std::fs::write(&record_path, format!("{record:#}\n")).at(record_path.display())?;
+    std::fs::write(&record_path, without_home(format!("{record:#}\n").as_bytes())).at(record_path.display())?;
     record::link(&record_path, "last.json");
     let ends_first = outcome == Outcome::DeviceLost;
     if let Some(benched) = benched.as_ref().filter(|_| !ends_first) {

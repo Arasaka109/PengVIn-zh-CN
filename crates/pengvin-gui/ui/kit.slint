@@ -64,6 +64,8 @@ export global Ink {
     in-out property <bool> snow: true;
     // The processor draws the launcher, so the Christmas art holds still rather than redraw it all the time.
     in-out property <bool> by-processor;
+    // Whether the player is in this window. Nothing moves on its own behind another one.
+    in property <bool> focused;
     // The title's splash screen in the Christmas look, a launcher preference.
     in-out property <bool> christmas-splash: true;
     // Seconds, ticking only while the Christmas art shows: the snow falls and the lights glow by it.
@@ -201,10 +203,13 @@ export component Pressable inherits FocusScope {
     in property <length> feedback-radius: Ink.control-radius;
     in property <bool> focus-ring: true;
     callback activate();
+    // A right-click, or the keyboard's menu key.
+    callback context();
     // A ring shows once the keyboard moves the focus, as it does for a controller.
     focus-gained(reason) => { if reason == FocusReason.tab-navigation { Ink.focus-visible = true; } }
     key-pressed(event) => {
         if root.enabled && (event.text == Key.Return || event.text == " ") { root.activate(); return accept; }
+        if root.enabled && event.text == Key.Menu { root.context(); return accept; }
         reject
     }
     // A control that is off takes no click: it falls through to what lies under it, such as the opening's skip.
@@ -212,6 +217,7 @@ export component Pressable inherits FocusScope {
         enabled: root.enabled;
         mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
         clicked => { if root.enabled { Ink.focus-visible = false; Ink.controller-active = false; root.focus(); root.activate(); } }
+        pointer-event(event) => { if event.button == PointerEventButton.right && event.kind == PointerEventKind.up && self.has-hover && root.enabled { root.context(); } }
     }
     @children
     if root.feedback: Rectangle {
@@ -282,6 +288,7 @@ export component Glyph inherits Path {
         : root.name == "image" ? "M 5 3 H 19 a 2 2 0 0 1 2 2 V 19 a 2 2 0 0 1 -2 2 H 5 a 2 2 0 0 1 -2 -2 V 5 a 2 2 0 0 1 2 -2 Z M 9 7 a 2 2 0 1 0 0 4 a 2 2 0 1 0 0 -4 Z M 21 15 L 17.9 11.9 a 2 2 0 0 0 -2.8 0 L 6 21"
         : root.name == "star" || root.name == "starred" ? "M 12 2.5 L 14.94 8.46 L 21.51 9.41 L 16.76 14.04 L 17.88 20.59 L 12 17.5 L 6.12 20.59 L 7.24 14.04 L 2.49 9.41 L 9.06 8.46 Z"
         : root.name == "send" ? "M 22 2 L 11 13 M 22 2 L 15 22 L 11 13 L 2 9 Z"
+        : root.name == "eye" ? "M 2 12 c 1.5 -3.5 5 -7 10 -7 s 8.5 3.5 10 7 c -1.5 3.5 -5 7 -10 7 s -8.5 -3.5 -10 -7 Z M 9 12 a 3 3 0 1 0 6 0 a 3 3 0 1 0 -6 0"
         : root.name == "eye-off" ? "M 3 3 L 21 21 M 10.6 5.1 A 10.8 10.8 0 0 1 12 5 c 5 0 8.5 3.5 10 7 a 13 13 0 0 1 -2.2 3.3 M 6.6 6.6 A 12.5 12.5 0 0 0 2 12 c 1.5 3.5 5 7 10 7 a 10.6 10.6 0 0 0 5.4 -1.5 M 9.9 9.9 a 3 3 0 0 0 4.2 4.2"
         : "";
 }
@@ -398,12 +405,18 @@ export global GraphicsHelp {
 
     pure callback pictured(string) -> bool;
     pure callback picture(string, string) -> GraphicsPicture;
+    // The pointer is on a setting with pictures: they are about to be asked for.
+    callback prepare(string);
     // The setting whose control is under the pointer, its value, and the control's left edge and middle.
     in-out property <string> preview-key;
     in-out property <string> preview-title;
     in-out property <string> preview-value;
     in-out property <length> preview-x;
     in-out property <length> preview-y;
+    // The value the setting has, which `preview-value` can be off while the pointer moves along the others.
+    in-out property <string> preview-own;
+    // The page keeps a place for the preview, so none floats over it.
+    in-out property <bool> panel;
     public function dismiss() { root.active = 0; root.preview-key = ""; }
 }
 
@@ -417,7 +430,7 @@ export component PreviewCard inherits Rectangle {
     in property <length> middle;
     property <GraphicsPicture> item: GraphicsHelp.picture(root.key, root.value);
     // As wide as the room beside the control allows, and no taller than the window.
-    width: min(root.item.value != "" ? 960px : 320px, root.edge - Ink.space-3 - Ink.space-4, (Ink.window-height - 140px) * 16 / 9);
+    width: min(960px, root.edge - Ink.space-3 - Ink.space-4, (Ink.window-height - 140px) * 16 / 9);
     height: copy.preferred-height;
     x: root.edge - Ink.space-3 - self.width;
     y: clamp(root.middle - self.height / 2, Ink.space-4, Ink.window-height - self.height - Ink.space-4);
@@ -430,12 +443,14 @@ export component PreviewCard inherits Rectangle {
             Text { text: Locale.t(root.title); color: Ink.text; font-size: Ink.body-size; font-weight: Ink.semibold; overflow: elide; horizontal-stretch: 1; }
             Text { text: Locale.t(root.item.value != "" ? root.item.value : root.value); color: Ink.link; font-size: Ink.body-size; font-weight: Ink.semibold; }
         }
-        if root.item.value != "": Rectangle {
+        // The same room with and without a picture, so the card stays put from one value to the next.
+        Rectangle {
             height: (root.width - Ink.space-4 * 2) * 9 / 16; border-radius: Ink.control-radius; background: Ink.well; clip: true;
             Image { width: 100%; height: 100%; source: root.item.picture; image-fit: cover; }
+            if root.item.value == "": Text { text: Locale.t("No preview for this option."); color: Ink.muted; font-size: Ink.body-size; }
         }
         Text {
-            text: root.item.value != "" ? Locale.t(root.item.source) : Locale.t("No preview for this option.");
+            text: root.item.value != "" ? Locale.t(root.item.source) : " ";
             color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap;
         }
     }
@@ -623,10 +638,11 @@ export component Row inherits Rectangle {
     in property <string> help;
     in property <bool> divider: true;
     in property <length> control-width: Ink.control-column-width;
-    min-height: root.help != "" ? Ink.row-height-help : Ink.row-height;
     if root.divider: Rectangle { y: parent.height - 1px; height: 1px; background: Ink.line-soft; }
     HorizontalLayout {
-        spacing: Ink.space-5;
+      Rectangle { width: 0px; min-height: root.help != "" ? Ink.row-height-help : Ink.row-height; }
+      HorizontalLayout {
+        spacing: Ink.space-5; horizontal-stretch: 1;
         VerticalLayout {
             alignment: center; spacing: 2px; horizontal-stretch: 1;
             padding-top: Ink.space-2; padding-bottom: Ink.space-2;
@@ -634,6 +650,7 @@ export component Row inherits Rectangle {
             if root.help != "": Text { text: Locale.t(root.help); color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
         }
         VerticalLayout { alignment: center; width: root.control-width; @children }
+      }
     }
 }
 
@@ -674,9 +691,9 @@ export component Toggle inherits Pressable {
     in property <bool> checked;
     in property <string> label;
     callback toggled(bool);
-    property <length> knob-size: 18px;
+    property <length> knob-size: 20px;
     property <length> inset: 3px;
-    width: 44px; height: 24px;
+    width: 46px; height: 26px;
     feedback-radius: root.height / 2;
     focus-ring: false;
     accessible-role: AccessibleRole.checkbox; accessible-label: Locale.t(root.label); accessible-checked: checked;
@@ -684,15 +701,16 @@ export component Toggle inherits Pressable {
         border-radius: root.height / 2;
         // Greyed out, the track stays visible (a well with an outline) so the control reads as there but unavailable.
         // One that is on keeps some of the accent, so it does not read as off.
-        background: root.enabled ? (root.checked ? Ink.accent : Ink.control-hover) : root.checked ? Ink.accent.mix(Ink.well, 50%) : Ink.well;
+        background: root.enabled ? (root.checked ? Ink.accent : Ink.disabled) : root.checked ? Ink.accent.mix(Ink.well, 50%) : Ink.well;
         border-width: (Ink.focus-visible && root.has-focus) ? 2px : root.enabled ? 0px : 1px;
         border-color: (Ink.focus-visible && root.has-focus) ? Ink.focus : Ink.line;
         animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
         knob := Rectangle {
             x: root.checked ? root.width - root.inset - root.knob-size : root.inset; y: root.inset;
             width: root.knob-size; height: root.knob-size; border-radius: root.knob-size / 2;
-            background: root.enabled ? (root.checked ? Ink.on-accent : Ink.muted) : root.checked ? Ink.on-accent.transparentize(35%) : Ink.disabled;
-            animate x { duration: Motion.moderate; easing: Motion.ease-in-out; enabled: Ink.motion; }
+            background: root.enabled ? #ffffff : root.checked ? #ffffffa6 : Ink.disabled;
+            drop-shadow-offset-y: 1px; drop-shadow-blur: 3px; drop-shadow-color: root.enabled ? #00000060 : transparent;
+            animate x { duration: 160ms; easing: cubic-bezier(0.3, 1.6, 0.6, 1); enabled: Ink.motion; }
             animate background { duration: Motion.moderate; easing: Motion.ease-hover; enabled: Ink.motion; }
         }
     }
@@ -741,6 +759,285 @@ export component Segmented inherits Rectangle {
                 }
             }
         }
+    }
+}
+
+// The preview in a place of its own beside the settings. It keeps the last setting reached.
+export component PreviewPanel inherits Rectangle {
+    in property <string> key;
+    in property <string> title;
+    in property <string> value;
+    in property <string> own;
+    property <bool> pictured: GraphicsHelp.pictured(root.key);
+    property <GraphicsPicture> item: GraphicsHelp.picture(root.key, root.value);
+    property <GraphicsImpact> impact: GraphicsHelp.lookup(root.key);
+    // The part of the picture the corner enlarges, from 0 to 1. The pointer moves it.
+    property <float> at-x: 0.5;
+    property <float> at-y: 0.5;
+    height: copy.preferred-height;
+    copy := VerticalLayout {
+        spacing: Ink.space-3;
+        HorizontalLayout {
+            spacing: Ink.space-3;
+            Text { text: Locale.t("Preview"); color: Ink.muted; font-size: Ink.label-size; font-weight: Ink.semibold; horizontal-stretch: 1; vertical-alignment: center; }
+            Caption { text: Locale.t("Move over an option to see it here."); vertical-alignment: center; wrap: no-wrap; }
+        }
+        frame := Rectangle {
+            height: root.width * 9 / 16; border-radius: Ink.card-radius; background: Ink.well; clip: true;
+            Image { width: 100%; height: 100%; source: root.item.picture; image-fit: cover; }
+            over := TouchArea {
+                moved => { self.follow(); }
+                changed mouse-x => { self.follow(); }
+                changed mouse-y => { self.follow(); }
+                function follow() {
+                    if self.has-hover && root.item.value != "" {
+                        root.at-x = clamp(self.mouse-x / self.width, 0, 1); root.at-y = clamp(self.mouse-y / self.height, 0, 1);
+                    }
+                }
+            }
+            if root.item.value != "": Rectangle {
+                // It moves out from under the pointer.
+                property <bool> aside: over.has-hover && root.at-x > 0.62 && root.at-y > 0.62;
+                x: self.aside ? Ink.space-3 : parent.width - self.width - Ink.space-3; y: parent.height - self.height - Ink.space-3;
+                width: parent.width * 0.32; height: self.width * 9 / 16;
+                border-radius: Ink.control-radius; clip: true; background: Ink.well;
+                Image {
+                    // No larger than twice the picture's own size: past that, only its pixels grow.
+                    property <float> closer: clamp(root.item.picture.width * 2px / frame.width, 1.5, 2.5);
+                    width: frame.width * self.closer; height: frame.height * self.closer; source: root.item.picture; image-fit: cover;
+                    x: clamp(parent.width / 2 - root.at-x * self.width, parent.width - self.width, 0px);
+                    y: clamp(parent.height / 2 - root.at-y * self.height, parent.height - self.height, 0px);
+                }
+                Rectangle { border-radius: Ink.control-radius; border-width: 2px; border-color: #ffffff; }
+            }
+            if root.item.value == "": Text {
+                text: root.pictured ? Locale.t("No preview for this option.") : Locale.t("No preview yet.");
+                color: Ink.muted; font-size: Ink.body-size;
+            }
+        }
+        HorizontalLayout {
+            spacing: Ink.space-3;
+            Text { text: Locale.t(root.title); color: Ink.text; font-size: Ink.body-size; font-weight: Ink.semibold; overflow: elide; horizontal-stretch: 1; }
+            Text { text: Locale.t(root.value); color: Ink.link; font-size: Ink.body-size; font-weight: Ink.semibold; }
+        }
+        HorizontalLayout {
+            spacing: Ink.space-3;
+            Caption { text: root.item.value != "" ? Locale.t(root.item.source) : " "; overflow: elide; wrap: no-wrap; horizontal-stretch: 1; }
+            Caption { text: root.own == root.value ? Locale.t("Your setting") : Locale.fill(Locale.t("Yours: {value}"), "value", Locale.t(root.own)); wrap: no-wrap; }
+        }
+        if root.impact.visual != "": Text { text: Locale.t(root.impact.visual); color: Ink.text; font-size: Ink.label-size; wrap: word-wrap; }
+        if root.impact.performance != "": HorizontalLayout {
+            spacing: Ink.space-2;
+            VerticalLayout { alignment: start; padding-top: 2px; Glyph { name: "gauge"; colour: Ink.link; } }
+            Text { text: Locale.t(root.impact.performance); color: Ink.muted; font-size: Ink.label-size; wrap: word-wrap; horizontal-stretch: 1; }
+        }
+    }
+}
+
+// The place of a button: its line, and where in it, as shares of the width.
+export struct ButtonCell { line: int, x: float, width: float }
+
+// Choices without an order, all in sight: buttons as wide as their labels need, in lines that they fill. `over` is the
+// one the pointer or the keys are on.
+export component Buttons inherits Rectangle {
+    in property <[string]> model;
+    in property <int> current: -1;
+    // One for each button.
+    in property <[ButtonCell]> cells;
+    // The place of the value the first choice stands for: that one takes no button of its own then.
+    in property <int> inherited: -1;
+    in property <string> label;
+    in property <bool> enabled: true;
+    out property <int> over: -1;
+    callback picked(int);
+    // A right-click, `x` being where on the buttons.
+    callback asked(length);
+    property <int> first: root.inherited >= 0 ? 1 : 0;
+    property <int> shown: root.current == 0 && root.inherited >= 0 ? root.inherited : root.current;
+    property <length> cell-height: 34px;
+    property <length> room: root.width - Ink.space-1;
+    property <ButtonCell> held: root.cells[max(0, root.shown - root.first)];
+    height: (root.cells.length > 0 ? root.cells[root.cells.length - 1].line + 1 : 1) * root.cell-height + Ink.space-1;
+    background: Ink.well;
+    border-radius: Ink.control-radius;
+    accessible-role: AccessibleRole.tab-list; accessible-label: Locale.t(root.label);
+    if root.shown >= root.first && root.shown < root.model.length: Rectangle {
+        x: Ink.space-1 + root.held.x * root.room; y: Ink.space-1 + root.held.line * root.cell-height;
+        width: root.held.width * root.room - Ink.space-1; height: root.cell-height - Ink.space-1;
+        border-radius: Ink.control-radius - Ink.space-1 / 2;
+        background: root.enabled ? Ink.accent : Ink.disabled;
+        animate x, y, width { duration: 260ms; easing: cubic-bezier(0.22, 1, 0.36, 1); enabled: Ink.motion; }
+    }
+    // The cells touch, so the pointer never falls between two of them.
+    for option[i] in root.model: cell := Pressable {
+        visible: i >= root.first;
+        property <ButtonCell> place: root.cells[max(0, i - root.first)];
+        property <bool> on-it: self.hovered || (Ink.focus-visible && self.has-focus);
+        changed on-it => { if self.on-it { root.over = i; } else if root.over == i { root.over = -1; } }
+        x: Ink.space-1 / 2 + self.place.x * root.room; y: Ink.space-1 / 2 + self.place.line * root.cell-height;
+        width: self.place.width * root.room; height: root.cell-height;
+        enabled: root.enabled && self.visible;
+        feedback: false; focus-ring: false;
+        accessible-role: AccessibleRole.tab; accessible-label: Locale.t(option); accessible-item-selected: i == root.shown;
+        activate => { root.picked(i); }
+        context => { root.asked(self.x + self.width / 2); }
+        Rectangle {
+            x: Ink.space-1 / 2; y: Ink.space-1 / 2; width: parent.width - Ink.space-1; height: parent.height - Ink.space-1;
+            border-radius: Ink.control-radius - Ink.space-1 / 2;
+            background: i != root.shown && parent.hovered ? Ink.control-hover : transparent;
+            border-width: (Ink.focus-visible && parent.has-focus) ? 2px : 0px;
+            border-color: Ink.focus;
+            animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+            Text {
+                width: 100%; height: 100%;
+                text: Locale.t(i == root.shown && root.current == 0 ? root.model[0] : option); color: i == root.shown ? Ink.on-accent : !root.enabled ? Ink.disabled : cell.hovered ? Ink.text : Ink.muted;
+                font-size: Ink.label-size; font-weight: i == root.shown ? Ink.semibold : Ink.medium;
+                horizontal-alignment: center; vertical-alignment: center; overflow: elide;
+                animate color { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+            }
+        }
+    }
+}
+
+// Choices from least to most on a slider with a notch each. `over` is the notch under the pointer; a press or a
+// drag takes effect when it is let go.
+export component Notches inherits FocusScope {
+    in property <[string]> model;
+    in property <int> current: -1;
+    // The last choice is the least, so it sits on the left.
+    in property <bool> backwards;
+    // The place of the value the first choice stands for: that one takes no notch of its own then.
+    in property <int> inherited: -1;
+    // What the setting holds when that is none of the choices, and where between two notches it sits, or -1.
+    in property <string> other;
+    in property <float> between: -1;
+    in property <string> label;
+    callback picked(int);
+    // A right-click or Enter, `x` being where on the slider.
+    callback asked(length);
+    property <bool> dragging;
+    property <int> held;
+    // The keys moved it last: a pointer at rest on it doesn't count until it moves again.
+    property <bool> keyed;
+    out property <int> over: root.dragging ? root.held : touch.has-hover && root.enabled && !root.keyed ? root.at(touch.mouse-x) : -1;
+    property <int> first: root.inherited >= 0 ? 1 : 0;
+    property <int> last: max(root.first + 1, root.model.length - 1);
+    property <int> shown: root.dragging ? root.held : root.current == 0 && root.inherited >= 0 ? root.inherited : root.current;
+    property <int> named: root.over >= 0 ? root.over : root.current;
+    property <float> place: root.shown >= 0 ? root.shown : root.between;
+    property <length> knob-size: 20px;
+    // The knob swells for a moment as it lands on a notch.
+    property <bool> landing;
+    changed shown => { root.landing = Ink.motion; land.running = Ink.motion; }
+    land := Timer { interval: 70ms; running: false; triggered => { self.running = false; root.landing = false; } }
+    property <length> travel: root.width - root.knob-size;
+    // The choice at a place from the left, and the place of a choice.
+    pure function turned(index: int) -> int { return root.backwards ? root.last + root.first - index : index; }
+    pure function at(x: length) -> int {
+        return root.turned(clamp(round((x - root.knob-size / 2) / max(root.travel, 1px) * (root.last - root.first)) + root.first, root.first, root.last));
+    }
+    pure function centre(index: float) -> length { return root.knob-size / 2 + (root.backwards ? root.last - index : index - root.first) / (root.last - root.first) * root.travel; }
+    function step(places: int) {
+        root.keyed = true; Ink.focus-visible = true;
+        if root.shown >= 0 { root.pick(root.shown + (root.backwards ? -places : places)); }
+        else if root.between >= 0 { root.pick((places > 0) != root.backwards ? ceil(root.between) : floor(root.between)); }
+    }
+    function pick(next: int) {
+        if root.enabled && next != root.current && next >= root.first && next < root.model.length { root.picked(next); }
+    }
+    focus-gained(reason) => { if reason == FocusReason.tab-navigation { Ink.focus-visible = true; } }
+    height: 44px;
+    accessible-role: slider;
+    accessible-label: Locale.t(root.label);
+    accessible-value: root.current >= 0 && root.current < root.model.length ? Locale.t(root.model[root.current]) : Locale.t(root.other);
+    accessible-value-minimum: root.first;
+    accessible-value-maximum: root.last;
+    accessible-value-step: 1;
+    accessible-action-increment => { root.step(1); }
+    accessible-action-decrement => { root.step(-1); }
+    key-pressed(event) => {
+        if !root.enabled { return reject; }
+        if event.text == Key.RightArrow || event.text == Key.UpArrow { root.step(1); return accept; }
+        if event.text == Key.LeftArrow || event.text == Key.DownArrow { root.step(-1); return accept; }
+        if event.text == Key.Home { root.pick(root.turned(root.first)); return accept; }
+        if event.text == Key.End { root.pick(root.turned(root.last)); return accept; }
+        if event.text == Key.Return || event.text == Key.Menu { root.asked(root.centre(max(root.first, root.place))); return accept; }
+        reject
+    }
+    groove := Rectangle {
+        y: 0px; height: 24px;
+        Rectangle {
+            x: root.knob-size / 2; width: root.travel; height: 5px; border-radius: 2.5px;
+            background: root.enabled ? Ink.control-hover : Ink.well;
+            border-width: root.enabled ? 0px : 1px; border-color: Ink.line;
+        }
+        if root.place >= 0: Rectangle {
+            x: root.knob-size / 2; width: root.centre(root.place) - self.x; height: 5px; border-radius: 2.5px;
+            background: root.enabled ? Ink.accent : Ink.disabled;
+            animate width { duration: Motion.quick; easing: Motion.ease-out; enabled: Ink.motion; }
+        }
+        // More would run into a second line.
+        for choice[i] in root.model.length <= 16 ? root.model : []: Rectangle {
+            visible: i >= root.first;
+            property <bool> hot: i == root.over;
+            x: root.centre(i) - self.width / 2; y: (parent.height - self.height) / 2;
+            width: self.hot ? 15px : 9px; height: self.width; border-radius: self.width / 2;
+            background: self.hot ? Ink.text : Ink.disabled;
+            animate width { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
+        }
+        if root.place >= 0: Rectangle {
+            x: root.centre(root.place) - self.width / 2; y: (parent.height - self.height) / 2;
+            width: root.landing ? root.knob-size * 1.25 : root.knob-size; height: self.width; border-radius: self.width / 2;
+            background: root.enabled ? #ffffff : Ink.disabled;
+            drop-shadow-offset-y: 1px; drop-shadow-blur: 5px; drop-shadow-color: root.enabled ? #000000a0 : transparent;
+            animate x, width { duration: Motion.quick; easing: Motion.ease-out; enabled: Ink.motion; }
+        }
+        if Ink.focus-visible && root.has-focus: Rectangle {
+            x: root.centre(max(root.first, root.place)) - self.width / 2; y: (parent.height - self.height) / 2;
+            width: root.knob-size + 6px; height: self.width; border-radius: self.width / 2;
+            border-width: 2px; border-color: Ink.focus;
+        }
+    }
+    least := Text {
+        x: root.knob-size / 2 - 4px; y: 26px; text: Locale.t(root.model[root.turned(root.first)]);
+        color: Ink.muted; font-size: Ink.caption-size; accessible-role: AccessibleRole.none;
+        visible: name.x > self.x + self.preferred-width + Ink.space-2;
+    }
+    most := Text {
+        x: root.width - root.knob-size / 2 + 4px - self.preferred-width; y: 26px; text: Locale.t(root.model[root.turned(root.last)]);
+        color: Ink.muted; font-size: Ink.caption-size; accessible-role: AccessibleRole.none;
+        visible: name.x + name.preferred-width + Ink.space-2 < self.x;
+    }
+    name := Text {
+        x: clamp(root.centre(max(root.first, root.over >= 0 ? root.over : root.place)) - self.preferred-width / 2, root.knob-size / 2 - 4px, max(root.knob-size / 2 - 4px, root.width - root.knob-size / 2 + 4px - self.preferred-width));
+        y: 26px;
+        text: Locale.t(root.named >= 0 && root.named < root.model.length ? root.model[root.named] : root.other);
+        color: !root.enabled ? Ink.disabled : root.over >= 0 && root.over != root.current ? Ink.link : Ink.text;
+        font-size: Ink.caption-size; font-weight: Ink.semibold; accessible-role: AccessibleRole.none;
+    }
+    touch := TouchArea {
+        changed mouse-x => { root.keyed = false; }
+        enabled: root.enabled;
+        mouse-cursor: root.enabled ? MouseCursor.pointer : MouseCursor.default;
+        pointer-event(event) => {
+            if event.kind == PointerEventKind.cancel {
+                root.dragging = false;
+            } else if event.button == PointerEventButton.right && event.kind == PointerEventKind.up && self.has-hover {
+                root.asked(self.mouse-x);
+            } else if event.button != PointerEventButton.left {
+                return;
+            } else if event.kind == PointerEventKind.down {
+                Ink.focus-visible = false;
+                Ink.controller-active = false;
+                root.focus();
+                root.held = root.at(self.mouse-x);
+                root.dragging = true;
+            } else if event.kind == PointerEventKind.up && root.dragging {
+                root.pick(root.held);
+                root.dragging = false;
+            }
+        }
+        moved => { if root.dragging { root.held = root.at(self.mouse-x); } }
     }
 }
 
@@ -877,6 +1174,9 @@ export component ChoiceList inherits Rectangle {
     in property <bool> enabled: true;
     // The row the keys have reached, washed as under the pointer.
     in property <int> hot: -1;
+    // A quiet word at the end of one row.
+    in property <string> tag;
+    in property <int> tagged: -1;
     // The controller's focus reached another row.
     callback reached(int);
     // The pitch of one row, gap included.
@@ -924,6 +1224,7 @@ export component ChoiceList inherits Rectangle {
                     vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
                     animate color { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
                 }
+                if i == root.tagged: Text { text: Locale.t(root.tag); color: Ink.muted; font-size: Ink.caption-size; vertical-alignment: center; }
                 VerticalLayout { alignment: center;
                     Glyph {
                         name: "check"; colour: root.soft ? Ink.accent : Ink.on-accent; width: 14px; height: 14px;
@@ -945,6 +1246,15 @@ export component Select inherits Pressable {
     // The setting it changes, if the open list shows a preview of the choice it has reached.
     in property <string> preview-key;
     in property <string> preview-title;
+    // A quiet line at the end of the field, about the choice that holds.
+    in property <string> note;
+    // A quiet word at the end of one row of the list.
+    in property <string> tag;
+    in property <int> tagged: -1;
+    // The choice reached in the open list, or -1.
+    out property <int> over: root.menu-open ? root.hot : -1;
+    // A pick leaves the list open, to try another one.
+    in property <bool> stays;
     callback picked(int);
     property <int> popup-token: -1;
     property <bool> menu-open: Ink.active-popup != 0 && Ink.active-popup == root.popup-token;
@@ -984,6 +1294,9 @@ export component Select inherits Pressable {
         // A timer, not the animation's end, closes it, so a stalled animation never leaves the list open.
         folded.running = true;
     }
+    function choose(pick: int) {
+        if !root.stays { root.fold(pick); } else if pick != root.current-index { root.picked(pick); }
+    }
     changed menu-open => { if !self.menu-open { root.unfolded = false; root.folding = false; } }
     folded := Timer { interval: Ink.motion ? 260ms : 1ms; running: false; triggered => { self.running = false; if !Ink.motion { root.close-menu(); return; } root.vanishing = true; vanished.running = true; } }
     vanished := Timer { interval: Motion.quick; running: false; triggered => { self.running = false; root.close-menu(); } }
@@ -1003,7 +1316,8 @@ export component Select inherits Pressable {
         border-width: Ink.focus-visible && root.has-focus ? 2px : 0px;
         border-color: Ink.focus;
         animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
-        Text { x: Ink.space-3 + 2px; width: parent.width - Ink.space-8; height: parent.height; text: Locale.t(root.display-value); color: root.enabled ? Ink.text : Ink.disabled; font-size: Ink.body-size; vertical-alignment: center; overflow: elide; accessible-role: AccessibleRole.none; }
+        Text { x: Ink.space-3 + 2px; width: parent.width - Ink.space-8 - (root.note != "" ? field-note.width + Ink.space-3 : 0px); height: parent.height; text: Locale.t(root.display-value); color: root.enabled ? Ink.text : Ink.disabled; font-size: Ink.body-size; vertical-alignment: center; overflow: elide; accessible-role: AccessibleRole.none; }
+        field-note := Text { x: parent.width - Ink.space-8 - Ink.space-1 - self.width; width: min(self.preferred-width, parent.width * 0.62); height: parent.height; text: Locale.t(root.note); color: Ink.muted; font-size: Ink.caption-size; horizontal-alignment: right; vertical-alignment: center; overflow: elide; }
         Glyph {
             x: parent.width - Ink.space-4 - self.width; y: (parent.height - self.height) / 2; name: "chevron-down"; colour: root.enabled ? Ink.muted : Ink.disabled;
             transform-rotation: root.unfold * 180deg;
@@ -1067,10 +1381,10 @@ export component Select inherits Pressable {
                         property <length> row-y: self.shown-row * 36px + self.content-y;
                         choices := ChoiceList {
                             width: scroller.visible-width; soft: true; resting: !root.folding && root.unfold >= 1; wash: Ink.control-hover;
-                            model: root.model; current: root.folding && root.landing >= 0 ? root.landing : root.current-index; hot: root.hot; reached(index) => { root.hot = index; } enabled: root.enabled;
+                            model: root.model; current: root.folding && root.landing >= 0 ? root.landing : root.current-index; hot: root.hot; tag: root.tag; tagged: root.tagged; reached(index) => { root.hot = index; } enabled: root.enabled;
                             // The chosen row starts next to the field and slides to its place.
                             unfold: root.unfold; lift: root.upward ? scroller.row-y - (scroller.visible-height - 34px) : scroller.row-y;
-                            picked(index) => { root.fold(index); }
+                            picked(index) => { root.choose(index); }
                         }
                     }
                 }

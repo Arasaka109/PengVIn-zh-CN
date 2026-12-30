@@ -39,6 +39,7 @@ fn image(size: [u32; 2]) -> Option<Arc<NativeImage>> {
     if spread.as_ref().is_none_or(|image| [image.desc.width, image.desc.height] != size) {
         *spread = Some(fresh_image(size[0], size[1], DXGI_R11G11B10_FLOAT, "the light around what was just uncovered")?);
     }
+    spread.as_ref()?.note_use();
     spread.clone()
 }
 

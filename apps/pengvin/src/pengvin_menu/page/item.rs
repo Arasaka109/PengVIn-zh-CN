@@ -463,6 +463,7 @@ fn follow(setting: &Setting) {
         PENDING_INFO_REFRESH.store(true, Ordering::SeqCst);
     }
     match setting.after {
+        _ if tabs::folds(setting) => PENDING_UI_REFRESH.store(true, Ordering::SeqCst),
         Then::Nothing => {}
         Then::Dependents => sync_dependent_rows_in_place(),
         Then::Rebuild => PENDING_UI_REFRESH.store(true, Ordering::SeqCst),
@@ -510,7 +511,8 @@ unsafe extern "win64" fn on_changed_float(obs_at_60: usize) {
     if setting.is_some_and(|setting| matches!(setting.kind, Kind::Rate(_))) {
         item.log_change(shared::rate_name(draft::frame_rate_interval()));
     } else {
-        item.log_change(format_args!("{v:.2}"));
+        let value = setting.map_or(v, |setting| setting.value_at(v));
+        item.log_change(format_args!("{value:.2}"));
     }
     if let Some(setting) = setting {
         follow(setting);
@@ -646,6 +648,7 @@ fn need_text(need: Need) -> u32 {
     match need {
         Need::Upscaler(Upscaler::Fsr4) => H_DIS_NEED_FSR4,
         Need::Upscaler(_) => H_DIS_NEED_DLSS_ACTIVE,
+        Need::AnyUpscaler(_) => H_DIS_UPS_OFF,
         Need::Higher(_) => H_DIS_LOW_SUN_SHADOWS,
         Need::Off("display.ray_regeneration") => H_DIS_REGENERATION,
         Need::Off(_) => H_DIS_RECONSTRUCTION,

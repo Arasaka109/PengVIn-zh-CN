@@ -2,8 +2,9 @@ use pengvin_core::measurement::rush_hour::{COMBAT, ESCAPE, EXIT, Failure};
 use pengvin_mod::input::{PAD_DPAD_RIGHT, PAD_X, PAD_Y, Pad};
 
 use super::{
-    LAUNCH, LookStick, Native, Natives, PARK, PICKUP, Ped, STOP, World, call, controls, distance,
-    f, flag, nearby, path, press_enter, rendered_camera, reset_movement, turn, vector,
+    ENTER_AGAIN, LAUNCH, LookStick, Native, Natives, PARK, PICKUP, Ped, STOP, World, call,
+    controls, distance, f, flag, nearby, path, press_enter, rendered_camera, reset_movement, turn,
+    vector,
 };
 
 use super::gear::{C4, PISTOL, WEAPONS, Weapon, current, select};
@@ -22,6 +23,16 @@ const DETONATE: f32 = 70.55;
 const FLEE: f32 = ESCAPE as f32;
 const CROSSING: [f32; 3] = [78.08, 79.72, 81.36];
 const SECOND: f32 = 87.9;
+/// How long a throw's button is held.
+const THROW: f32 = 0.53;
+/// The title ignores a press during an earlier throw, which goes on for a moment after its charge left the stock.
+const RECOVERS: f32 = 0.6;
+/// A charge leaves the stock about 1.2 s after its press. A press without one after this time is given again.
+const MISSED: f32 = 1.3;
+/// Until when a charge of each set may still be thrown: before the player aims, and before they stop running.
+const LATEST: [f32; 2] = [59.4, 84.4];
+/// When every charge has to be out.
+const PLACED: f32 = 86.;
 const BURSTS: [(f32, f32, f32); 2] = [(73.7, 74.1, FLEE), (89.25, 89.55, 92.)];
 pub(super) const CHARGES: [usize; 2] = [DROPS.len() + 1, CROSSING.len()];
 pub(super) const DETONATIONS: [f32; 2] = [DETONATE, SECOND];
@@ -66,7 +77,7 @@ pub(super) fn valid() -> bool {
         && DROPS
             .array_windows()
             .chain(CROSSING.array_windows())
-            .all(|&[a, b]| b - a > 1.5)
+            .all(|&[a, b]| b - a > MISSED)
         && DROPS[3] + 1.5 < TOSS
         && TOSS < DRAW
         && DRAW < VOLLEY
@@ -75,7 +86,10 @@ pub(super) fn valid() -> bool {
         && LOWER_AIM < DETONATE
         && DETONATE < FLEE
         && FLEE < CROSSING[0]
-        && CROSSING[2] < SECOND
+        && CROSSING[2] < LATEST[1]
+        && DROPS[3] < LATEST[0]
+        && LATEST[1] + MISSED < PLACED
+        && PLACED < SECOND
         && SECOND < BOARD
         && BOARD + 3. < LAUNCH
 }
@@ -157,6 +171,13 @@ pub(super) struct Pursuit {
     police: Police,
     charges: u64,
     used: u64,
+    /// The last press for a charge.
+    thrown: Option<f32>,
+    /// When the last charge left the stock.
+    left: Option<f32>,
+    /// The second set of charges is out and the pistol is back in the hand.
+    crossed: bool,
+    boarding: Option<f32>,
     burst: Option<Burst>,
     reloaded: bool,
     exploded: bool,
@@ -175,6 +196,10 @@ impl Pursuit {
             police: Police::default(),
             charges: 0,
             used: 0,
+            thrown: None,
+            left: None,
+            crossed: false,
+            boarding: None,
             burst: None,
             reloaded: false,
             exploded: false,
@@ -316,7 +341,7 @@ impl Pursuit {
             self.used = 0;
             tracing::info!(t, stock = self.charges, "Rush hour: armed");
         }
-        if (51.65..63.).contains(&t) || (FLEE..84.).contains(&t) {
+        if (51.65..63.).contains(&t) || ((FLEE..PLACED + 0.1).contains(&t) && !self.crossed) {
             self.c4.remember(n, self.ped);
             let stock = self
                 .c4
@@ -325,6 +350,7 @@ impl Pursuit {
             let spent = self.charges.saturating_sub(stock);
             if self.used != spent {
                 self.used = spent;
+                self.left = Some(t);
                 tracing::info!(t, spent, ?at, "Rush hour: C4");
             }
         }
@@ -354,7 +380,9 @@ impl Pursuit {
                 call(n, Native::ReportSpotted, &[a, b, 0], 0);
             }
         }
-        if crossed(DRAW) || crossed(83.5) {
+        let fled = t >= 83.5 && !self.crossed && (t >= PLACED || self.used >= CHARGES[1] as u64);
+        if crossed(DRAW) || fled {
+            self.crossed = fled;
             let expected = CHARGES[usize::from(t >= FLEE)];
             if self.used != expected as u64 {
                 return Err((
@@ -409,11 +437,35 @@ impl Pursuit {
         Ok(())
     }
 
+    /// Whether the button for a charge is down.
+    fn throws(&mut self, t: f32) -> bool {
+        let (times, latest) = if t < FLEE {
+            (&DROPS[..], LATEST[0])
+        } else {
+            (&CROSSING[..], LATEST[1])
+        };
+        let due = times.iter().filter(|&&start| t >= start).count() as u64;
+        if self.used < due
+            && t < latest
+            && self.left.is_none_or(|left| t >= left + RECOVERS)
+            && self.thrown.is_none_or(|start| {
+                t >= start + MISSED || self.left.is_some_and(|left| left > start)
+            })
+        {
+            if times.iter().all(|start| !(0.0..0.5).contains(&(t - start))) {
+                tracing::info!(t, used = self.used, due, "Rush hour: throwing again");
+            }
+            self.thrown = Some(t);
+        }
+        self.thrown.is_some_and(|start| t < start + THROW)
+    }
+
     pub(super) fn tick(
         &mut self,
         n: &Natives<'_>,
         car: Ped,
         at: [f32; 3],
+        on_foot: bool,
         last: f32,
         t: f32,
     ) -> Result<(), (Failure, String)> {
@@ -427,7 +479,13 @@ impl Pursuit {
             if last < BOARD {
                 reset_movement(n, self.ped);
             }
-            if press_enter(last, t, BOARD) {
+            if on_foot && self.boarding.is_none_or(|start| t >= start + ENTER_AGAIN) {
+                self.boarding = Some(t);
+            }
+            if self
+                .boarding
+                .is_some_and(|start| press_enter(last, t, start))
+            {
                 pad.buttons = PAD_Y;
             }
             controls(Some(pad));
@@ -437,11 +495,7 @@ impl Pursuit {
             pad.left_trigger = 0.5;
         } else if t < 49.61 {
             pad.buttons = PAD_Y;
-        } else if DROPS
-            .iter()
-            .chain(&CROSSING)
-            .any(|&start| (start..start + 0.53).contains(&t))
-        {
+        } else if self.throws(t) {
             pad.buttons = PAD_X;
         } else if DETONATIONS
             .into_iter()

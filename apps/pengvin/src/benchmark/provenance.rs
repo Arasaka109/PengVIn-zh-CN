@@ -74,7 +74,7 @@ impl MenuGraphics {
                 let rows = Cam::ALL.map(config::fov_degrees);
                 rows.iter().any(|&d| d != 0).then_some(rows)
             },
-            hud_scale: boot.filter(|b| b.use_vi_ultrawide).map_or_else(config::hud_scale, |b| b.hud_scale),
+            hud_scale: boot.map_or_else(config::hud_scale, |b| b.hud_scale),
             minimap_zoom: (pengvin_menu::hook::minimap_zoom_available() && config::minimap_zoom() != crate::settings::MinimapZoom::default().get())
                 .then(config::minimap_zoom),
             gamma: (fields & config::GAMMA != 0).then(config::gamma),
@@ -278,6 +278,8 @@ enum Rule {
     Number,
     OptionalNumber,
     NumberPair,
+    Quality,
+    AspectRatio,
     Choice(&'static [&'static str]),
     ChoiceOrSwitch(&'static [&'static str]),
     Graphic(fn(&Value) -> bool),
@@ -393,6 +395,8 @@ impl Rule {
                                 .is_some_and(|value| Self::Path.accepts(value))
                     })
             }
+            Self::Quality => serde_json::from_value::<Fsr4Preset>(value.clone()).is_ok(),
+            Self::AspectRatio => value.as_str().is_some_and(|text| text.parse::<crate::settings::AspectRatio>().is_ok()),
             Self::Path => choice(&["set", "unset"]),
             Self::Experiment => {
                 value.is_null()
@@ -430,8 +434,6 @@ fn env_rule(key: &str) -> Option<Rule> {
         _ => return None,
     })
 }
-
-const QUALITIES: [&str; 6] = ["native", "ultra_quality", "quality", "balanced", "performance", "ultra_performance"];
 
 fn rules(key: &str) -> impl Iterator<Item = Rule> {
     [setting_rule(key), retired_rule(key)].into_iter().flatten()
@@ -598,7 +600,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.frame_latency" => Rule::Unsigned,
         // Exports from before display.frame_start carry this key; they stay readable.
         "dev.anti_lag" => Rule::Bool,
-        "display.upscaler_quality" | "display.regeneration_quality" => Rule::Choice(&QUALITIES),
+        "display.upscaler_quality" | "display.regeneration_quality" => Rule::Quality,
         "display.fsr4_model" => Rule::Choice(&["auto", "fp8", "int8", "int8_rdna2", "lite"]),
         crate::settings::RayTracing::KEY => Rule::Choice(crate::settings::RayTracing::NAMES),
         crate::settings::TextureDetail::KEY => Rule::Choice(crate::settings::TextureDetail::NAMES),
@@ -616,7 +618,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         crate::settings::NeuralModel::KEY => Rule::Choice(crate::settings::NeuralModel::NAMES),
         crate::settings::NeuralLayers::KEY => Rule::Choice(crate::settings::NeuralLayers::NAMES),
         crate::settings::NeuralStyle::KEY => Rule::Choice(crate::settings::NeuralStyle::NAMES),
-        crate::settings::AspectRatio::KEY => Rule::Choice(crate::settings::AspectRatio::NAMES),
+        crate::settings::AspectRatio::KEY => Rule::AspectRatio,
         crate::settings::AntiAliasing::KEY => Rule::Choice(crate::settings::AntiAliasing::NAMES),
         // Exports from before display.upscaler name the upscaler by this key; they stay readable.
         "display.fsr4" => Rule::Choice(&[

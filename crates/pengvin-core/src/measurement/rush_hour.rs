@@ -6,6 +6,14 @@ pub const WARMUP: f32 = 8.;
 pub const DURATION: f32 = 150.;
 pub const COOLDOWN: f32 = 2.;
 pub const RUN_SECONDS: u32 = (WARMUP + DURATION + COOLDOWN) as u32;
+/// The title's clock, which the route runs on, falls behind the wall clock below 15 FPS.
+const SLOWEST: f32 = 0.5;
+
+/// Whether `measured` is how long a whole route takes on the wall clock.
+pub fn lasted(measured: std::time::Duration) -> bool {
+    (DURATION - 0.5..=DURATION / SLOWEST).contains(&measured.as_secs_f32())
+}
+
 pub const DRIVE: u32 = 18;
 pub const EXIT: u32 = 49;
 pub const COMBAT: u32 = 61;
@@ -85,7 +93,7 @@ impl Failure {
     }
 }
 
-/// By the last five seconds. The slowest run known to finish had 24 FPS, and one at 21 FPS stopped.
+/// By the last five seconds. The slowest run known to finish had 15.5 FPS.
 fn too_slow(newest_first: impl Iterator<Item = u64>) -> bool {
     let (mut frames, mut ns) = (0u64, 0u64);
     for frame_ns in newest_first {
@@ -94,7 +102,7 @@ fn too_slow(newest_first: impl Iterator<Item = u64>) -> bool {
             break;
         }
     }
-    frames * 1_000_000_000 < ns.saturating_mul(24)
+    frames * 1_000_000_000 < ns.saturating_mul(15)
 }
 
 pub fn breakdown(
@@ -105,6 +113,8 @@ pub fn breakdown(
     let start = measured.start_ns;
     // A route that stopped early ends where it stopped: the scenes after that hold no frames and end there too.
     let stop = (measured.end_ns.saturating_sub(start) as f64 * 1e-9).ceil().min(f64::from(DURATION)) as u32;
+    // Scenes start on the title's clock. Where it fell behind, their starts are spread over the time the route took.
+    let pace = (measured.end_ns.saturating_sub(start) as f64 * 1e-9 / f64::from(DURATION)).max(1.);
     let frames = samples
         .iter()
         .filter(|f| f.segment == Segment::Measured && measured.contains(f.at_ns))
@@ -112,7 +122,7 @@ pub fn breakdown(
     let segment = |name: &'static str, start_s: u32, end_s: u32| {
         let (start_s, end_s) = (start_s.min(stop), end_s.min(stop));
         let index =
-            |s: u32| frames.partition_point(|f| f.at_ns - start < u64::from(s) * 1_000_000_000);
+            |s: u32| frames.partition_point(|f| ((f.at_ns - start) as f64) < f64::from(s) * pace * 1e9);
         let end = if end_s == stop {
             frames.len()
         } else {

@@ -2035,6 +2035,8 @@ impl<V: Views> Host for ProviderBacking<V> {
 
     fn released(&mut self, at: usize, len: usize) {
         assets::released(at, len);
+        // Slots of a small page that stays in use are never decommitted: only this ends the structures in them.
+        self.views.let_go(self.twin(at), len, false);
     }
 
     fn unmapped(&mut self, _: usize, _: usize) {}

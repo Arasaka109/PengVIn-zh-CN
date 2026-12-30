@@ -534,8 +534,10 @@ impl Driver {
         }
         Some(match (&settings.driver.vulkan, self.family) {
             (Vulkan::Manifest { .. }, _) => format!("no Vulkan driver manifest at {}", icd.display()),
-            (_, Family::Nvidia) if self.mesa(settings).is_some() => format!("pengvin setup builds the missing NVK driver at {}", icd.display()),
-            (_, Family::Radv) => format!("no patched RADV at {}: pengvin setup builds it", icd.display()),
+            (_, Family::Nvidia) if self.mesa(settings).is_some() => {
+                format!("`{} setup` builds the missing NVK driver at {}", pengvin_core::paths::program(), icd.display())
+            }
+            (_, Family::Radv) => format!("no patched RADV at {}: `{} setup` builds it", icd.display(), pengvin_core::paths::program()),
             _ => format!("no Vulkan driver manifest at {}", icd.display()),
         })
     }

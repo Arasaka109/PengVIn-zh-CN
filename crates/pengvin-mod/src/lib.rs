@@ -26,6 +26,7 @@ pub mod hooks;
 pub mod input;
 pub mod keyboard;
 pub mod layers;
+pub mod native_textures;
 pub mod native_watch;
 pub mod net;
 pub mod overlay;
@@ -57,7 +58,7 @@ pub const ABI_VERSION: u32 = 1;
 /// Newest minor ABI version this crate describes: its [`HostApi`] is the 1.`ABI_MINOR` table. A mod
 /// names the interface it needs as `abi = "1.8"` in `mod.toml`; a host refuses one newer than this.
 /// Raise it with the `// ABI v1.N` fields appended to [`HostApi`].
-pub const ABI_MINOR: u32 = 10;
+pub const ABI_MINOR: u32 = 12;
 
 /// NUL-terminated dynamic symbol name exported by native Linux mods.
 pub const ENTRY_SYMBOL: &[u8] = b"pengvin_mod_entry\0";
@@ -234,6 +235,10 @@ pub struct HostApi {
     pub calls: calls::CallsApi,
     // ABI v1.10
     pub line: calls::LineApi,
+    // ABI v1.11
+    pub native_textures: native_textures::NativeTexturesApi,
+    // ABI v1.12
+    pub presents: window::PresentsApi,
 }
 
 /// Callback table populated by a mod inside `pengvin_mod_entry`.
@@ -329,7 +334,13 @@ impl Host {
         let v1_7 = std::mem::offset_of!(HostApi, files);
         let v1_8 = std::mem::offset_of!(HostApi, calls);
         let v1_9 = std::mem::offset_of!(HostApi, line);
-        let known = if size >= v1_9 {
+        let v1_10 = std::mem::offset_of!(HostApi, native_textures);
+        let v1_11 = std::mem::offset_of!(HostApi, presents);
+        let known = if size >= v1_11 {
+            v1_11
+        } else if size >= v1_10 {
+            v1_10
+        } else if size >= v1_9 {
             v1_9
         } else if size >= v1_8 {
             v1_8
@@ -385,7 +396,13 @@ impl Host {
             if known < v1_9 {
                 (&raw mut (*full).calls).write(calls::CallsApi::unsupported(0));
             }
-            (&raw mut (*full).line).write(calls::LineApi::unsupported(0));
+            if known < v1_10 {
+                (&raw mut (*full).line).write(calls::LineApi::unsupported(0));
+            }
+            if known < v1_11 {
+                (&raw mut (*full).native_textures).write(native_textures::NativeTexturesApi::unsupported(0));
+            }
+            (&raw mut (*full).presents).write(window::PresentsApi::unsupported(0));
             table.assume_init()
         };
         Some((Self { raw: Arc::as_ptr(&table) }, Some(table)))
@@ -530,6 +547,46 @@ impl Host {
     pub fn calls(&self) -> calls::Calls<'_> {
         calls::Calls { api: &self.raw().calls, line: &self.raw().line }
     }
+
+    /// On a mod tick after graphics startup, register a native UI image property key.
+    /// Supply straight RGBA8 rows, top first, 1..=1024 pixels per side. Pixels are copied
+    /// before return and uploaded asynchronously. The key is unique for this session.
+    /// Use the key as a native UI image property. Each mod may hold 64 keys and
+    /// 16 MiB of pixels, all mods together 256 keys and 64 MiB. Creation may also
+    /// fail while previous GPU allocations retire, or on an unsupported title.
+    pub fn create_native_texture(&self, width: u32, height: u32, rgba: &[u8]) -> Option<u64> {
+        let api = &self.raw().native_textures;
+        // SAFETY: the host copies pixels synchronously; the slice is valid for this call.
+        let key = unsafe { (api.create)(api.ctx, width, height, rgba.as_ptr(), rgba.len()) };
+        (key != 0).then_some(key)
+    }
+
+    /// Queue another complete image on a mod tick. Dimensions stay fixed. A refused
+    /// update leaves the current image intact. Retry a busy upload on a later tick.
+    pub fn update_native_texture(&self, key: u64, rgba: &[u8]) -> bool {
+        let api = &self.raw().native_textures;
+        // SAFETY: the host copies pixels synchronously; the slice is valid for this call.
+        unsafe { (api.update)(api.ctx, key, rgba.as_ptr(), rgba.len()) }
+    }
+
+    /// Retire this mod's key on a mod tick. Already retained images finish normally.
+    /// If the renderer is acquiring the picture, this returns false and leaves the
+    /// key live for a later tick. Shutdown callbacks cannot release pictures.
+    /// Unreleased pictures live until process exit.
+    pub fn release_native_texture(&self, key: u64) -> bool {
+        let api = &self.raw().native_textures;
+        // SAFETY: the key is an opaque property token returned by this host.
+        unsafe { (api.release)(api.ctx, key) }
+    }
+
+    /// ABI v1.12: see [`window::PresentsApi::sent`]. `None` before the first picture and when PengVIn is
+    /// older.
+    pub fn pictures_sent(&self) -> Option<u64> {
+        let presents = &self.raw().presents;
+        // SAFETY: plain values.
+        let sent = unsafe { (presents.sent)(presents.ctx) };
+        (sent != 0).then_some(sent)
+    }
 }
 
 /// Ergonomic Rust trait for implementing a native Linux mod via [`declare_mod!`].
@@ -659,6 +716,9 @@ impl<T: NativeMod> ModInstance<T> {
     unsafe extern "C" fn shutdown(user: usize) {
         if user != 0 {
             unsafe { Self::dispatch(user, "shutdown", T::shutdown) };
+            // The host calls no app or caller of the mod's any more.
+            phone::forget_all();
+            calls::forget_all();
             unsafe { Self::destroy(user as *mut Self) };
         }
     }
@@ -751,7 +811,7 @@ mod tests {
     fn rust_and_c_mods_see_the_published_abi_v1_layout() {
         assert_eq!(ABI_VERSION, 1);
         // Appending to HostApi changes the size pinned below and means raising ABI_MINOR with it.
-        assert_eq!(ABI_MINOR, 10);
+        assert_eq!(ABI_MINOR, 12);
         assert_eq!(ENTRY_SYMBOL, b"pengvin_mod_entry\0");
 
         let mut header = String::from("#include <stddef.h>\n#include \"pengvin_mod.h\"\n");
@@ -772,7 +832,7 @@ mod tests {
         assert_eq!(align_of::<HostApi>(), 8);
         assert_eq!(align_of::<ModCallbacks>(), 8);
         assert_eq!(align_of::<Regs>(), 8);
-        layout!(HostApi, pengvin_host_api_t, 1768,
+        layout!(HostApi, pengvin_host_api_t, 1816,
             abi_version: 0, size: 4, title_base: 8, title_image_size: 16, title_timestamp: 20,
             mod_id: 24, data_dir: 40, ctx: 56, log: 64, toast: 72, actions: 80, config: 96,
             natives: 208, memory: 248, hooks: 304, input: 368, audio: 440, events: 616,
@@ -781,7 +841,12 @@ mod tests {
             programs: 1200, register_command: 1216, title_dir: 1224, session: 1240, regions: 1280,
             detours: 1296, code: 1336, input_more: 1392, pause_menu: 1432, native_watch: 1456,
             keyboard: 1480, net: 1512, saves: 1528, detours_more: 1560, window: 1576, http: 1600,
-            phone: 1624, files: 1704, calls: 1728, line: 1752,
+            phone: 1624, files: 1704, calls: 1728, line: 1752, native_textures: 1768,
+            presents: 1800,
+        );
+        layout!(window::PresentsApi, pengvin_presents_api_t, 16, sent: 8);
+        layout!(native_textures::NativeTexturesApi, pengvin_native_textures_api_t, 32,
+            ctx: 0, create: 8, update: 16, release: 24,
         );
         layout!(calls::CallsApi, pengvin_calls_api_t, 24, start: 8, end: 16);
         layout!(calls::LineApi, pengvin_line_api_t, 16, state: 8);

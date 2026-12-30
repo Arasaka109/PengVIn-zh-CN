@@ -148,7 +148,8 @@ pub struct VkExtensions {
     pub pipeline_binary: bool,
     pub fsr_int8_matrix: bool,
     pub dlss_dot2: bool,
-    pub dlss_basic: bool,
+    /// What every DLSS network of ours needs, and whether the device has it.
+    pub dlss_needs: [(&'static str, bool); 5],
     pub dlss_matrix: bool,
     pub acceleration_structure: bool,
     pub ray_query: bool,
@@ -922,6 +923,7 @@ impl VkContext {
         let mut res = unsafe { create_instance(&inst_info, std::ptr::null(), &mut instance) };
         if res != VK_SUCCESS && enabled_inst_exts.len() > base_instance_count {
             tracing::warn!(res, "Retrying vkCreateInstance without NGX");
+            super::ngx::stop(super::ngx::Refused::device("Vulkan refused NVIDIA's extensions".into()));
             inst_info.enabledExtensionCount = base_instance_count as u32;
             instance = 0;
             res = unsafe { create_instance(&inst_info, std::ptr::null(), &mut instance) };
@@ -1628,14 +1630,19 @@ impl VkContext {
             chain_en!(en_dot2);
             exts.dlss_dot2 = true;
         }
-        exts.dlss_basic = en_vk12.shader_float16 != 0 && en_features.shader_int16 != 0 && en_features.shader_int64 != 0
-            && en_vk11.storage_buffer16_bit_access != 0 && en_features.shader_storage_image_extended_formats != 0;
+        exts.dlss_needs = [
+            ("shaderFloat16", en_vk12.shader_float16 != 0),
+            ("shaderInt16", en_features.shader_int16 != 0),
+            ("shaderInt64", en_features.shader_int64 != 0),
+            ("storageBuffer16BitAccess", en_vk11.storage_buffer16_bit_access != 0),
+            ("shaderStorageImageExtendedFormats", en_features.shader_storage_image_extended_formats != 0),
+        ];
         if matrix {
             enabled_dev_exts.push(c"VK_KHR_cooperative_matrix".as_ptr());
             chain_en!(q_coop);
             exts.fsr_int8_matrix = fsr_matrix && en_vk12.vulkan_memory_model != 0
                 && en_vk12.shader_int8 != 0 && en_vk13.shader_integer_dot_product != 0;
-            exts.dlss_matrix = ((fp8_exts && !fp8_emulated) || dlss) && exts.dlss_basic && en_vk12.vulkan_memory_model != 0
+            exts.dlss_matrix = ((fp8_exts && !fp8_emulated) || dlss) && exts.dlss_needs.iter().all(|&(_, on)| on) && en_vk12.vulkan_memory_model != 0
                 && en_vk12.storage_buffer8_bit_access != 0 && (!fp8 || en_vk12.shader_int8 != 0);
         }
         if have_float8 {
@@ -1805,6 +1812,10 @@ impl VkContext {
         }
 
         let base_device_count = enabled_dev_exts.len();
+        if ngx.as_ref().is_some_and(|sr| sr.driver_id() != driver_id) {
+            tracing::warn!(driver_name, "Native DLSS unavailable: its files were prepared for another driver");
+            super::ngx::stop(super::ngx::Refused::files("its files were prepared for another driver".into()));
+        }
         let ngx = ngx.filter(|sr| sr.driver_id() == driver_id)
             .and_then(|sr| sr.device(instance, physical_device, (&device_name, &device_id.device_uuid), &avail_dev_exts, &enabled_dev_exts));
         let dlssg = super::dlssg::provisioned()
@@ -1897,7 +1908,10 @@ impl VkContext {
             }
             tracing::warn!(res, "Retrying vkCreateDevice with fewer optional extensions");
         };
-        let ngx = ngx.filter(|_| keep_sr);
+        let ngx = ngx.filter(|_| keep_sr || {
+            super::ngx::stop(super::ngx::Refused::device("Vulkan refused NVIDIA's extensions".into()));
+            false
+        });
 
         let mut dev = VkDeviceFns::load(inst.get_device_proc_addr, device).map_err(|why| {
             if let Some(destroy) = unsafe { load_device_fn::<PFN_vkDestroyDevice>(inst.get_device_proc_addr, device, c"vkDestroyDevice") } {
