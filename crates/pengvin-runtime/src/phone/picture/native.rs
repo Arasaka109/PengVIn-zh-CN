@@ -50,7 +50,7 @@ pub(crate) fn install(base: usize) -> Result<(), String> {
         0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xec,
         0x28,
     ];
-    (Title { base }).known(&[
+    (Title { base }).holds(&[
         (
             "stream lookup",
             FIND_STREAM,

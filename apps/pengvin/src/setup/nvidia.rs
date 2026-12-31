@@ -19,7 +19,7 @@ const D4R: &str = "https://codeload.github.com/countervolts/d4r/tar.gz/5f64897f7
 const KIT: &str = "https://github.com/countervolts/d4r/releases/download/v0.2.0/d4r-0.2.0-linux.zip";
 const PROTON: &str =
     "https://github.com/GloriousEggroll/proton-ge-custom/releases/download/GE-Proton11-3/GE-Proton11-3.tar.gz";
-const NVXRT: &[u8] = include_bytes!("../../../../vendor/dlssg-amd-784abb8c43f1.tar.gz");
+const NVXRT: &[u8] = include_bytes!("../../../../assets/dlssg-amd-784abb8c43f1.tar.gz");
 const SDK: &str = "https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689";
 
 struct SdkLibrary {
@@ -190,6 +190,16 @@ pub(super) fn installed_models(files: &Files) -> Vec<Active> {
         native.as_ref().is_some_and(|libs| files.native_hint(p).is_some() && (!p.ray() || libs.reconstruction))
             || (valid && files.supports(p) && engine(dir, p) && models(dir, p, &files.arithmetic))
     }).collect()
+}
+
+/// Lets versions of PengVIn from before Dec 29 2026 find the kernels that are installed.
+pub(super) fn kernels_for_older(files: &Files) -> Result<(), Failure> {
+    if let Some(card) = files.kernels {
+        for library in [&SR, &RR] {
+            kernels::list_for_older(files.folder(), card, library.sha256)?;
+        }
+    }
+    Ok(())
 }
 
 pub(super) fn native_ready(

@@ -72,7 +72,7 @@ impl Step {
             Self::Dlssg => "DLSS Frame Generation",
             Self::Xess => "Intel XeSS",
             Self::Xefg => "Intel XeFG",
-            Self::ApexNr => "Apex NR FG Beta",
+            Self::ApexNr => "Apex NR",
         }
     }
 
@@ -90,7 +90,7 @@ impl Step {
             Self::FsrMfg => display.frame_generation == FrameGeneration::Fsr && display.frame_generation_frames.get() >= 3,
             Self::Dlss => upscaler == Upscaler::Dlss,
             Self::Xefg => display.frame_generation == FrameGeneration::Xefg,
-            Self::ApexNr => display.frame_generation == FrameGeneration::ApexNr,
+            Self::ApexNr => display.frame_generation == FrameGeneration::ApexNr || upscaler == Upscaler::ApexNr,
             Self::Xess => upscaler == Upscaler::Xess,
             Self::Dlssg => display.frame_generation.dlssg() != pengvin_gpu::vk::dlssg::Mode::Off,
         }
@@ -189,6 +189,11 @@ pub(super) fn remove_path(path: &Path) -> Result<(), Failure> {
 pub fn dlss_files(settings: &Settings) -> dlss::Files {
     let gpus = driver::gpus();
     Driver::choose(settings, &gpus).dlss_files(settings, &gpus)
+}
+
+/// Experiments start older versions of PengVIn too.
+pub fn dlss_for_older(settings: &Settings) -> Result<(), Failure> {
+    nvidia::kernels_for_older(&dlss_files(settings))
 }
 
 pub fn ngx_license(settings: &Settings) -> firmware::License {
@@ -422,7 +427,7 @@ fn setup(args: &Args, reporter: &Reporter) -> Result<(), Failure> {
                 Step::Dlssnr => dlssnr::plan(&settings.paths.dlssnr(), neural_rdna3(settings), model)?,
                 _ if step.installed(settings) => "current".into(),
                 Step::ApexNr => format!(
-                    "would fetch Apex NR FG V.B20 from Apex Compute into {}",
+                    "would fetch Apex NR 0.2.0 from Apex Compute into {}",
                     settings.paths.apex_package().display()
                 ),
                 Step::RayRegeneration => format!("would fetch AMD Ray Regeneration and build its Vulkan bridge in {}", settings.paths.ray_regeneration().display()),

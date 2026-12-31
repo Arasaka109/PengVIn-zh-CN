@@ -21,15 +21,9 @@ impl App {
     fn research_status(&self) -> Result<()> {
         let home = Home::project();
         let ui = self.privacy();
-        ui.set_research(home.enabled());
+        ui.set_research(home.shares_reports());
         ui.set_relay(home.relay());
         ui.set_candidate(Default::default());
-        if !home.enabled() {
-            ui.set_owner(false);
-            ui.set_public_card(Default::default());
-            ui.set_researchers(Default::default());
-            return Ok(());
-        }
         let me = home.person()?;
         ui.set_owner(me.author == home.root);
         ui.set_public_card(s(serde_json::to_string(&me)?));
@@ -60,6 +54,9 @@ impl App {
 
     pub(super) fn connect_research(&self) {
         self.research.borrow_mut().take();
+        if self.privacy().get_radicle() {
+            return;
+        }
         let result = Home::project()
             .connect(|result| {
                 if let Err(error) = result {
@@ -72,31 +69,20 @@ impl App {
         self.research_result(result);
     }
 
-    fn change_research(&self, online: bool, relay: bool) -> Result<()> {
-        let lab = self.lab();
-        ensure!(
-            self.app().get_free()
-                && !lab.get_session().running
-                && !lab.get_session().automatic
-                && !lab.get_checking()
-                && !lab.get_starting()
-                && !self.desk.borrow().delivering
-                && !self.privacy().get_busy(),
-            "Finish the current activity before switching networks."
-        );
+    fn change_sharing(&self, share: bool, relay: bool) -> Result<()> {
         let home = Home::project();
-        home.configure(online, relay)?;
-        self.close_experiments();
-        self.clear_studio();
-        lab.set_ready(false);
-        lab.set_experiments(Default::default());
-        lab.set_history(Default::default());
-        lab.set_active(Default::default());
-        lab.set_error(Default::default());
-        lab.set_blocker(Default::default());
-        lab.set_unavailable_reason(Default::default());
-        lab.set_receipt(Default::default());
-        self.connect_research();
+        ensure!(
+            self.app().get_free() && !self.desk.borrow().delivering && !self.privacy().get_busy(),
+            "Finish the current activity before changing sharing settings."
+        );
+        let reconnect = home.online();
+        let storage_changed = relay != home.relay();
+        crate::diagnostics::sharing(share, relay)?;
+        if reconnect != home.online() || storage_changed {
+            self.connect_research();
+        } else {
+            self.research_status()?;
+        }
         self.read_diagnostics(false);
         Ok(())
     }
@@ -132,8 +118,8 @@ impl App {
         self.connect_research();
         let ui = self.privacy();
         let me = self.clone();
-        ui.on_set_network(move |enabled, relay| {
-            if let Err(e) = me.change_research(enabled, relay) {
+        ui.on_set_sharing(move |enabled, relay| {
+            if let Err(e) = me.change_sharing(enabled, relay) {
                 me.research_result(Err(e));
             }
         });

@@ -206,6 +206,10 @@ fn shared(store: &Store) -> Result<Vec<Cohort>> {
 
 pub fn regressions(store: &Store, base: &str, candidate: &str) -> Result<Vec<serde_json::Value>> {
     let data = summary(store)?;
+    compare(&data, base, candidate)
+}
+
+pub fn compare(data: &[Cohort], base: &str, candidate: &str) -> Result<Vec<serde_json::Value>> {
     let resolve = |query: &str| -> Result<String> {
         let ids = data
             .iter()

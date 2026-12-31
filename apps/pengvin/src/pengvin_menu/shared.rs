@@ -63,6 +63,7 @@ keys! {
     FRAME_GENERATION = crate::settings::FrameGeneration::KEY;
     DLSS_PRESET = "display.dlss_preset";
     RECONSTRUCTION = "display.ray_reconstruction";
+    APEX_RR = "display.apex_ray_reconstruction";
     MULTIPLIER = "display.frame_generation_frames";
     HDR = "display.hdr";
     PHONE_WALK = "input.phone_walk";
@@ -72,6 +73,7 @@ keys! {
     RUMBLE_STRENGTH = "input.rumble_strength";
     STEAM_HAPTICS = "input.steam_haptics";
     HAPTICS_STRENGTH = "input.haptics_strength";
+    POPULATION = "title.population";
     LIGHT_BAR_COLOR = "input.light_bar_color";
     LIGHT_BAR_LEVEL = "input.light_bar_level";
     LIGHT_BAR_BRIGHTNESS = "input.light_bar_brightness";

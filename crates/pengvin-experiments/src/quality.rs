@@ -5,7 +5,7 @@ use crate::{
 };
 use pengvin_core::measurement::{
     Route,
-    view::{Scene, distance},
+    view::{Scene, View, distance},
 };
 use std::collections::BTreeMap;
 
@@ -70,6 +70,39 @@ fn technology(name: &str, actual: &str) -> bool {
 }
 
 impl Trace {
+    pub(crate) fn rush_difference(&self, reference: &Trace, complete: bool) -> Option<String> {
+        let start = *self.markers_us.first()?;
+        for (second, (view, other)) in self.views.iter().zip(&reference.views).enumerate() {
+            let expected = start.saturating_add(second as u64 * 1_000_000);
+            let differed = if view.at_us.saturating_add(500_000) < expected {
+                Some("the check came too early")
+            } else if distance(view.player, other.player) > 8. {
+                Some("the player was elsewhere")
+            } else if distance(view.camera, other.camera) > 10. {
+                Some("the camera was elsewhere")
+            } else if (complete || second + 1 < self.views.len())
+                && !looks_alike(view.forward, second, &reference.views)
+                && !looks_alike(other.forward, second, &self.views)
+            {
+                Some("the camera looked elsewhere")
+            } else if view
+                .target
+                .zip(other.target)
+                .is_none_or(|(a, b)| distance(a, b) > 6.)
+            {
+                Some("the route was elsewhere")
+            } else {
+                None
+            };
+            if let Some(what) = differed {
+                return Some(format!(
+                    "Gameplay differed between passes at {second} s: {what}"
+                ));
+            }
+        }
+        None
+    }
+
     fn camera_issue(&self, s: &Settings, reference: &Trace) -> Option<String> {
         let kind = match s.scenario.route()? {
             Route::Visual => Scene::Capture,
@@ -102,20 +135,8 @@ impl Trace {
             {
                 return Some("The gameplay route is incomplete".into());
             }
-            for (second, (view, other)) in self.views.iter().zip(&reference.views).enumerate() {
-                let expected = start.saturating_add(second as u64 * 1_000_000);
-                // The route runs on the title's clock, which falls behind below 15 FPS.
-                if view.at_us.saturating_add(500_000) < expected
-                    || distance(view.player, other.player) > 8.
-                    || distance(view.camera, other.camera) > 10.
-                    || dot(view.forward, other.forward) < 35f32.to_radians().cos()
-                    || view
-                        .target
-                        .zip(other.target)
-                        .is_none_or(|(a, b)| distance(a, b) > 6.)
-                {
-                    return Some(format!("Gameplay differed between passes at {second} s"));
-                }
+            if let Some(reason) = self.rush_difference(reference, true) {
+                return Some(reason);
             }
         }
         if matches!(kind, Scene::Capture | Scene::Visit) {
@@ -175,6 +196,22 @@ impl Trace {
         }
         None
     }
+}
+
+/// Whether a camera at `second` looks where the reference does, or is on its way there: in a quick turn, one PC is caught a
+/// little earlier in it than another. Asked in both directions, so it does not matter which run is the reference.
+fn looks_alike(forward: [f32; 3], second: usize, reference: &[View]) -> bool {
+    const APART: f32 = 35.;
+    const DETOUR: f32 = 10.;
+    let angle = |a, b| dot(a, b).clamp(-1., 1.).acos().to_degrees();
+    if angle(forward, reference[second].forward) <= APART {
+        return true;
+    }
+    let (Some(before), Some(after)) = (second.checked_sub(1).and_then(|i| reference.get(i)), reference.get(second + 1)) else {
+        return false;
+    };
+    let detour = angle(before.forward, forward) + angle(forward, after.forward) - angle(before.forward, after.forward);
+    detour <= DETOUR
 }
 
 impl Execution {

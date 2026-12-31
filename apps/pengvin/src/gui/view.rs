@@ -60,6 +60,7 @@ pub struct Loaded {
     pub preview: Option<Stage>,
     /// NVK runs the title while NVIDIA's own kernel driver holds the card.
     pub nvk_on_nvidia: bool,
+    nvk_rebar_off: bool,
     /// The firmware folder that a card runs much slower without after the switch, when the system lacks it.
     pub slower_without: Option<String>,
     /// How the card the title runs on reaches the CPU, when it hangs off a PCIe link.
@@ -105,6 +106,11 @@ impl Snapshot {
             let gpus = driver::gpus();
             let driver = Driver::choose(&resolved.settings, &gpus);
             let bus = Bus::chosen(&gpus, resolved.settings.driver.gpu.map(|card| (card.vendor, card.device)));
+            let nvk_on_nvidia = driver.nvk_on_nvidia(&resolved.settings, &gpus);
+            let nvk_rebar_off = nvk_on_nvidia
+                && driver.selected_gpu(&resolved.settings, &gpus)
+                    .and_then(Bus::read)
+                    .and_then(|bus| bus.rebar()) == Some(false);
             let values = resolved.values();
             let graphics = graphics_ui::rows(&resolved, &values);
             let resettable = resettable(&resolved, &values, &graphics);
@@ -135,9 +141,6 @@ impl Snapshot {
             if resolved.settings.driver.vulkan == settings::Vulkan::Auto && !gpus.iter().any(|gpu| gpu.vendor == pengvin_core::gpu::NVIDIA) {
                 entries.retain(|entry| entry.key != "driver.vulkan");
             }
-            if !crate::priority::docks() {
-                entries.retain(|entry| entry.key != "title.docked_power");
-            }
             let neural = driver.neural_gpu(&resolved.settings, &gpus);
             let preview = preview::stage(&resolved.settings, &driver, &gpus, install::stable_release());
             Loaded {
@@ -150,7 +153,8 @@ impl Snapshot {
                 .then(|| driver.dlss_asks(&resolved.settings)),
                 now,
                 preview,
-                nvk_on_nvidia: driver.nvk_on_nvidia(&resolved.settings, &gpus),
+                nvk_on_nvidia,
+                nvk_rebar_off,
                 slower_without: (preview == Some(Stage::Switch)).then(|| nouveau::slower_without(&gpus)).flatten(),
                 entries,
                 resettable,
@@ -232,6 +236,7 @@ impl Snapshot {
             .filter(|_| layout::graphics(group))
             .flat_map(|loaded| loaded.resolved.entries())
             .filter(|entry| entry.source == own && self::group(entry) == group && !hidden(&entry.key))
+            .filter(|entry| group != layout::GRAPHICS || section(entry).1 != "Window")
             .map(|entry| entry.key)
             .collect()
     }
@@ -291,6 +296,7 @@ fn hidden(key: &str) -> bool {
 pub(super) fn suits(key: &str, display: &settings::Display) -> bool {
     match key {
         "display.dlss_preset" | "display.ray_reconstruction" => display.upscaler == Upscaler::Dlss,
+        "display.apex_ray_reconstruction" => display.upscaler == Upscaler::ApexNr,
         "display.fsr4_model" => display.upscaler == Upscaler::Fsr4,
         "display.render_scale" => display.upscaler == Upscaler::Title,
         "display.ray_regeneration" => !display.reconstructs(),
@@ -406,7 +412,7 @@ fn entries(resolved: &Resolved, mut entries: Vec<Entry>, connectors: &[pengvin_l
             shared::NEURAL_INTENSITY | shared::NEURAL_LOCAL_TONE | shared::NEURAL_LOCAL_STRUCTURE
             | shared::NEURAL_SKIN_STRUCTURE | shared::NEURAL_HISTORY_STRENGTH
             | shared::PERF_HUD_ALPHA | shared::PERF_HUD_BACKGROUND | shared::PERF_HUD_SCALE | shared::HUD_SCALE | shared::LIGHT_BAR_BRIGHTNESS
-            | shared::HAPTICS_STRENGTH | shared::MOUSE_SENSITIVITY | shared::AIM_SENSITIVITY => {
+            | shared::HAPTICS_STRENGTH | shared::POPULATION | shared::MOUSE_SENSITIVITY | shared::AIM_SENSITIVITY => {
                 let steps = match entry.key.as_str() {
                     shared::PERF_HUD_ALPHA => Shape::Slider { min: 0.1, max: 1.0, step: 0.05 },
                     shared::PERF_HUD_BACKGROUND => Shape::Slider { min: 0.0, max: 1.0, step: 0.05 },
@@ -635,6 +641,18 @@ fn label(entry: &Entry) -> String {
     }
 }
 
+pub(super) fn disk_size(bytes: u64) -> String {
+    if bytes < 1024 {
+        format!("{bytes} B")
+    } else if bytes < 1 << 20 {
+        format!("{:.1} KiB", bytes as f64 / 1024.)
+    } else if bytes < 1 << 30 {
+        format!("{:.1} MiB", bytes as f64 / 1048576.)
+    } else {
+        format!("{:.1} GiB", bytes as f64 / 1073741824.)
+    }
+}
+
 pub(super) fn bytes(count: u64) -> String {
     match count {
         0 => "empty".to_owned(),
@@ -654,17 +672,17 @@ pub fn played(seconds: u64) -> (&'static str, String) {
     }
 }
 
+pub(super) fn local_day(at: i64) -> i64 {
+    let mut tm: libc::tm = unsafe { std::mem::zeroed() };
+    unsafe { libc::localtime_r(&at, &mut tm) };
+    (at + tm.tm_gmtoff).div_euclid(86_400)
+}
+
 /// "Today", "Yesterday", or the date `date` writes; `last` and `now` are Unix times, compared as local days.
 pub fn played_last(last: i64, now: i64, date: impl Fn(i64) -> String) -> String {
     if last == 0 {
         return en("Never").to_owned();
     }
-    let local_day = |at: i64| {
-        let mut tm: libc::tm = unsafe { std::mem::zeroed() };
-        // SAFETY: localtime_r fills `tm` from a valid time.
-        unsafe { libc::localtime_r(&at, &mut tm) };
-        (at + tm.tm_gmtoff).div_euclid(86_400)
-    };
     match local_day(now) - local_day(last) {
         0 => en("Today").to_owned(),
         1 => en("Yesterday").to_owned(),
@@ -724,6 +742,7 @@ pub(super) fn missing_driver(settings: &settings::Settings, driver: &Driver) -> 
     Some(match driver.mesa(settings)? {
         pengvin_core::mesa::Driver::Radv => RADV_MISSING,
         pengvin_core::mesa::Driver::Nvk => en("Install Patched NVK in Graphics Components."),
+        pengvin_core::mesa::Driver::Anv => en("Install Patched ANV in Graphics Components."),
     })
 }
 
@@ -791,6 +810,9 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             Failure::Driver(_) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Nvk) => {
                 (settings::title("driver.vulkan"), en("Patched NVK not installed.").to_owned(), CheckAction::Setup)
             }
+            Failure::Driver(_) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Anv) => {
+                (settings::title("driver.vulkan"), en("Patched ANV not installed.").to_owned(), CheckAction::Setup)
+            }
             Failure::Driver(_) if loaded.driver.icd.as_deref() == Some(settings.paths.radv_icd().as_path()) => {
                 (settings::title("driver.vulkan"), en("Patched RADV not installed.").to_owned(), CheckAction::Setup)
             }
@@ -813,6 +835,9 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
         let (title, detail, action) = match note {
             Note::Graphics(Step::Mesa, _) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Nvk) => {
                 (settings::title("driver.vulkan"), en("Patched NVK rebuilds before launch."), CheckAction::Setup)
+            }
+            Note::Graphics(Step::Mesa, _) if loaded.driver.mesa(settings) == Some(pengvin_core::mesa::Driver::Anv) => {
+                (settings::title("driver.vulkan"), en("Patched ANV rebuilds before launch."), CheckAction::Setup)
             }
             Note::Graphics(Step::Mesa, _) => (settings::title("driver.vulkan"), en("Patched RADV rebuilds before launch."), CheckAction::Setup),
             Note::Graphics(Step::Dlss, _) if no_dlss.is_some() => continue,
@@ -933,7 +958,13 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             None => check(settings::title("game"), short(game), Mark::Ok, CheckAction::None),
         });
     }
-    if !problems.iter().any(|problem| matches!(problem, Failure::Driver(_)))
+    let driver_runs = !problems.iter().any(|problem| matches!(problem, Failure::Driver(_)));
+    // NVIDIA's kernel driver keeps a part of the CPU's window for every title page on the card, and the title stops
+    // when the window is full.
+    if driver_runs && loaded.nvk_rebar_off && !settings.driver.overrides_icd() {
+        let detail = en("The title may not start with this driver while Resizable BAR is off.");
+        checks.push(check(settings::title("driver.vulkan"), detail.to_owned(), Mark::Note, unpick));
+    } else if driver_runs
         && !loaded.plan.iter().flatten().any(|note| matches!(note, Note::Graphics(Step::Mesa, _)))
     {
         let picks = settings.driver.picks();
@@ -946,7 +977,10 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
             None => {
                 let (driver, mark) = match loaded.nvk_on_nvidia {
                     true => (en("Experiment: NVK on NVIDIA’s kernel driver. Slower than on Nouveau so far."), Mark::Note),
-                    false => driver(loaded.driver.family),
+                    false => match loaded.preview.and_then(still_to_go) {
+                        Some(left) => (left, Mark::Note),
+                        None => driver(loaded.driver.family),
+                    },
                 };
                 let action = if loaded.preview_driver() { CheckAction::NvidiaDriver } else { CheckAction::None };
                 check(settings::title("driver.vulkan"), driver.to_owned(), mark, action)
@@ -964,11 +998,12 @@ pub fn checks(snapshot: &Snapshot) -> Vec<CheckItem> {
     checks
 }
 
-/// The Vulkan driver row. NVIDIA is a preview, so it is a warning rather than a tick.
+/// The Vulkan driver row.
 fn driver(family: settings::Family) -> (&'static str, Mark) {
     match family {
         settings::Family::Radv => ("RADV", Mark::Ok),
-        settings::Family::Nvidia => (en("NVIDIA preview: expect crashes, broken graphics and low frame rates."), Mark::Note),
+        settings::Family::Nvidia => ("NVK", Mark::Ok),
+        settings::Family::Intel => (en("Intel preview: expect crashes, broken graphics and low frame rates."), Mark::Note),
     }
 }
 
@@ -1020,14 +1055,32 @@ pub fn checks_mark(checks: &[CheckItem], ready: bool) -> Mark {
     }
 }
 
+/// What an NVIDIA card still needs, in the words of Home's `PreviewNote`.
+fn still_to_go(stage: Stage) -> Option<&'static str> {
+    Some(match stage {
+        Stage::Nightly => en("Only on Nightly."),
+        Stage::Card => en("Needs a GTX 16, RTX 20, RTX 30, RTX 40 or RTX 50 card."),
+        Stage::Kernel => en("Needs Linux 7.2, 7.3 or 7.4."),
+        Stage::Firmware => en("Your card needs newer firmware."),
+        Stage::Setup => en("Not set up yet."),
+        Stage::Update => en("Needs a driver update."),
+        Stage::Switch => en("NVIDIA’s own driver is running."),
+        Stage::Keep => en("Keep this driver, or your PC restarts with NVIDIA’s."),
+        Stage::Picked | Stage::Ready => return None,
+    })
+}
+
 pub fn headline(snapshot: &Snapshot) -> &'static str {
     let Ok(loaded) = &snapshot.loaded else {
         return en("Configuration error");
     };
     match &loaded.plan {
         // Ready and Picked can start the title, as Home's Play says: only a stage still to go keeps it from playing.
-        Ok(_) if matches!(loaded.preview, Some(Stage::Ready | Stage::Picked)) => en("NVIDIA preview, expect problems"),
-        Ok(_) if loaded.preview.is_some() => en("NVIDIA preview, not ready to play"),
+        Ok(_) if !matches!(loaded.preview, None | Some(Stage::Ready | Stage::Picked)) => match loaded.preview {
+            Some(Stage::Firmware | Stage::Setup) => en("NVIDIA card not set up yet"),
+            Some(Stage::Switch) => en("NVIDIA’s own driver is running"),
+            _ => en("Not ready"),
+        },
         // The title runs far too slowly on a card short of resizable BAR or PCIe lanes, so neither is ready.
         Ok(_) => match &loaded.bus {
             Some(bus) if bus.rebar() == Some(false) => en("Resizable BAR off"),
@@ -1296,6 +1349,7 @@ fn installs(key: &str, settings: &settings::Settings, dlss: &pengvin_gpu::extern
             Upscaler::Dlss if missing(Step::Dlss) && dlss.native_only() => en("Installs before launch"),
             Upscaler::Dlss if missing(Step::Dlss) => en("Can download over 1 GB"),
             Upscaler::Xess if !settings.verified_xess() => en("Installs before launch"),
+            Upscaler::ApexNr if missing(Step::ApexNr) => en("From Apex Compute"),
             Upscaler::Fsr4 | Upscaler::Fsr3 if !fsr.join(DLL).is_file() => en("Installs before launch"),
             _ => "",
         },
@@ -1348,12 +1402,7 @@ pub fn section(entry: &Entry) -> ((usize, usize), &'static str) {
 /// Whether a row answers a search: every word of the query is in its title, its key or its help line, in any case.
 /// An empty query matches every row.
 pub fn matches(entry: &Entry, query: &str) -> bool {
-    // The page draws these under the entry's own row, so looking for one finds the row it sits with.
-    let under = match entry.key.as_str() {
-        "game" => "Add to Steam",
-        "title.affinity" => "CPU Priority",
-        _ => "",
-    };
+    let under = if entry.key == "game" { "Add to Steam" } else { "" };
     let text = format!("{}\n{}\n{}\n{under}", entry.title, entry.key, entry.help).to_lowercase();
     says(&text, query)
 }

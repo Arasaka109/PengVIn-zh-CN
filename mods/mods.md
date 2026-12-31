@@ -236,6 +236,7 @@ cc -shared -fPIC -O2 -Icrates/pengvin-mod/include my_mod.c -o libmy_mod.so
 - **Calls (`host.calls()`, ABI v1.9):** Calls to and from the player on the title's own call screen, with the mod's name and picture. Each needs the phone ready as an app does, and waits while the player has the phone out; `news` tells when it rings, is answered and how it ended. The line is silent: play what is said with `host.audio()`. `line` (ABI v1.10) tells whether the player is on any call, the title's and other mods' included, for a mod with sound of its own; `LINE_UNKNOWN` is no answer, not a no.
 - **Native textures (ABI v1.11)** — On a mod tick after graphics startup, `host.create_native_texture(width, height, rgba)` takes straight RGBA8 pixels and returns a key for a native UI widget on success. Also on a tick, use `host.update_native_texture(key, rgba)` to replace the pixels at the same dimensions or `host.release_native_texture(key)` to retire the key. A widget that already holds the picture can keep showing it until you assign another one.
 - **Pictures sent (`host.pictures_sent()`, ABI v1.12):** How many pictures went to the screen since launch, generated frames included. Read it twice and subtract, for a mod that measures.
+- **TV (`host.tv()`, ABI v1.13):** `add` puts a game after the title's own in its console's menu, with its artwork (`art`, `logo`) and a few words (`about`, `detail`), or, with `TV_CHANNEL`, a channel among those of every TV. `TV_CONTROLS` lets the player use a channel. A program draws with `show`, waits for the title's next frame with `wait`, gets the keyboard, mouse and pads while it plays, and scales its sound by `volume`; `on_state` tells it when to start, pause and stop. The player moves it between the TV and the whole display. `mods/tv-app` is an example of both.
 
 ### Thread-Safety & ABI Rules
 
@@ -247,6 +248,8 @@ cc -shared -fPIC -O2 -Icrates/pengvin-mod/include my_mod.c -o libmy_mod.so
 | `on_key`, `on_mouse`, `on_gamepad` | Input thread | Skipped while a hotkey rebind is being captured or another mod holds exclusive focus. |
 | Call callback (`on_news`) | Title script thread | Return at once; `calls.start` and `calls.end` are for any thread, also from inside it. |
 | Phone app callbacks (`on_chosen`, `on_opened`, `on_press`, `on_wheel`, `on_closed`) | Title script thread | Return at once; `phone.paint` can come later from any thread. |
+| TV `on_state` | Title script thread | Return at once; `tv.show` and `tv.wait` belong on a thread of the mod's own. |
+| TV `on_key`, `on_mouse`, `on_pad` | Input thread; the script thread for what was held as the program lost the controls | Return at once. |
 | `FileWatcher` (`on_open`, `before_read`, `after_read`, `on_close`) | Title I/O & DirectStorage threads | Can run concurrently across multiple threads. |
 | `files.overlay`, `files.remove` | Any thread | `files.overlay` lists the whole source folder on disk before it returns, so call it during `pengvin_mod_entry` or from a thread of the mod's own. |
 | `shutdown` | Shutdown thread | Stop worker threads and unregister watchers before returning. `HostApi` stays pinned until after `shutdown` returns. |

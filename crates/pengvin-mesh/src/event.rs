@@ -47,6 +47,16 @@ pub enum Action {
         grant: Id,
     },
     Study(Study),
+    Finding {
+        study: Id,
+        result: crate::guard::Finding,
+    },
+    Build {
+        study: Id,
+        source: Id,
+        platform: Id,
+        binary: Id,
+    },
     Approve {
         study: Id,
     },
@@ -132,6 +142,8 @@ impl Action {
             Self::Grant(_) => "grant",
             Self::Revoke { .. } => "revoke",
             Self::Study(_) => "study",
+            Self::Finding { .. } => "finding",
+            Self::Build { .. } => "build",
             Self::Approve { .. } => "approve",
             Self::Stop { .. } => "stop",
             Self::Schedule { .. } => "schedule",
@@ -147,7 +159,7 @@ impl Action {
     pub fn role(&self) -> Option<Role> {
         match self {
             Self::Study(_) | Self::Schedule { .. } | Self::Permit { .. } => Some(Role::Create),
-            Self::Approve { .. } => Some(Role::Execute),
+            Self::Approve { .. } | Self::Build { .. } | Self::Finding { .. } => Some(Role::Execute),
             _ => None,
         }
     }
@@ -192,6 +204,23 @@ impl Action {
                 if let Some(issue) = &study.issue {
                     text(issue, 128)?;
                 }
+                true
+            }
+            Self::Finding { study, result } => {
+                reference(study)?;
+                ensure!(result.valid(), "Invalid investigation result");
+                false
+            }
+            Self::Build {
+                study,
+                source,
+                platform,
+                binary,
+            } => {
+                reference(study)?;
+                reference(platform)?;
+                reference(binary)?;
+                ensure!(hex(source, 40), "Invalid source snapshot");
                 true
             }
             Self::Approve { study } | Self::Stop { study } => {

@@ -413,7 +413,7 @@ pub(crate) fn opus() -> OpusInstall {
     if contained { OpusInstall::Container(command) } else { OpusInstall::Host(command) }
 }
 
-pub(super) fn missing_for(lacking: &[&Need], distro: Option<Distro>) -> Option<MissingPackages> {
+pub(super) fn missing_for(needs: &[Need], lacking: &[&Need], distro: Option<Distro>) -> Option<MissingPackages> {
     if lacking.is_empty() {
         return None;
     }
@@ -426,9 +426,13 @@ pub(super) fn missing_for(lacking: &[&Need], distro: Option<Distro>) -> Option<M
         Some(Distro::Debian) => Some(format!("sudo apt install {}", apt_packages(lacking))),
         Some(Distro::Immutable | Distro::Nix) | None => None,
     };
+    let has = |nvk: &Need| needs.iter().any(|need| need.what == nvk.what);
     let note = match distro {
         Some(Distro::Immutable) => Some(IMMUTABLE_DISTROBOX_NOTE.to_owned()),
-        Some(Distro::Nix) if lacking.iter().any(|need| NVK_NEEDS.iter().any(|nvk| nvk.what == need.what)) => Some(NIX_NOTE.to_owned()),
+        // ANV's build has some of these needs, too, but not all of them.
+        Some(Distro::Nix) if NVK_NEEDS.iter().all(has) && lacking.iter().any(|need| NVK_NEEDS.iter().any(|nvk| nvk.what == need.what)) => {
+            Some(NIX_NOTE.to_owned())
+        }
         _ => None,
     };
     let names = what.join(", ");
@@ -486,7 +490,7 @@ fn check(needs: &[Need]) -> Result<PkgConfig, MissingPackages> {
             }
         }
     }
-    match missing_for(&lacking, distro()) {
+    match missing_for(needs, &lacking, distro()) {
         Some(missing) => Err(missing),
         None => Ok(config),
     }
@@ -513,7 +517,7 @@ pub(super) fn require_for_root(step: &str, needs: &[Need]) -> Result<(), Failure
     let text = std::fs::read_to_string(host().join("etc/os-release")).unwrap_or_default();
     // These come from the host, which may be another distribution with Nix on it.
     let distro = detect_distro(&text, false, true).or_else(|| by_nix().then_some(Distro::Nix));
-    let Some(mut missing) = missing_for(&lacking, distro) else {
+    let Some(mut missing) = missing_for(needs, &lacking, distro) else {
         return Ok(());
     };
     if host().join("run/ostree-booted").exists() {

@@ -56,7 +56,11 @@ struct ActionEntry {
     callback: Option<ActionFn>,
     user: usize,
     pad_gate: PadGate,
+    taken: Taken,
 }
+
+/// Whether what an action would be bound to already does something else where it works.
+pub(super) type Taken = fn(KeyChord, PadChord) -> bool;
 
 impl ActionEntry {
     fn trigger(&self, pending: &mut Vec<PendingAction>) -> bool {
@@ -153,6 +157,21 @@ impl ActionRegistry {
     /// # Safety
     /// All [`pengvin_mod::Utf8`] pointers inside `desc` must be readable for the duration of this call.
     pub(crate) unsafe fn register(&self, mod_id: &str, desc: &ActionDesc) -> ActionId {
+        // SAFETY: as the caller promises.
+        unsafe { self.enlist(mod_id, desc, None) }
+    }
+
+    /// As [`Self::register`], for PengVIn's own actions: also once registration is sealed, and never
+    /// bound to what is `taken`.
+    ///
+    /// # Safety
+    /// As [`Self::register`].
+    pub(super) unsafe fn register_builtin(&self, section: &str, desc: &ActionDesc, taken: Taken) -> ActionId {
+        // SAFETY: as the caller promises.
+        unsafe { self.enlist(section, desc, Some(taken)) }
+    }
+
+    unsafe fn enlist(&self, mod_id: &str, desc: &ActionDesc, builtin: Option<Taken>) -> ActionId {
         if mod_id.is_empty() || (desc.size as usize) < size_of::<ActionDesc>() {
             return 0;
         }
@@ -181,7 +200,7 @@ impl ActionRegistry {
         let default_pad = normalize_pad_chord(desc.default_pad);
 
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
-        if state.sealed {
+        if state.sealed && builtin.is_none() {
             return 0;
         }
         if state
@@ -199,13 +218,14 @@ impl ActionRegistry {
         };
         state.next_id = next;
 
+        let taken = builtin.unwrap_or(|_, _| false);
         let storage_key = action_storage_key(mod_id, action_id);
         let saved = state.saved_actions.get(&storage_key).cloned();
 
         let key = saved
             .as_ref()
             .and_then(|s| s.key.as_deref())
-            .and_then(|text| match Self::parse_key(text) {
+            .and_then(|text| match Self::parse_key(text).filter(|&key| !taken(key, PadChord::UNBOUND)) {
                 Some(chord) => Some(chord),
                 None => {
                     tracing::warn!(
@@ -221,7 +241,7 @@ impl ActionRegistry {
         let pad = saved
             .as_ref()
             .and_then(|s| s.pad.as_deref())
-            .and_then(|text| match Self::parse_pad(text) {
+            .and_then(|text| match Self::parse_pad(text).filter(|&pad| !taken(KeyChord::UNBOUND, pad)) {
                 Some(chord) => Some(chord),
                 None => {
                     tracing::warn!(
@@ -250,6 +270,7 @@ impl ActionRegistry {
             callback: desc.callback,
             user: desc.user,
             pad_gate: PadGate::Idle,
+            taken,
         });
 
         id
@@ -278,11 +299,20 @@ impl ActionRegistry {
         state.entries.iter().any(|e| e.info.id == action_id)
     }
 
+    /// False when the action is not there, or what it would be bound to is taken.
     pub(super) fn rebind(&self, action_id: ActionId, change: Rebind) -> bool {
         let mut state = self.state.lock().unwrap_or_else(|e| e.into_inner());
         let Some(entry) = state.entries.iter_mut().find(|e| e.info.id == action_id) else {
             return false;
         };
+        let taken = match change {
+            Rebind::Key(key) => (entry.taken)(key, PadChord::UNBOUND),
+            Rebind::Pad(pad) => (entry.taken)(KeyChord::UNBOUND, pad),
+            Rebind::ClearKey | Rebind::ClearPad => false,
+        };
+        if taken {
+            return false;
+        }
         let info = &mut entry.info;
         match change {
             Rebind::Key(key) => info.key = normalize_key_chord(key),

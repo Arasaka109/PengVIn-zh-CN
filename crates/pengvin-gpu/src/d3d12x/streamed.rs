@@ -361,6 +361,12 @@ pub(crate) fn at_handle(handle: u64) -> AtHandle {
     front().map_or(AtHandle::Dead, |f| f.at_handle(handle))
 }
 
+/// The texture behind `words`, a view of `handle` from level `first`. None once the view has changed.
+#[cfg(feature = "frame-work")]
+pub(crate) fn viewed_texture(handle: u64, words: &[u32; 8], first: u32) -> Option<Arc<HostTexture>> {
+    front()?.views.viewed(handle, words, first)
+}
+
 pub(crate) fn queued() -> bool {
     front().is_some_and(|f| f.queued())
 }

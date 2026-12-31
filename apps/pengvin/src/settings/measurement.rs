@@ -130,6 +130,10 @@ impl Settings {
         if let Some(step) = crate::setup::pending(&settings).first() {
             anyhow::bail!(step.missing(&settings));
         }
+        if settings.display.upscaler == Upscaler::Dlss {
+            crate::setup::dlss_for_older(&settings)
+                .map_err(|why| anyhow::anyhow!("DLSS cannot be prepared for older versions of PengVIn: {why}"))?;
+        }
         Ok(())
     }
 
@@ -229,7 +233,6 @@ impl Settings {
                     entry.key.as_str(),
                     "title.console"
                         | "title.affinity"
-                        | "title.docked_power"
                         | "title.fast_simulation"
                         | "run.precompile"
                         | "run.warm_objects"

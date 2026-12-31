@@ -146,7 +146,7 @@ pub fn import(text: &str, resolved: &Resolved) -> Result<Import, String> {
 pub fn default_share(key: &str) -> bool {
     match key {
         "display.fast_shaders" | "display.hud" | "display.hud_config" => false,
-        "title.console" | "title.affinity" | "title.docked_power" | "run.keep_free" | "run.compile_keep_free"
+        "title.console" | "title.affinity" | "run.keep_free" | "run.compile_keep_free"
         | "run.swap_max" | "run.performance_history" => true,
         _ => !key.starts_with("display.perf_hud") && matches!(key.split('.').next(), Some("display" | "graphics" | "driver" | "dev")),
     }
@@ -258,6 +258,7 @@ const SUMMARY_KEYS: &[&str] = &[
     "display.ray_traced_shadows",
     "display.ray_regeneration",
     "display.ray_reconstruction",
+    "display.apex_ray_reconstruction",
     "display.neural_rendering",
     "display.texture_detail",
     "display.hdr",
@@ -322,6 +323,7 @@ pub fn summarize_share(picked: &[(String, Value)], settings: &Settings, monitor_
         Upscaler::Fsr3 => format!("FSR 3.1 {}", quality_short(quality)),
         Upscaler::Dlss => format!("DLSS {}", quality_short(quality)),
         Upscaler::Xess => format!("XeSS {}", quality_short(quality)),
+        Upscaler::ApexNr => format!("Apex NR {}", quality_short(quality)),
         Upscaler::Off => "Native".to_owned(),
         Upscaler::Title => match render_scale {
             Some(scale) => format!("TAAU {}%", (scale * 100.0).round() as u32),
@@ -381,7 +383,9 @@ pub fn summarize_share(picked: &[(String, Value)], settings: &Settings, monitor_
     let ray_recon = match get("display.ray_reconstruction") {
         Some(v) => v.as_str().is_some_and(|s| s != "off"),
         None => settings.display.ray_reconstruction.active().is_some(),
-    };
+    } || get("display.apex_ray_reconstruction")
+        .and_then(Value::as_bool)
+        .unwrap_or(settings.display.apex_ray_reconstruction);
     if ray_recon {
         parts.push("Ray Recon".to_owned());
     }

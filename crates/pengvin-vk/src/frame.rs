@@ -647,7 +647,7 @@ impl QueuedPresent {
         sampler.queued -= 1;
         let present_id = sampler.begin();
         CURRENT_PRESENT_ATTEMPT_ID.store(present_id, Ordering::Relaxed);
-        Some(PresentAttempt { boundary, present_id, hold_ns })
+        Some(PresentAttempt { boundary, present_id, hold_ns, called_at_ns: None })
     }
 }
 
@@ -668,9 +668,15 @@ pub struct PresentAttempt {
     boundary: PresentBoundary,
     present_id: u64,
     hold_ns: u64,
+    called_at_ns: Option<u64>,
 }
 
 impl PresentAttempt {
+    /// The host's present call starts now.
+    pub(crate) fn calling(&mut self) {
+        self.called_at_ns = Some(monotonic_ns());
+    }
+
     pub(crate) fn id(&self) -> u64 {
         self.present_id
     }
@@ -684,8 +690,9 @@ impl PresentAttempt {
         result: VkResult,
         composition: CompositionTiming,
         common_clock: bool,
-        hud: PresentMetrics,
+        mut hud: PresentMetrics,
     ) {
+        hud.called_at_ns = self.called_at_ns;
         self.finish(
             Some(wsi_outcome(result)),
             composition,
@@ -796,6 +803,8 @@ pub(crate) struct PresentMetrics {
     pub sim_to_present_ns: Option<u64>,
     pub cpu_ns: Option<u64>,
     pub no_plane: bool,
+    /// `monotonic_ns` at the entry of the host's present call.
+    pub called_at_ns: Option<u64>,
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -1344,6 +1353,7 @@ impl<NextSequence: FnMut() -> u64> PresentSampler<NextSequence> {
                 sim_to_present_ns: hud.sim_to_present_ns,
                 hud_cpu_present_ns: hud.cpu_ns,
                 hud_gpu_compose_ns: hud.no_plane.then_some(0),
+                host_present_call_ns: hud.called_at_ns.map(|at| at.saturating_sub(self.origin_ns)),
                 ..PresentTiming::default()
             },
         };

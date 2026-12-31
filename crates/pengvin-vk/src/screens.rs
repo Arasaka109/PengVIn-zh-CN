@@ -186,6 +186,7 @@ struct Watcher {
     /// By screen; 0 is every screen of the size, painted before a screen's own.
     paints: BTreeMap<u64, Arc<Paint>>,
     last_read: HashMap<u64, Instant>,
+    drawn: Option<Instant>,
 }
 
 static WATCHERS: Mutex<Vec<Watcher>> = Mutex::new(Vec::new());
@@ -250,6 +251,7 @@ pub fn watch(wanted: Wanted, watch: Arc<dyn ScreenWatch>) -> u64 {
         live: Arc::new((AtomicBool::new(true), RwLock::new(()))),
         paints: BTreeMap::new(),
         last_read: HashMap::new(),
+        drawn: None,
     });
     ANY.store(true, Ordering::Release);
     handle
@@ -285,6 +287,11 @@ pub fn unwatch(handle: u64) -> bool {
         drop(removed.live.1.write().unwrap_or_else(|e| e.into_inner()));
     }
     true
+}
+
+/// When the title last finished drawing a screen of `handle`'s size.
+pub fn last_drawn(handle: u64) -> Option<Instant> {
+    watchers().iter().find(|w| w.handle == handle)?.drawn
 }
 
 /// Whether `handle` may paint `rect` laid as `style`: it is a watcher whose size holds the region,
@@ -348,6 +355,7 @@ pub fn finished(width: u32, height: u32, screen: u64, now: Instant) -> Work {
         if w.wanted.width != width || w.wanted.height != height {
             continue;
         }
+        w.drawn = Some(now);
         if let Some(rect) = w.wanted.read {
             let forget = w.wanted.every + FORGET_AFTER;
             w.last_read

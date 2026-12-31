@@ -249,6 +249,9 @@ pub(super) struct Measurement {
     machine: iroh::PublicKey,
     proof: iroh::Signature,
     pub(super) record: Record,
+    // Older readers reject extra fields inside Execution but ignore extra envelope fields.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub(super) shader_lists: Option<serde_json::Value>,
 }
 
 impl Measurement {
@@ -264,11 +267,20 @@ impl Measurement {
         Ok(self.machine.to_string())
     }
 
-    fn body(db: &Store, study: &str, record: &Record) -> Result<serde_json::Value> {
+    fn body(
+        db: &Store,
+        study: &str,
+        record: &Record,
+        shaders: Option<model::ShaderLists>,
+    ) -> Result<serde_json::Value> {
         let machine = db.home.alias("research-participant")?;
         let author = db.home.alias(study)?.public();
         let proof = machine.sign(Self::binding(&record.lease.id, author).as_bytes());
-        Ok(serde_json::json!({"machine": machine.public(), "proof": proof,"record": record}))
+        let mut body = serde_json::json!({"machine": machine.public(), "proof": proof,"record": record});
+        if let Some(lists) = shaders {
+            body["shader_lists"] = serde_json::to_value(lists)?;
+        }
+        Ok(body)
     }
 }
 
@@ -279,16 +291,12 @@ fn activity(
     progress: Option<model::Progress>,
     compatible: Vec<i64>,
 ) -> Result<()> {
-    if db.permissions()?.recipients(Role::Evidence).is_empty() {
+    let period = if id.is_some() { 15 } else { 45 };
+    let token = format!("participant:{}:{}", id.unwrap_or(0), now() / period);
+    if db.sent(&token)?.is_some() || db.permissions()?.recipients(Role::Evidence).is_empty() {
         return Ok(());
     }
     let machine = db.home.alias("research-participant")?.public();
-    if db
-        .sent(&format!("participant:{}:{}", id.unwrap_or(0), now() / 45))?
-        .is_some()
-    {
-        return Ok(());
-    }
     let mut capabilities = caps.clone();
     capabilities.schedule.clear();
     capabilities.until = None;
@@ -302,9 +310,8 @@ fn activity(
         online: true,
     };
     let body = serde_json::to_value(item)?;
-    let key = format!("{}:{}", id.unwrap_or(0), now() / 45);
     db.submit(
-        &format!("participant:{key}"),
+        &token,
         Receipt {
             role: Role::Evidence,
             thread: "research-participant".into(),
@@ -393,7 +400,18 @@ impl Client {
     }
     pub async fn ask(&self, msg: Request) -> Result<Response> {
         let client = self.clone();
-        tokio::task::spawn_blocking(move || client.dispatch(msg)).await?
+        tokio::task::spawn_blocking(move || {
+            let prioritize = matches!(&msg,Request::List(caps) if caps.until.is_some());
+            let mut reply = client.dispatch(msg)?;
+            if prioritize
+                && let Response::Available(offers) = &mut reply
+                && offers.len() > 1
+            {
+                crate::lab::prioritize(&client.home.open()?, offers)?;
+            }
+            Ok(reply)
+        })
+        .await?
     }
 
     fn dispatch(&self, msg: Request) -> Result<Response> {
@@ -409,10 +427,17 @@ impl Client {
                     .take(128)
                     .filter_map(|id| Package::read(&db, id).ok().map(|p| p.listing()))
                     .collect();
-                Response::Catalog {
-                    listings,
-                    more: ids.len() > offset as usize + 128,
+                let mut findings=Vec::new();
+                if offset==0 {
+                    let acl=db.permissions()?;
+                    for (_,event) in db.list("finding")?.into_iter().rev(){
+                        if findings.len()==128 {break;}
+                        if let Action::Finding{study,result}=&event.action && acl.trusted(&event) && db.get(study).is_ok_and(|owner|owner.author==event.author && acl.trusted(&owner) && matches!(owner.action,Action::Study(_))) {
+                            findings.push((number(study),result.clone()));
+                        }
+                    }
                 }
+                Response::page(listings, ids.len() > offset as usize + 128, findings)
             }
             Request::List(caps) => {
                 caps.validate()?;
@@ -425,13 +450,15 @@ impl Client {
                         offers.push(o)
                     }
                 }
-                activity(
-                    &db,
-                    &caps,
-                    None,
-                    None,
-                    offers.iter().map(|o| o.id).collect(),
-                )?;
+                if caps.until.is_some() {
+                    activity(
+                        &db,
+                        &caps,
+                        None,
+                        None,
+                        offers.iter().map(|o| o.id).collect(),
+                    )?;
+                }
                 Response::Available(offers)
             }
             Request::Reserve {
@@ -476,12 +503,12 @@ impl Client {
                 if !db.granted(study, &lease[64..])? {
                     return Ok(Response::Expired);
                 }
-                if let Some((at, caps)) = self.held.lock().unwrap().get_mut(&lease)
-                    && now() >= *at + 45
-                {
-                    db.renew(study, &lease[64..])?;
+                if let Some((at, caps)) = self.held.lock().unwrap().get_mut(&lease) {
+                    if now() >= *at + 45 {
+                        db.renew(study, &lease[64..])?;
+                        *at = now();
+                    }
                     let _ = activity(&db, caps, Some(number(study)), Some(progress), Vec::new());
-                    *at = now();
                 }
                 Response::Accepted
             }
@@ -521,17 +548,26 @@ impl Client {
             if let Some(log) = &mut record.execution.build_log {
                 *log = log.shared();
             }
+            let shaders = record.execution.shaders.take()
+                .filter(|_| record.execution.outcome == Outcome::Completed);
             let run = &record.execution;
             run.validate(exp)?;
             let summary = serde_json::json!({
                 "attempt": digest(record.lease.id.as_bytes()),
                 "outcome": run.outcome,
+                "incident": run.incident(),
+                "crash_variant": run.crash_variant(),
+                "image_match": record.image_match(),
+                "output_mismatch": run.output_mismatch(exp),
+                "driver": record.hardware.driver,
+                "vram_gib": record.hardware.vram.div_ceil(1 << 30),
                 "metrics": run.metrics(exp,Passes::Study),
                 "architecture": record.hardware.architecture,
                 "vendor": record.hardware.vendor,
                 "revision": exp.revision(),
                 "quality_issue": run.quality_issue(exp),
                 "measured_ms": run.measured_ms(),
+                "active_seconds": record.active_seconds,
                 "mode": exp.settings.mode(),
                 "scenario": exp.settings.scenario,
                 "cache": exp.settings.cache,
@@ -553,7 +589,7 @@ impl Client {
                     role: Role::Evidence,
                     kind: "measurement".into(),
                     thread: id.clone(),
-                    body: Measurement::body(&db, &id, &record)?,
+                    body: Measurement::body(&db, &id, &record, shaders)?,
                     reply_to: None,
                 };
                 Some(db.submit(&format!("evidence:{key}"), details, false)?)

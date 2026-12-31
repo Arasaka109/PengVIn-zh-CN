@@ -1291,32 +1291,145 @@ unsafe extern "win64" fn hk_ui_prompt_submit(mgr: usize, is_new: u8, desc: usize
     }
 }
 
+/// Visible rows above Exit Game in the stock + PengVIn pause sidebar
+/// (`Map`, `Game`, `Help`, `Photo Studio`, `Settings`, `PengVIn`; `Store` is hidden).
+const STOCK_ROWS_ABOVE_EXIT: f32 = 6.0;
+
+fn read_node_layout_y(node: usize) -> Option<f32> {
+    if !in_title(node) {
+        return None;
+    }
+    let y = f32::from_bits(read32(node + 0x124)?);
+    y.is_finite().then_some(y)
+}
+
+#[derive(Default)]
+struct GridRowLayout {
+    first_y: Option<f32>,
+    stride: Option<f32>,
+    has_row_below_exit: bool,
+}
+
+/// Inspects the live sibling list-item rows of `exit_node`'s parent `fwuiGrid`.
+///
+/// Reading the live grid avoids stale cached row pointers if a mod prepends rows before `Map`,
+/// inserts between `Settings` and `PengVIn`, or appends rows after `Exit Game`.
+fn inspect_grid_rows(
+    grid: usize,
+    exit_node: usize,
+    exit_y: Option<f32>,
+    cur_y: f32,
+    eff_item_h: f32,
+) -> GridRowLayout {
+    let mut out = GridRowLayout::default();
+    if !in_title(grid) {
+        return out;
+    }
+    let nch = read32(grid + 0x16c).unwrap_or(0) as usize;
+    let ch_arr = read64(grid + 0x170).unwrap_or(0);
+    if nch == 0 || nch > 64 || !in_title(ch_arr) {
+        return out;
+    }
+    let store_node = STORE_ITEM_NODE.load(Ordering::Acquire);
+    let store_hidden = STORE_HIDDEN.load(Ordering::Relaxed);
+    let valid_exit_y = exit_y.filter(|&ey| ey.is_finite() && !(ey == 0.0 && cur_y > 1.0));
+    let mut ys = [0.0f32; 64];
+    let mut len = 0usize;
+    for i in 0..nch {
+        let Some(ch) = read64(ch_arr + i * 8).filter(|&p| in_title(p)) else { continue };
+        if store_hidden && ch == store_node {
+            continue;
+        }
+        if read64(ch).and_then(rva_if_image) != Some(VT_FWUI_LIST_ITEM_RVA) {
+            continue;
+        }
+        let Some(y) = read_node_layout_y(ch) else { continue };
+        if y == 0.0 && cur_y > 1.0 {
+            continue;
+        }
+        if let Some(ey) = valid_exit_y
+            && ch != exit_node
+            && y > ey + eff_item_h * 0.25
+        {
+            out.has_row_below_exit = true;
+        }
+        ys[len] = y;
+        len += 1;
+    }
+    if len == 0 {
+        return out;
+    }
+    let slice = &mut ys[..len];
+    slice.sort_by(f32::total_cmp);
+    out.first_y = Some(slice[0]);
+    let min_stride = eff_item_h * 0.5;
+    let max_stride = eff_item_h * 1.75;
+    for pair in slice.windows(2) {
+        let d = pair[1] - pair[0];
+        if d.is_finite() && d >= min_stride && d <= max_stride {
+            out.stride = Some(out.stride.map_or(d, |prev| prev.min(d)));
+        }
+    }
+    out
+}
+
+/// Computes the parent display-object Y returned by `0x140593e40` for the injected `Exit Game` row.
+///
+/// The caller (`0x140593c00`) places each display object at `(node_pos - parent_pos) / parent_scale`,
+/// where `node_pos.y` (`node + 0x124`) increases downward by one row stride per visible row.
+/// Lowering `parent_pos.y` below `cur_y` therefore shifts `Exit Game` downward by `cur_y - target_y`
+/// on top of its natural `exit_y`. Returning a fixed `-0.45 * item_h` shifted `Exit Game` by a
+/// constant `+489.6` regardless of how many mod rows sat above it, pushing it off-screen once mods
+/// added 3+ pause entries.
+///
+/// Pin `Exit Game` to the same bottom position it occupies with no mod rows, shrinking the extra
+/// downward shift as mod rows fill the gap and clamping to `[0, base_shift]` so it never overlaps
+/// rows above it or gets pushed past the bottom once the list reaches the pin. If a visible row
+/// sits below `Exit Game`, suppress the extra shift so `Exit Game` cannot overlap it.
+fn exit_layout_parent_y(
+    cur_y: f32,
+    eff_item_h: f32,
+    exit_y: Option<f32>,
+    rows: &GridRowLayout,
+) -> f32 {
+    if !cur_y.is_finite() || rows.has_row_below_exit {
+        return cur_y;
+    }
+    let base_target = (-eff_item_h * 0.45).min(cur_y);
+    let base_shift = (cur_y - base_target).max(0.0);
+    let stride = rows
+        .stride
+        .filter(|&s| s.is_finite() && s >= eff_item_h * 0.5 && s <= eff_item_h * 1.75)
+        .unwrap_or(eff_item_h);
+    let valid_exit_y = exit_y.filter(|&ey| ey.is_finite() && !(ey == 0.0 && cur_y > 1.0));
+    let origin_y = rows
+        .first_y
+        .filter(|&fy| fy.is_finite() && !(fy == 0.0 && cur_y > 1.0))
+        .unwrap_or(cur_y);
+    let stock_exit_y = origin_y + STOCK_ROWS_ABOVE_EXIT * stride;
+    let shift = match valid_exit_y {
+        Some(ey) => (base_shift - (ey - stock_exit_y)).clamp(0.0, base_shift),
+        None => base_shift,
+    };
+    cur_y - shift
+}
+
 unsafe extern "win64" fn hk_get_layout_pos(node: usize, out_pos: *mut [f32; 2]) {
     let orig: extern "win64" fn(usize, *mut [f32; 2]) =
         unsafe { std::mem::transmute(ORIG_GET_LAYOUT_POS.load(Ordering::Acquire)) };
     orig(node, out_pos);
     if node != 0 && !out_pos.is_null() && node == EXIT_ITEM_NODE.load(Ordering::Acquire) {
-        let page = PAUSE_PAGE_NODE.load(Ordering::Acquire);
         let item_h = f32::from_bits(read32(node + 0x11c).unwrap_or(0));
+        let eff_item_h = if item_h.is_finite() && item_h > 10.0 { item_h } else { 128.0 };
         let cur_y = unsafe { (*out_pos)[1] };
-        let mut parent_abs_y = 0.0f32;
-        let mut cur = read64(node + 0x70).unwrap_or(0);
-        for _ in 0..8 {
-            if cur < 0x10000 || cur == page {
-                break;
-            }
-            let mut ppos = [0.0f32; 2];
-            orig(cur, &mut ppos);
-            parent_abs_y += ppos[1];
-            cur = read64(cur + 0x70).unwrap_or(0);
-        }
-        // `GetLayoutPos` is Y-up in `fwuiGrid` (`y=0` is the bottom, `cur_y` decreases); `-0.45 * item_h` puts "Exit Game"
-        // at the bottom and `.min(cur_y)` keeps it below the other items.
-        let eff_item_h = if item_h > 10.0 { item_h } else { 128.0 };
-        let target_y = (-eff_item_h * 0.45).min(cur_y);
+        let exit_y = read_node_layout_y(node);
+        let grid = read64(node + 0x70).unwrap_or(0);
+        let rows = inspect_grid_rows(grid, node, exit_y, cur_y, eff_item_h);
+        let target_y = exit_layout_parent_y(cur_y, eff_item_h, exit_y, &rows);
         if !LOGGED_EXIT_LAYOUT.swap(true, Ordering::Relaxed) {
             super::log(&format!(
-                "menu: exit_layout parent_abs_y={parent_abs_y:.1} item_h={eff_item_h:.1} cur_y={cur_y:.1} -> target_y={target_y:.1}"
+                "menu: exit_layout item_h={eff_item_h:.1} cur_y={cur_y:.1} first_y={:?} stride={:?} exit_y={exit_y:?} below={} -> target_y={target_y:.1}",
+                rows.first_y, rows.stride, rows.has_row_below_exit
             ));
         }
         unsafe {

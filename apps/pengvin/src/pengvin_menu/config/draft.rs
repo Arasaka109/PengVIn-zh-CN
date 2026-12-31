@@ -235,6 +235,7 @@ rows! {
     SID_NEURAL_HISTORY_F16 = 85: neural_history_f16, set_neural_history_f16, bool, [NEURAL_HISTORY_F16] s => s.display.neural_history_f16;
     SID_FSR4_MODEL = 65: fsr4_model, set_fsr4_model, i32, [FSR4_MODEL] s => s.display.fsr4_model.row();
     SID_DLSS_PRESET = 12: dlss_preset, set_dlss_preset, i32, [DLSS_PRESET, RECONSTRUCTION] s => super::model_index(s.display.dlss_preset, s.display.ray_reconstruction);
+    SID_APEX_RR = 100: apex_rr, set_apex_rr, bool, [APEX_RR] s => s.display.apex_ray_reconstruction;
     SID_SHARPNESS = 13: fsr_sharpness, set_fsr_sharpness, f32, [FSR_SHARPNESS] s => s.display.fsr_sharpness.get();
     SID_FG_BACKEND = 20: frame_gen_backend, set_frame_gen_backend, i32, [FRAME_GENERATION] s => supported_generation(s.display.frame_generation as i32);
     SID_FG_MODE = 19: frame_gen_mode, set_frame_gen_mode, i32, [MULTIPLIER] s => s.display.frame_generation_frames.get() as i32 - 2;
@@ -269,6 +270,7 @@ rows! {
     SID_CONTROLLER_SPEAKER = 66: controller_speaker, set_controller_speaker, bool, [CONTROLLER_SPEAKER] s => s.audio.controller_speaker;
     SID_MIX_RUMBLE = 40: mix_rumble, set_mix_rumble(pad), bool, [MIX_RUMBLE] s => s.audio.mix_rumble;
     SID_HAPTICS_GAIN_DB = 37: haptics_gain_db, set_haptics_gain_db(pad), f32, [HAPTICS_GAIN_DB] s => s.audio.haptics_gain_db.get();
+    SID_POPULATION = 15: population, set_population, f32, [POPULATION] s => s.title.population.get();
     SID_HAPTICS_STRENGTH = 76: haptics_strength, set_haptics_strength(pad), f32, [HAPTICS_STRENGTH] s => s.input.haptics_strength.get();
     SID_CONTROLLER_HAPTICS = 42: controller_haptics, set_controller_haptics(pad), bool, [CONTROLLER_HAPTICS] s => s.audio.controller_haptics;
     SID_VERBOSE = 46: verbose_logging, set_verbose_logging, bool, [MENU_VERBOSE] s => s.dev.menu_verbose;
@@ -574,7 +576,7 @@ pub fn finish() {
     let Some(draft) = DRAFT.lock().unwrap_or_else(|e| e.into_inner()).take() else {
         return;
     };
-    let upscaler = (super::upscaler_backend(), super::upscaler_quality(), super::dlss_selection());
+    let upscaler = (super::upscaler_backend(), super::upscaler_quality(), super::dlss_selection(), super::apex_rr());
     let generation = (super::frame_gen_backend(), super::frame_gen_mode());
     let pacing = (super::frame_rate_interval(), super::vsync_enabled());
     let rays = (super::ray_tracing(), [0, 1, 2].map(super::ray_traced));
@@ -583,7 +585,7 @@ pub fn finish() {
     if rays != (super::ray_tracing(), [0, 1, 2].map(super::ray_traced)) {
         super::apply_ray_tracing();
     }
-    if upscaler != (super::upscaler_backend(), super::upscaler_quality(), super::dlss_selection()) {
+    if upscaler != (super::upscaler_backend(), super::upscaler_quality(), super::dlss_selection(), super::apex_rr()) {
         ultrawide::ask_upscaler();
     }
     if generation != (super::frame_gen_backend(), super::frame_gen_mode()) {

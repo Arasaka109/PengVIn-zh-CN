@@ -35,10 +35,8 @@ without them are left out of the list. If there are still too few, or RM refuses
 monitors together, DSC is left out of the modes that are being set, and it's checked
 again. That has only run with made-up monitors. DSC and underscan don't go together.
 
-No pixel clocks above 2147 MHz, so no 4K240 with the usual timings: these need two more
-registers (HEAD_SET_PIXEL_CLOCK_FREQUENCY_HI and _HI_MAX), which plain Linux only sets
-from 7.4 on. No 4K480 or 8K165 either,
-they need DisplayPort 2.1 speeds. Firmware 570.144 only.
+Pixel clocks above 2147 MHz, such as 4K240's, need nouveau-dp-rtx50-240.patch. No 4K480 or
+8K165, they need DisplayPort 2.1 speeds. Firmware 570.144 only.
 Tested on an RTX 5070 Ti (Linux 7.3, GNOME): 4K120 with one tile, 4K144, 4K160 and 4K165
 with two, HDR10 at 4K120 and 4K144, and going back and forth between one tile and two.
 The monitor reports a good link and no DSC or FEC errors. Also ran with DSC on an RTX

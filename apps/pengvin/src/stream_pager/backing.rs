@@ -1955,6 +1955,9 @@ impl StreamPagerOwner<ProviderBacking> {
             }
             return Err(Refusal::Registration);
         }
+        if cpu != card {
+            gpu_only::set_cpu_view(card, cpu.start);
+        }
         assets::open(cpu);
         Ok(owner)
     }

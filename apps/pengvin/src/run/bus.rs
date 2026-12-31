@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 
 use pengvin_gpu::um::CARD_REACH_MIN;
 
-use super::driver::{AMD, Gpu, candidates};
+use super::driver::{AMD, Gpu, INTEL, before_arc, candidates};
 
 #[derive(Debug, Clone, PartialEq)]
 pub struct Bus {
@@ -121,19 +121,16 @@ impl Link {
     }
 }
 
-/// The card's directory under `/sys/devices`, or its own path when that cannot be resolved.
-fn device(gpu: &Gpu) -> PathBuf {
-    std::fs::canonicalize(&gpu.sysfs).unwrap_or_else(|_| gpu.sysfs.clone())
-}
-
 impl Bus {
     /// The card the title will run on: of the cards on a PCIe link, the one with the most memory. A discrete card
     /// with resizable BAR off still wins over integrated graphics, by the memory it lists rather than the window it has.
-    /// A card without a kernel driver the title can use only counts if there is no other.
+    /// A card without a kernel driver the title can use only counts if there is no other, and an Intel card only
+    /// without an AMD or NVIDIA card.
     pub fn of(gpus: &[Gpu]) -> Option<Self> {
-        candidates(gpus, |_| true)
+        let before_arc = before_arc(gpus);
+        candidates(gpus, |gpu| !(before_arc && gpu.vendor == INTEL))
             .into_iter()
-            .filter_map(|gpu| Self::read(&device(gpu), gpu.vendor))
+            .filter_map(Self::read)
             .max_by_key(|bus| bus.memory.unwrap_or(bus.window))
     }
 
@@ -141,13 +138,14 @@ impl Bus {
     pub fn chosen(gpus: &[Gpu], card: Option<(u32, u32)>) -> Option<Self> {
         let named = card.and_then(|(vendor, device)| gpus.iter().find(|gpu| gpu.vendor == vendor && gpu.device_id() == Some(device)));
         match named {
-            Some(gpu) => Self::read(&device(gpu), gpu.vendor),
+            Some(gpu) => Self::read(gpu),
             None => Self::of(gpus),
         }
     }
 
-    /// `device` is the card's directory under `/sys/devices`, so its parents are the bridges to the CPU.
-    pub fn read(device: &Path, vendor: u32) -> Option<Self> {
+    pub fn read(gpu: &Gpu) -> Option<Self> {
+        let device = &std::fs::canonicalize(&gpu.sysfs).unwrap_or_else(|_| gpu.sysfs.clone());
+        let vendor = gpu.vendor;
         // A card with no link of its own (graphics inside the processor) has nothing to read here.
         number::<u32>(&device.join("current_link_width"))?;
         let ends = pengvin_core::gpu::pcie_ends(device);

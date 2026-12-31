@@ -2,7 +2,7 @@
 //! button starts. The run itself is the checkout's own `pengvin benchmark`, on the window's profile.
 
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::{Component, Path, PathBuf};
 use std::time::SystemTime;
 
 use pengvin_core::paths;
@@ -11,6 +11,7 @@ use pengvin_gui::locale::en;
 use serde::Deserialize;
 
 use super::{details, said};
+use crate::run::benchmark_mod::{self, Kept};
 
 /// A shareable benchmark export in the data folder, named by its run ID.
 pub(super) struct Export {
@@ -256,7 +257,7 @@ pub(super) fn when(modified: SystemTime) -> String {
 /// (fps, when).
 pub(super) fn summary(rows: &[Row]) -> Option<((f64, Option<f64>, &str, String), (f64, &str))> {
     let latest = rows.iter().find(|row| !row.instrumented && !row.stopped && row.fps.is_some())?;
-    let same = |row: &&Row| !row.instrumented && !row.stopped && row.output == latest.output && row.preset == latest.preset && row.generated == latest.generated && row.limit == latest.limit;
+    let same = |row: &&Row| !row.instrumented && !row.stopped && row.route == latest.route && row.output == latest.output && row.preset == latest.preset && row.generated == latest.generated && row.limit == latest.limit;
     let best = rows.iter().filter(same).filter_map(|row| Some((row.fps?, row.when.as_str()))).max_by(|a, b| a.0.total_cmp(&b.0))?;
     let preset = latest.setup();
     let setup = [latest.output.as_str(), preset.as_str()].into_iter().filter(|part| !part.is_empty()).collect::<Vec<_>>().join(" · ");
@@ -284,6 +285,10 @@ pub(super) struct Row {
     pub problem: String,
     pub instrumented: bool,
     pub replay: bool,
+    /// What a mod's benchmark ran; empty for PengVIn's own, which has one route.
+    pub route: String,
+    /// The page a mod wrote for the run.
+    pub report: Option<PathBuf>,
     /// The route stopped before its end: its figures cover only part of it, so it is compared with nothing.
     pub stopped: bool,
 }
@@ -451,6 +456,63 @@ pub(super) fn history(dir: &Path) -> Vec<Row> {
             row.problem = en("Unreadable report").into();
         }
         rows.push(row);
+    }
+    rows.reverse();
+    rows
+}
+
+/// The runs of the mod `id`'s benchmark, newest first. `data` is the mod's own folder: a run whose page
+/// is gone from there was deleted by the player.
+pub(super) fn mod_history(id: &str, data: &Path) -> Vec<Row> {
+    let mut files: Vec<(SystemTime, PathBuf)> = std::fs::read_dir(benchmark_mod::folder(id))
+        .into_iter()
+        .flatten()
+        .flatten()
+        .filter(|entry| entry.path().extension().is_some_and(|kind| kind == "json"))
+        .filter_map(|entry| Some((entry.metadata().ok()?.modified().ok()?, entry.path())))
+        .collect();
+    files.sort();
+    let mut previous = std::collections::HashMap::new();
+    let mut rows = Vec::new();
+    for (modified, file) in files {
+        let Some(kept) = std::fs::read(&file).ok().and_then(|bytes| serde_json::from_slice::<Kept>(&bytes).ok()) else {
+            rows.push(Row { when: when(modified), problem: en("Unreadable report").into(), ..Row::default() });
+            continue;
+        };
+        let settings = kept.settings.to_string();
+        let (output, preset, generated) = kept.display.map_or_else(Default::default, |display| {
+            let [w, h] = display.output;
+            (format!("{w} × {h}"), display.upscaler, display.frame_generation)
+        });
+        for score in kept.results {
+            let report = score.report.filter(|page| Path::new(page).components().all(|part| matches!(part, Component::Normal(_))));
+            let report = report.map(|page| data.join(page));
+            if report.as_ref().is_some_and(|page| !page.is_file()) {
+                continue;
+            }
+            let mut row = Row {
+                name: score.name.clone(),
+                route: score.name,
+                when: when(modified),
+                output: output.clone(),
+                preset: preset.clone(),
+                generated,
+                fps: score.average_fps,
+                low: score.low_1_percent_fps,
+                report,
+                stopped: !score.valid,
+                problem: if score.valid { String::new() } else { en("Not valid").into() },
+                ..Row::default()
+            };
+            if score.valid
+                && let Some(fps) = row.fps
+                && let Some((base, when)) = previous.insert((row.route.clone(), settings.clone()), (fps, row.when.clone()))
+            {
+                row.delta = Some((fps / base - 1.0) * 100.0);
+                row.baseline = format!("{when}: {base:.1} FPS");
+            }
+            rows.push(row);
+        }
     }
     rows.reverse();
     rows

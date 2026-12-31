@@ -29,6 +29,7 @@ const BESIDE_STATE: &str = "precompile-beside.state";
 const POISONED: &str = "precompile-poisoned.txt";
 /// The stamp of the last pass that died joining the ray hits: no pass with that stamp joins them again.
 const UNJOINED: &str = "precompile-unjoined.txt";
+const PREPARED_FOR: &str = "prepared-for.txt";
 pub(super) const COMPLETE: &str = "all";
 
 pub struct Left {
@@ -48,7 +49,7 @@ pub struct Inputs {
 
 /// The file jobs ([`file_jobs`]) and the pass jobs ([`pair_jobs`]) a full pass plans, as its
 /// stamp names them. A change to what either plans changes its name here.
-const JOB_KINDS: &[u8] = b"\0jobs: files v2, drawn masked and dual-source\0jobs: effect passes v1\0jobs: mip biases v1";
+const JOB_KINDS: &[u8] = b"\0jobs: files v3, drawn masked and dual-source\0jobs: effect passes v1\0jobs: mip biases v1";
 
 pub fn native_shader_hash(automatic: bool) -> Option<blake3::Hash> {
     super::native::hash(automatic)
@@ -934,6 +935,39 @@ fn open_guard(
         }),
         p.poisoned,
     ))
+}
+
+/// What the title's shaders are translated for here.
+fn target_text() -> String {
+    format!("{} {:?}", pengvin_shader::SOURCE_HASH, super::backend::shader_target())
+}
+
+/// The targets this translator has prepared for, the latest last. Going back to earlier settings prepares nothing anew,
+/// so those before it stay.
+fn prepared_targets() -> Vec<String> {
+    let kept = std::fs::read_to_string(super::object_store::shaders_dir().join(PREPARED_FOR)).unwrap_or_default();
+    kept.lines().filter(|line| line.starts_with(pengvin_shader::SOURCE_HASH)).map(str::to_owned).collect()
+}
+
+fn keep_target() {
+    let own = target_text();
+    let mut targets = prepared_targets();
+    targets.retain(|target| *target != own);
+    targets.push(own);
+    if let Err(why) = first_use::replace(&super::object_store::shaders_dir(), PREPARED_FOR, targets.join("\n").as_bytes()) {
+        tracing::warn!(%why, "what the shaders are prepared for was not kept");
+    }
+}
+
+/// Says once what differs when nothing was prepared for the title's own target: it finds none of the prepared shaders then.
+pub(crate) fn tell_other_target() {
+    static TOLD: std::sync::Once = std::sync::Once::new();
+    TOLD.call_once(|| {
+        let (prepared, title) = (prepared_targets(), target_text());
+        let Some(latest) = prepared.last().filter(|_| !prepared.contains(&title)) else { return };
+        let differs: Vec<_> = latest.split(", ").zip(title.split(", ")).filter(|(a, b)| a != b).collect();
+        tracing::warn!(prepared_and_title = ?differs, "the shaders were prepared for another target than the title's: they are built again as it asks for them");
+    });
 }
 
 fn keep_text(name: &str, text: String) {
@@ -2809,14 +2843,30 @@ pub fn outside_programs(game: &Path, journal: &Path) -> Result<OutsidePrograms, 
     Ok(out)
 }
 
-pub use super::first_use::MergeCount;
+pub use super::first_use::{MergeCount, Unshipped};
 
 pub fn first_use_merge(game: &Path, out: &Path, inputs: &[&Path]) -> Result<Vec<MergeCount>, String> {
+    let (graphics, compute) = archive_pipelines(game)?;
+    first_use::merge_journals(game, inputs, &graphics, &compute, out)
+}
+
+/// Uses from the experiment and prior play missing from the shipped lists, for [`first_use_merge`].
+pub fn first_use_unshipped(game: &Path, runs: &[&Path]) -> Result<Option<Unshipped>, String> {
+    if runs.is_empty() {
+        return Ok(None);
+    }
+    let (graphics, compute) = archive_pipelines(game)?;
+    let lists = first_use::unshipped(game, runs, &graphics, &compute)?;
+    Ok((lists.found != 0 || lists.left_out != 0).then_some(lists))
+}
+
+/// The depth format each of the archive's graphics pipelines declares, and its compute pipelines.
+#[allow(clippy::type_complexity)]
+fn archive_pipelines(game: &Path) -> Result<(HashMap<[u8; 32], Option<u32>>, HashSet<[u8; 32]>), String> {
     let db = Shipped::open(game)?;
     let [_, compute] = source_sets(&db)?;
     let graphics = (0..db.graphics_count()).filter_map(|k| db.graphics(k).ok());
-    let graphics = graphics.map(|g| (g.source(), pipeline::declared_depth(g.targets))).collect();
-    first_use::merge_journals(game, inputs, &graphics, &compute, out)
+    Ok((graphics.map(|g| (g.source(), pipeline::declared_depth(g.targets))).collect(), compute))
 }
 
 fn prediction_sources(db: &Shipped) -> Result<(Sources, Sources, Vec<ShaderSize>), String> {
@@ -2895,11 +2945,13 @@ fn from_files(programs: &Programs, k: usize, drawn: u8) -> Result<(PipelineState
     let containers = super::shipped::entry_containers(&g, &programs.files).ok_or(Skip::Refused)?;
     applies(containers[1], drawn)?;
     let entry = pipeline::native_graphics_state(&g).ok_or(Skip::Refused)?;
+    // Before the pixel file's code is made: the blend decides the format its second output is exported in.
+    let entry = if drawn & DrawnAs::DUAL_SOURCE != 0 { pipeline::dual_sourced(&entry).ok_or(Skip::Refused)? } else { entry };
     let vertex = if g.primitive.is_some() { None } else { g.vertex };
     let layout = vertex.and_then(|(_, meta)| super::shipped::source_hash(meta)).and_then(|h| programs.layouts.get(&h));
     let pso = pipeline::from_containers(&entry, containers, layout.map_or(&[], Vec::as_slice))
         .ok().ok_or(Skip::Refused)?;
-    drawn_as(pso, drawn)
+    drawn_as(pso, drawn & !DrawnAs::DUAL_SOURCE)
 }
 
 /// Whether drawing a pipeline with `pixel` as `drawn` ([`DrawnAs`]) can make a pixel stage object
@@ -5013,6 +5065,8 @@ pub fn run(
     if !shared.programs.db.intact(game) {
         return Err("shader archive could not be read consistently; keeping the previous journal".into());
     }
+    // Before the pass counts as finished: one that dies in between is not gone through again.
+    keep_target();
     shared.guard.state.record([FINISHED]);
     if smart {
         if let Err(why) = first_use::keep_stamp(cache, smart::ESSENTIAL, &stamp, descriptors) {

@@ -21,6 +21,7 @@ use object::{Architecture, Object, ObjectKind, ObjectSymbol, SymbolKind};
 use pengvin_core::paths;
 use serde::{Deserialize, Serialize};
 
+pub mod history;
 pub mod packs;
 pub mod sources;
 
@@ -640,12 +641,19 @@ pub struct InstalledRecord {
     /// The added source it came from ([`SourceLink::key`]); empty for the built-in catalog.
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub origin: String,
+    /// The player chose this version over the listed one ([`install_past`]), so it stays until they
+    /// update it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub held: bool,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ModStatus {
     NotInstalled,
     Installed { version: String, managed: bool },
+    /// Installed at a version the player chose ([`InstalledRecord::held`]) while the catalog has
+    /// another: only the player updates it.
+    Held { version: String, latest_version: String },
     /// Installed by the browser from another source than the one listing it now: it may only be
     /// removed, so no update or reinstall replaces it with this source's.
     OtherSource { version: String },
@@ -657,12 +665,23 @@ impl ModStatus {
         !matches!(self, Self::NotInstalled)
     }
 
+    /// The version in the mods folder.
+    pub fn version(&self) -> Option<&str> {
+        match self {
+            Self::NotInstalled => None,
+            Self::Installed { version, .. }
+            | Self::Held { version, .. }
+            | Self::OtherSource { version }
+            | Self::UpdateAvailable { installed_version: version, .. } => Some(version),
+        }
+    }
+
     /// Installed by the browser, which may then update, reinstall or remove it.
     pub fn managed(&self) -> bool {
         match self {
             Self::NotInstalled | Self::OtherSource { .. } => false,
             Self::Installed { managed, .. } => *managed,
-            Self::UpdateAvailable { .. } => true,
+            Self::Held { .. } | Self::UpdateAvailable { .. } => true,
         }
     }
 }
@@ -859,6 +878,9 @@ pub fn status_of(item: &CatalogMod, mods_root: &Path) -> ModStatus {
         let assets_changed = record.assets_sha256 != item.asset_shas();
         let changed = version_changed || source_tree_changed || prebuilt_changed || assets_changed;
         if changed && item.refusal().is_none() {
+            if record.held {
+                return ModStatus::Held { version: record.version, latest_version: item.version.clone() };
+            }
             return ModStatus::UpdateAvailable {
                 installed_version: record.version,
                 latest_version: item.version.clone(),
@@ -971,7 +993,7 @@ pub fn resolve_install_plan_cached(
                 ModStatus::UpdateAvailable { .. } => {
                     build_order.push(item.clone());
                 }
-                ModStatus::Installed { .. } | ModStatus::OtherSource { .. } => {}
+                ModStatus::Installed { .. } | ModStatus::Held { .. } | ModStatus::OtherSource { .. } => {}
             }
         }
     }
@@ -1939,28 +1961,31 @@ fn sync_sparse_from(
 
 /// Syncs `source` branch `mods` into `checkout` and checks out `FETCH_HEAD`. When `sparse_dirs` is
 /// provided for GTAHub, uses a blobless partial fetch and cone sparse-checkout so only the needed
-/// mod directories are downloaded.
+/// mod directories are downloaded. With `past`, GTAHub gives `expected_commit` itself, wherever its
+/// branch is.
+#[allow(clippy::too_many_arguments)]
 fn sync_source(
     source: SourceKind,
     checkout: &Path,
     expected_commit: &str,
     sparse_dirs: Option<&[String]>,
     workspace: bool,
+    past: bool,
     cancel: &AtomicBool,
     on_progress: &mut dyn FnMut(String, Option<f32>),
 ) -> Result<String> {
     if cancel.load(Ordering::Relaxed) {
         return Err(anyhow::Error::new(Cancelled));
     }
+    let gtahub_ref = if past { expected_commit.to_owned() } else { format!("refs/heads/{GTAHUB_BRANCH}") };
     if source == SourceKind::GtaHub
         && let Some(dirs) = sparse_dirs
     {
         let url = format!("https://{}/{GTAHUB_REPOSITORY}.git", sources::GTAHUB_HOST);
-        let refspec = format!("refs/heads/{GTAHUB_BRANCH}");
         return sync_sparse_from(
             checkout,
             &url,
-            &refspec,
+            &gtahub_ref,
             expected_commit,
             dirs,
             workspace,
@@ -2006,7 +2031,7 @@ fn sync_source(
                         "--no-tags",
                         "--",
                         &url,
-                        &format!("refs/heads/{GTAHUB_BRANCH}"),
+                        &gtahub_ref,
                     ],
                     false,
                     cancel,
@@ -2746,6 +2771,7 @@ pub(crate) fn install_prebuilt_file(
             prebuilt_sha256: prebuilt.sha256.to_ascii_lowercase(),
             assets_sha256: item.asset_shas(),
             origin: from.origin.to_owned(),
+            held: from.held,
         };
         fs::write(staging.join(RECORD_FILE), serde_json::to_string_pretty(&record)?)?;
         Ok(())
@@ -3058,6 +3084,7 @@ pub(crate) fn stage_package(
             prebuilt_sha256: String::new(),
             assets_sha256: item.asset_shas(),
             origin: from.origin.to_owned(),
+            held: from.held,
         };
         let record_json = serde_json::to_string_pretty(&record)?;
         fs::write(staging.join(RECORD_FILE), record_json)?;
@@ -3079,12 +3106,14 @@ pub(crate) struct Provenance<'a> {
     pub source: SourceKind,
     /// Canonical link of the added source; empty for the built-in catalog.
     pub origin: &'a str,
+    /// See [`InstalledRecord::held`].
+    pub held: bool,
 }
 
 impl Provenance<'static> {
     #[cfg(test)]
     fn builtin(commit: &'static str, source: SourceKind) -> Self {
-        Self { commit, source, origin: "" }
+        Self { commit, source, origin: "", held: false }
     }
 }
 
@@ -3186,13 +3215,41 @@ pub fn install_mod(
     mut on_progress: impl FnMut(InstallProgress),
 ) -> Result<Vec<String>> {
     let plan = resolve_install_plan(&snapshot.catalog, target, mods_root)?;
+    check_plan(&plan, mods_root)?;
+    let names = carry_out(snapshot, &plan.build_order, mods_root, mode, false, cancel, &mut on_progress)?;
+    enable_planned(&plan, mods_root)?;
+    Ok(names)
+}
+
+/// Refuses `plan` when a mod it installs cannot run here or its folder in `mods_root` is not Browse's.
+fn check_plan(plan: &InstallPlan, mods_root: &Path) -> Result<()> {
     for item in &plan.build_order {
         if let Some(why) = item.refusal() {
             bail!(why);
         }
         check_install_ownership(mods_root, item)?;
     }
+    Ok(())
+}
 
+fn enable_planned(plan: &InstallPlan, mods_root: &Path) -> Result<()> {
+    for id in &plan.enable_ids {
+        pengvin_runtime::mods::save_enabled_override(mods_root, id, true).with_context(|| format!("enabling {id}"))?;
+    }
+    Ok(())
+}
+
+/// Installs `build_order`, mods of `snapshot`, into `mods_root` in that order. With `past`,
+/// `snapshot` is an earlier commit of the built-in catalog, and what it installs is held there.
+fn carry_out(
+    snapshot: &CatalogSnapshot,
+    build_order: &[CatalogMod],
+    mods_root: &Path,
+    mode: InstallMode,
+    past: bool,
+    cancel: &AtomicBool,
+    on_progress: &mut impl FnMut(InstallProgress),
+) -> Result<Vec<String>> {
     let cache = browser_cache_dir();
     let _lock = BuildLock::acquire(&cache)?;
     if cancel.load(Ordering::Relaxed) {
@@ -3202,8 +3259,7 @@ pub fn install_mod(
     sources::prune_pinned(&cache, &pins);
     let target_dir = cache.join("target");
 
-    let builtin_paths: Vec<String> = plan
-        .build_order
+    let builtin_paths: Vec<String> = build_order
         .iter()
         .filter(|item| {
             select_prebuilt(item, mode).is_none()
@@ -3212,7 +3268,7 @@ pub fn install_mod(
         })
         .map(|item| item.path.clone())
         .collect();
-    let builtin_workspace = plan.build_order.iter().any(|item| {
+    let builtin_workspace = build_order.iter().any(|item| {
         select_prebuilt(item, mode).is_none()
             && item.source_link.is_none()
             && snapshot.origin_of(item).is_some_and(|o| o.link.is_none())
@@ -3232,7 +3288,7 @@ pub fn install_mod(
     // its catalog paths are relative to, commit). A mod with a source link builds from its own.
     let mut synced: HashMap<BuildSource, (PathBuf, PathBuf, String)> = HashMap::new();
     let mut token: Option<bool> = None;
-    for item in &plan.build_order {
+    for item in build_order {
         if cancel.load(Ordering::Relaxed) {
             return Err(anyhow::Error::new(Cancelled));
         }
@@ -3268,11 +3324,18 @@ pub fn install_mod(
                     &snapshot.commit,
                     sparse_dirs.as_deref(),
                     builtin_workspace,
+                    past,
                     cancel,
                     &mut |detail, fraction| {
                         on_progress(InstallProgress::with_detail(&stage, detail, fraction));
                     },
                 )?;
+                ensure!(
+                    !past || commit == snapshot.commit,
+                    "{} gave commit {commit}, not {}.",
+                    snapshot.source.label(),
+                    snapshot.commit
+                );
                 (checkout.clone(), checkout.clone(), commit)
             }
             Some(link) => {
@@ -3294,9 +3357,9 @@ pub fn install_mod(
         synced.insert(from, synced_root);
     }
 
-    let total = plan.build_order.len();
+    let total = build_order.len();
     let mut installed_names = Vec::with_capacity(total);
-    for (idx, item) in plan.build_order.iter().enumerate() {
+    for (idx, item) in build_order.iter().enumerate() {
         if cancel.load(Ordering::Relaxed) {
             return Err(anyhow::Error::new(Cancelled));
         }
@@ -3335,7 +3398,7 @@ pub fn install_mod(
                     on_progress(InstallProgress::with_detail(&stage, detail, fraction));
                 },
             )?;
-            let assets = fetch_assets(item, &cache, cancel, &mut on_progress, (idx + 1, total))?;
+            let assets = fetch_assets(item, &cache, cancel, on_progress, (idx + 1, total))?;
             if cancel.load(Ordering::Relaxed) {
                 return Err(anyhow::Error::new(Cancelled));
             }
@@ -3345,7 +3408,7 @@ pub fn install_mod(
                 idx + 1,
                 total
             )));
-            let from = Provenance { commit: origin_commit, source: origin_kind, origin: &origin_key };
+            let from = Provenance { commit: origin_commit, source: origin_kind, origin: &origin_key, held: past };
             install_prebuilt_file(&downloaded, item, prebuilt, mods_root, from, assets.as_ref().map(|d| d.path()))?;
         } else {
             let (repo, root, commit) = synced
@@ -3375,7 +3438,7 @@ pub fn install_mod(
                 },
             )?;
             let source_tree = resolve_source_tree(repo, root, item);
-            let assets = fetch_assets(item, &cache, cancel, &mut on_progress, (idx + 1, total))?;
+            let assets = fetch_assets(item, &cache, cancel, on_progress, (idx + 1, total))?;
             if cancel.load(Ordering::Relaxed) {
                 return Err(anyhow::Error::new(Cancelled));
             }
@@ -3385,18 +3448,64 @@ pub fn install_mod(
                 idx + 1,
                 total
             )));
-            let from = Provenance { commit, source: origin_kind, origin: &origin_key };
+            let from = Provenance { commit, source: origin_kind, origin: &origin_key, held: past };
             stage_package(&mod_dir, &artifact, item, mods_root, &source_tree, from, assets.as_ref().map(|d| d.path()))?;
         }
         installed_names.push(item.name.clone());
     }
+    Ok(installed_names)
+}
 
-    for id in &plan.enable_ids {
-        pengvin_runtime::mods::save_enabled_override(mods_root, id, true)
-            .with_context(|| format!("enabling {id}"))?;
+/// Installs `past`, an earlier version of the built-in catalog's entry `target`, over any version of
+/// it in `mods_root`, and holds it there. What it needs comes from the catalog as it is now, since
+/// other mods share it. Its data and switches stay as in [`update_mod`].
+pub fn install_past(
+    snapshot: &CatalogSnapshot,
+    target: &str,
+    past: &history::PastVersion,
+    mods_root: &Path,
+    cancel: &AtomicBool,
+    mut on_progress: impl FnMut(InstallProgress),
+) -> Result<Vec<String>> {
+    let mut then = snapshot.clone();
+    let listed = then.catalog.mods.iter_mut().find(|item| item.key() == target && item.origin_key.is_empty());
+    let listed = listed.with_context(|| format!("Mod {target:?} is not in the catalog."))?;
+    *listed = history::entry(past, target)?;
+    then.commit.clone_from(&past.commit);
+    if let Some(builtin) = then.origins.first_mut() {
+        builtin.commit.clone_from(&past.commit);
     }
 
-    Ok(installed_names)
+    let plan = resolve_install_plan(&then.catalog, target, mods_root)?;
+    check_plan(&plan, mods_root)?;
+    let there = then.catalog.entry(target).is_some_and(|item| status_of(item, mods_root).is_installed());
+    let kept_off = if there { kept_off(&then.catalog, target, mods_root)? } else { Vec::new() };
+    let mode = update_mode(mods_root, target);
+    let (needed, own): (Vec<CatalogMod>, Vec<CatalogMod>) = plan.build_order.iter().cloned().partition(|item| item.key() != target);
+    let mut names = Vec::new();
+    if !needed.is_empty() {
+        names = carry_out(snapshot, &needed, mods_root, mode, false, cancel, &mut on_progress)?;
+    }
+    let installed = carry_out(&then, &own, mods_root, mode, true, cancel, &mut on_progress)?;
+    names.extend(installed.into_iter().map(|name| format!("{name} {}", past.version)));
+    enable_planned(&plan, mods_root)?;
+    switch_off(mods_root, kept_off)?;
+    Ok(names)
+}
+
+/// How the mod of the entry `target` in `mods_root` was installed, for the version that replaces it.
+fn update_mode(mods_root: &Path, target: &str) -> InstallMode {
+    match read_record(mods_root, key_id(target)).map(|record| record.method) {
+        Some(InstallMethod::Source) => InstallMode::SourceOnly,
+        _ => InstallMode::PrebuiltPreferred,
+    }
+}
+
+fn switch_off(mods_root: &Path, ids: Vec<String>) -> Result<()> {
+    for id in ids {
+        pengvin_runtime::mods::save_enabled_override(mods_root, &id, false).with_context(|| format!("switching {id} off"))?;
+    }
+    Ok(())
 }
 
 /// Installs the catalog entry `target` over the one in `mods_root`, the way that one was installed
@@ -3411,15 +3520,9 @@ pub fn update_mod(
     cancel: &AtomicBool,
     on_progress: impl FnMut(InstallProgress),
 ) -> Result<Vec<String>> {
-    let mode = match read_record(mods_root, key_id(target)).map(|record| record.method) {
-        Some(InstallMethod::Source) => InstallMode::SourceOnly,
-        _ => InstallMode::PrebuiltPreferred,
-    };
     let kept_off = kept_off(&snapshot.catalog, target, mods_root)?;
-    let names = install_mod(snapshot, target, mods_root, mode, cancel, on_progress)?;
-    for id in kept_off {
-        pengvin_runtime::mods::save_enabled_override(mods_root, &id, false).with_context(|| format!("switching {id} off"))?;
-    }
+    let names = install_mod(snapshot, target, mods_root, update_mode(mods_root, target), cancel, on_progress)?;
+    switch_off(mods_root, kept_off)?;
     Ok(names)
 }
 
@@ -3664,6 +3767,7 @@ mod tests {
             prebuilt_sha256: String::new(),
             assets_sha256: Vec::new(),
             origin: String::new(),
+            held: false,
         };
         fs::write(dir.join(RECORD_FILE), serde_json::to_string(&rec).unwrap()).unwrap();
     }

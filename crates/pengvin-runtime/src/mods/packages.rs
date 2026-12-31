@@ -47,6 +47,8 @@ pub struct DiscoveredMod {
     pub requires: Vec<String>,
     /// Its programs may have the network: its `mod.toml` says `network = true`.
     pub network: bool,
+    /// It can run a benchmark by itself: see [`Manifest::benchmark`].
+    pub benchmark: bool,
     pub enabled: bool,
     pub status: ModStatus,
 }
@@ -74,6 +76,11 @@ pub struct Manifest {
     pub requires: Vec<String>,
     #[serde(default)]
     network: bool,
+    /// The mod can run a benchmark by itself: it registers the commands `benchmark-run`, called once
+    /// before the title starts, and `benchmark-status`, which replies `off`, `running` or `ended CODE`.
+    /// A third one, `benchmark-results`, is optional and gives its scores to the launcher.
+    #[serde(default)]
+    pub benchmark: bool,
     #[serde(default)]
     enabled: bool,
     /// The mod interface the mod needs, as `"1.4"`: see [`abi_refusal`].
@@ -374,6 +381,8 @@ pub struct ModFile {
     pub problem: String,
     /// Its programs may use the network: its `mod.toml` asks, and it has a library to start them.
     pub network: bool,
+    /// It can run a benchmark by itself: its `mod.toml` says so, and it has a library to run it.
+    pub benchmark: bool,
     pub windows: bool,
 }
 
@@ -414,6 +423,7 @@ pub fn inventory(root: &Path) -> Result<Vec<ModFile>> {
     let files = plan.all.into_iter().map(|item| ModFile {
         packaged: item.dir != root,
         network: item.network && item.library.is_some(),
+        benchmark: item.benchmark && item.library.is_some(),
         path: item.library.unwrap_or(item.dir),
         mod_id: Some(item.id),
         enabled: item.enabled,
@@ -542,6 +552,7 @@ impl DiscoveredMod {
             description: manifest.description,
             requires: manifest.requires,
             network: manifest.network,
+            benchmark: manifest.benchmark,
             library,
             status,
             enabled,

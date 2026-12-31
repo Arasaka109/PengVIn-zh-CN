@@ -17,6 +17,7 @@ pub(crate) mod rush_hour;
 pub mod scene;
 pub(crate) mod tour;
 pub(crate) mod view_phase;
+pub(crate) mod virage;
 
 pub use tour::{Aim, Clock, SPIN_TURN_MS, SpinStick, Spot, Wheel};
 

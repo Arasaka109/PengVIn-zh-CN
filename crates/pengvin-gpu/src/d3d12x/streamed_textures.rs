@@ -769,14 +769,29 @@ impl<T, U, D: Default> Streamed<T, U, D> {
 
     pub fn resting(&self, which: impl Fn(&T) -> bool) -> Vec<(u64, Arc<T>)> {
         let mut out = Vec::new();
+        self.each_resting(|handle, texture| {
+            if which(texture) {
+                out.push((handle, texture.clone()));
+            }
+        });
+        out
+    }
+
+    pub fn each_resting(&self, mut see: impl FnMut(u64, &Arc<T>)) {
         for shard in &self.handles.shards {
             let slots = locked(&shard.lock);
-            out.extend(slots.slots.each().filter_map(|(handle, r)| {
-                let (_, texture) = r.shown.as_ref().filter(|_| r.changes.is_empty())?;
-                which(texture).then(|| (handle, texture.clone()))
-            }));
+            for (handle, r) in slots.slots.each() {
+                if let Some((_, texture)) = r.shown.as_ref().filter(|_| r.changes.is_empty()) {
+                    see(handle, texture);
+                }
+            }
         }
-        out
+    }
+
+    pub fn resting_at(&self, handle: u64) -> Option<Arc<T>> {
+        let mut h = locked(self.handles.shard(handle));
+        let r = h.slots.get(handle).ok().filter(|r| r.changes.is_empty())?;
+        r.shown.as_ref().map(|(_, texture)| texture.clone())
     }
 
     pub fn may_move(&self, handle: u64, from: &Arc<T>) -> bool {

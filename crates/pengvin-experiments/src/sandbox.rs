@@ -23,6 +23,9 @@ const ENVIRONMENT: [&str; 6] = [
     "C.UTF-8",
 ];
 
+/// Compare the experiment journals and prior play with the shader lists shipped in this build.
+pub type UnshippedShaders = fn(&Path, &[PathBuf]) -> Result<Option<crate::ShaderLists>>;
+
 #[derive(Clone)]
 pub struct Profile {
     pub install_profile: InstallProfile,
@@ -32,6 +35,8 @@ pub struct Profile {
     pub nvk_rm: bool,
     /// Whether this PC has what building that driver takes, apart from Mesa's source.
     pub builds_mesa: bool,
+    /// What to install first, where that is why it can't.
+    pub mesa_needs: Option<String>,
     pub game: PathBuf,
     pub shader_cache: PathBuf,
     pub deps: PathBuf,
@@ -41,6 +46,7 @@ pub struct Profile {
     pub check_graphics: fn(&str, &Path) -> Result<()>,
     /// Whether a setup's settings start AMD Ray Regeneration on this PC.
     pub regenerates: fn(&str, &Path) -> Result<bool>,
+    pub unshipped_shaders: UnshippedShaders,
     pub config: std::sync::Arc<dyn Fn(&Config, bool) -> Result<String> + Send + Sync>,
 }
 
@@ -59,6 +65,9 @@ impl Profile {
     }
 
     pub fn check(&self, experiment: &crate::model::Experiment) -> Result<()> {
+        if experiment.settings.elevated_risk {
+            crate::Limits::read()?.allows(experiment)?;
+        }
         let study = &experiment.settings;
         if let Some(plan) = &study.mesa {
             ensure!(
@@ -68,7 +77,8 @@ impl Profile {
             );
             ensure!(
                 plan.supported(self),
-                "This experiment needs the local Mesa checkout and build tools."
+                "{}",
+                self.mesa_needs.as_deref().unwrap_or("This experiment needs the local Mesa checkout and build tools.")
             );
         }
         if let Some(driver) = self.mesa {
@@ -332,6 +342,10 @@ glslangValidator --version >/dev/null || exit 42
 
 pub async fn ready() -> Result<String> {
     Display::open()?;
+    compiler().await
+}
+
+pub(super) async fn compiler() -> Result<String> {
     let channel = channel()?;
     let output = tokio::time::timeout(
         std::time::Duration::from_secs(10),
@@ -385,6 +399,28 @@ exec rustc -vV
         let _ = fs::write(compiler_hint(), &id);
     }
     Ok(id)
+}
+
+/// Whether the sandbox, where NVK is built, has an `LLVMSPIRVLib` that matches its LLVM.
+pub fn nvk_llvm() -> Result<(), String> {
+    let mut command = bwrap(Command::new("bwrap"));
+    command.args(ENVIRONMENT).args(["--", "sh", "-c", r#"
+version=$(llvm-config --version) || exit 47
+release=${version%.*}
+echo "$release"
+next=${release%.*}.$((${release#*.} + 1))
+pkg-config --exists "LLVMSPIRVLib >= $release" "LLVMSPIRVLib < $next" || exit 48
+"#]);
+    // A sandbox that doesn't start is for [`ready`] to report.
+    let Ok(output) = command.as_std_mut().output() else { return Ok(()) };
+    match output.status.code() {
+        Some(47) => Err("This experiment needs LLVM installed system-wide.".into()),
+        Some(48) => Err(format!(
+            "This experiment needs LLVMSPIRVLib {} installed system-wide.",
+            String::from_utf8_lossy(&output.stdout).trim()
+        )),
+        _ => Ok(()),
+    }
 }
 
 pub fn extract(view: &Path, reserve: u64) -> Result<Command> {

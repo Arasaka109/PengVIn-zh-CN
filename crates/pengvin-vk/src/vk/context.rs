@@ -144,6 +144,7 @@ pub struct VkExtensions {
     pub fp8_cooperative_matrix: bool,
     /// FP8 matrices the driver lowers to FP16: enough for frame generation, too slow for everything else.
     pub fp8_emulated: bool,
+    pub apex_float8: bool,
     pub dlssnr: bool,
     pub pipeline_binary: bool,
     pub fsr_int8_matrix: bool,
@@ -151,6 +152,9 @@ pub struct VkExtensions {
     /// What every DLSS network of ours needs, and whether the device has it.
     pub dlss_needs: [(&'static str, bool); 5],
     pub dlss_matrix: bool,
+    pub cooperative_matrix: bool,
+    pub cuda_kernel_launch: bool,
+    pub storage_8bit: bool,
     pub acceleration_structure: bool,
     pub ray_query: bool,
     pub ray_tracing_position_fetch: bool,
@@ -357,7 +361,7 @@ impl UmCaps {
             ))),
             UnifiedMemoryFacts::Facts(f) => Ok(Self {
                 abi: Some(f.abiVersion),
-                features: (f.rectList != 0).then_some(UmFeatures {
+                features: (f.rectList != 0 || f.gfxVersion == super::host::INTEL_ARC).then_some(UmFeatures {
                     rect_list: f.rectList,
                     memory_wait: f.memoryWait != 0,
                     gfx_version: f.gfxVersion,
@@ -1156,6 +1160,7 @@ impl VkContext {
             sType: VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_MIXED_FLOAT_DOT_PRODUCT_FEATURES_VALVE,
             ..Default::default()
         }, (dlss || crate::upscaler::fp8_wanted()) && avail_dev_exts.contains_key("VK_VALVE_shader_mixed_float_dot_product"));
+        let apex = crate::settings::settings().apex_nr.is_some() || crate::upscaler::apex_offered();
         let has_matrix = avail_dev_exts.contains_key("VK_KHR_cooperative_matrix");
         let rdna3 = MenuFacts::rdna3(props.vendor_id, props.device_id);
         let neural = super::dlssnr::configured_for(rdna3) && neural::candidate(&props, driver_id, &avail_dev_exts);
@@ -1168,7 +1173,7 @@ impl VkContext {
         // Enabling float8 for the presenter must not change the upscaler's network selection.
         let float8 = has_matrix && avail_dev_exts.contains_key("VK_EXT_shader_float8");
         let fp8_exts = float8 && crate::upscaler::fp8_wanted();
-        let request_float8 = fp8_exts || (float8 && neural && !rdna3);
+        let request_float8 = fp8_exts || (float8 && (neural || apex) && !rdna3);
         // RDNA 3 has no FP8: when RADV lists it, it is emulated.
         let fp8_emulated = fp8_exts && rdna3;
         let warp_matrix = nvidia && driver_id == VK_DRIVER_ID_MESA_NVK
@@ -1182,10 +1187,22 @@ impl VkContext {
             && MenuFacts::discrete_rdna3(props.vendor_id, props.device_id);
         let fsr_matrix = has_matrix && (wave_matrix || warp_matrix)
             && fsr_int8_matrix(&lib, instance, physical_device, warp_matrix);
-        let coop_ext = fsr_matrix || request_float8 || neural || (dlss && has_matrix);
+        let coop_ext = fsr_matrix || request_float8 || neural || (dlss && has_matrix) || (apex && has_matrix);
         query!(q_coop, vk::PhysicalDeviceCooperativeMatrixFeaturesKHR::default(), coop_ext);
         query!(q_float8, VkExtensionFeatures::new(VK_STRUCTURE_TYPE_PHYSICAL_DEVICE_SHADER_FLOAT8_FEATURES_EXT),
             request_float8);
+        #[repr(C)]
+        struct VkPhysicalDeviceCudaKernelLaunchFeaturesNV {
+            s_type: VkStructureType,
+            p_next: *mut c_void,
+            cuda_kernel_launch_features: VkBool32,
+        }
+        let want_cuda = apex && nvidia && avail_dev_exts.contains_key("VK_NV_cuda_kernel_launch");
+        query!(q_cuda, VkPhysicalDeviceCudaKernelLaunchFeaturesNV {
+            s_type: 1_000_307_003,
+            p_next: std::ptr::null_mut(),
+            cuda_kernel_launch_features: 0,
+        }, want_cuda);
         query!(q_as, vk::PhysicalDeviceAccelerationStructureFeaturesKHR::default(), want_as);
         query!(q_rq, vk::PhysicalDeviceRayQueryFeaturesKHR::default(), want_rq);
         query!(q_pos_fetch, vk::PhysicalDeviceRayTracingPositionFetchFeaturesKHR::default(), want_pos_fetch);
@@ -1346,7 +1363,8 @@ impl VkContext {
             vulkan_memory_model, vulkan_memory_model_device_scope, shader_output_viewport_index,
             shader_output_layer, subgroup_broadcast_dynamic_id,
         );
-        if Descriptors::of(driver_maps_title_memory, portable) == Descriptors::Indexed {
+        let anv = driver_id == VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA;
+        if Descriptors::of(driver_maps_title_memory && !anv, portable) == Descriptors::Indexed {
             if driver_id == VK_DRIVER_ID_MESA_NVK {
                 en_vk12.shader_uniform_texel_buffer_array_dynamic_indexing = q_vk12.shader_uniform_texel_buffer_array_dynamic_indexing;
                 en_vk12.shader_uniform_texel_buffer_array_non_uniform_indexing = q_vk12.shader_uniform_texel_buffer_array_non_uniform_indexing;
@@ -1637,9 +1655,11 @@ impl VkContext {
             ("storageBuffer16BitAccess", en_vk11.storage_buffer16_bit_access != 0),
             ("shaderStorageImageExtendedFormats", en_features.shader_storage_image_extended_formats != 0),
         ];
+        exts.storage_8bit = en_vk12.storage_buffer8_bit_access != 0 && en_vk12.shader_int8 != 0;
         if matrix {
             enabled_dev_exts.push(c"VK_KHR_cooperative_matrix".as_ptr());
             chain_en!(q_coop);
+            exts.cooperative_matrix = true;
             exts.fsr_int8_matrix = fsr_matrix && en_vk12.vulkan_memory_model != 0
                 && en_vk12.shader_int8 != 0 && en_vk13.shader_integer_dot_product != 0;
             exts.dlss_matrix = ((fp8_exts && !fp8_emulated) || dlss) && exts.dlss_needs.iter().all(|&(_, on)| on) && en_vk12.vulkan_memory_model != 0
@@ -1649,7 +1669,13 @@ impl VkContext {
             enabled_dev_exts.push(c"VK_EXT_shader_float8".as_ptr());
             exts.fp8_cooperative_matrix = fp8 && !fp8_emulated;
             exts.fp8_emulated = fp8 && fp8_emulated;
+            exts.apex_float8 = (fp8 || (apex && !rdna3)) && !fp8_emulated;
             chain_en!(q_float8);
+        }
+        if want_cuda && q_cuda.cuda_kernel_launch_features != 0 {
+            enabled_dev_exts.push(c"VK_NV_cuda_kernel_launch".as_ptr());
+            exts.cuda_kernel_launch = true;
+            chain_en!(q_cuda);
         }
         let neural_matrix = if rdna3 { matrix } else { have_float8 };
         if neural && neural::supported(neural_matrix, &en_features, &en_vk11, &en_vk12, &en_vk13, &q_workgroup) {
@@ -2243,7 +2269,7 @@ impl VkContext {
                     (en_vk12.descriptor_binding_storage_image_update_after_bind, "descriptorBindingStorageImageUpdateAfterBind"),
                     (en_vk12.descriptor_binding_update_unused_while_pending, "descriptorBindingUpdateUnusedWhilePending"),
                     (en_vk12.descriptor_binding_partially_bound, "descriptorBindingPartiallyBound"),
-                    (en_features.shader_storage_image_multisample, "shaderStorageImageMultisample"),
+                    (en_features.shader_storage_image_multisample | u32::from(anv), "shaderStorageImageMultisample"),
                     (en_features.image_cube_array, "imageCubeArray"),
                     (en_vk12.runtime_descriptor_array, "runtimeDescriptorArray"),
                     (en_features.shader_sampled_image_array_dynamic_indexing, "shaderSampledImageArrayDynamicIndexing"),
@@ -3526,7 +3552,7 @@ pub struct Adapter {
     pub name: String,
     pub integrated: bool,
     pub local_vram_mib: u64,
-    /// The engine's own preference: a discrete card over an integrated one, then the most card memory.
+    /// The engine's own preference: a discrete card over an integrated one, then Intel last, then the most card memory.
     pub preference: u64,
 }
 

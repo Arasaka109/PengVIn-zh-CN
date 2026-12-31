@@ -294,7 +294,8 @@ impl Scaling {
                 (width as f32 / output.0 as f32).log2() - 1.0
             }
             // NVIDIA's DLSS programming guide, section 3.5: log2(render / display) - 1.
-            Upscaler::Dlss => preset.scale().log2() - 1.0,
+            // ANR SDK (`anr.h`): mip_lod_bias = log2(render / output) - 1.
+            Upscaler::Dlss | Upscaler::ApexNr => preset.scale().log2() - 1.0,
             Upscaler::Xess => preset.scale().log2(),
             Upscaler::Title | Upscaler::Off => 0.0,
         }
@@ -780,6 +781,8 @@ pub enum Upscaler {
     Fsr3,
     Dlss,
     Xess,
+    /// Apex Neural Rendering Super Resolution on Vulkan.
+    ApexNr,
     /// No upscaler: the title renders at the output size.
     Off,
 }
@@ -790,6 +793,7 @@ pengvin_core::choices!(rows Upscaler {
     Upscaler::Fsr3 => "AMD FSR 3.1",
     Upscaler::Dlss => "DLSS",
     Upscaler::Xess => "Intel XeSS",
+    Upscaler::ApexNr => "Apex NR",
     Upscaler::Off => "Off (Native)",
 });
 
@@ -798,10 +802,10 @@ impl Upscaler {
         if self == Self::Title { quality.named().scale().max(0.5) } else { 1.0 }
     }
 
-    /// FidelityFX supplies the render inputs for FSR, DLSS and XeSS.
+    /// FidelityFX supplies the render inputs for FSR, DLSS, XeSS and Apex NR.
     pub fn fidelityfx(self, quality: Fsr4Preset) -> Fsr4 {
         match self {
-            Self::Fsr4 | Self::Fsr3 | Self::Dlss | Self::Xess => Fsr4::with(quality),
+            Self::Fsr4 | Self::Fsr3 | Self::Dlss | Self::Xess | Self::ApexNr => Fsr4::with(quality),
             Self::Title | Self::Off => Fsr4::OFF,
         }
     }

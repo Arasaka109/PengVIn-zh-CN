@@ -94,6 +94,9 @@ impl Machine {
         if (fsr || !s.title.menu) && caps.dp4a == Dp4a::Present && Step::Xess.installed(s) {
             upscalers.push(Upscaler::Xess);
         }
+        if fsr && Step::ApexNr.installed(s) {
+            upscalers.push(Upscaler::ApexNr);
+        }
         let mut generators = vec![FrameGeneration::Off];
         if Step::Xefg.installed(s) {
             generators.push(FrameGeneration::Xefg);
@@ -686,7 +689,7 @@ impl Candidate {
         }
         let provider = match self.upscaler {
             Upscaler::Fsr4 | Upscaler::Dlss => (2.3, 5.),
-            Upscaler::Xess => (2.1, 4.),
+            Upscaler::Xess | Upscaler::ApexNr => (2.1, 4.),
             Upscaler::Fsr3 => (1.3, 2.),
             Upscaler::Off => (0., 0.),
             Upscaler::Title => (0.6, 0.),

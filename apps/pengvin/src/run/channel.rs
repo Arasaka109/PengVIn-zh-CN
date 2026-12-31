@@ -100,6 +100,8 @@ pub enum Message {
     Dwell { entering: bool, at_us: u64 },
     RouteDone,
     RouteLost { why: String },
+    ModBenchmarkEnded { code: u8, results: Vec<super::benchmark_mod::Score>, display: Option<super::benchmark_mod::Display> },
+    ModBenchmarkLost { why: String },
     BenchmarkRoute {
         hash: RouteHash,
     },
@@ -294,6 +296,8 @@ struct Producer {
     rush_hour: bool,
     peak_vram: Option<u64>,
     next_memory: Instant,
+    /// A VIrage track's last process sample: when, and the CPU time then.
+    last_process: Option<(Instant, f64)>,
     sampling: bool,
     /// The generated frames counted when the measured part began.
     generated_before: Option<u64>,
@@ -517,6 +521,7 @@ impl Producer {
             rush_hour: false,
             peak_vram: None,
             next_memory: Instant::now(),
+            last_process: pengvin_runtime::script_hook::track_flight().then(|| (Instant::now(), cpu_seconds())),
             no_present_progress: false,
             route_aborted: false,
             route_failure: None,
@@ -663,6 +668,25 @@ impl BenchmarkSink {
                 state = self.state();
             }
             let Some(run) = state.run.as_mut() else { continue };
+            if let Some((last, cpu)) = run.last_process
+                && last.elapsed() >= Duration::from_secs(1)
+            {
+                let id = run.id.clone();
+                drop(state);
+                let (now, used) = (Instant::now(), cpu_seconds());
+                let kind = process_sample((used - cpu) * 100.0 / (now - last).as_secs_f64());
+                state = self.state();
+                if let Some(run) = state.run.as_mut().filter(|run| run.id == id)
+                    && let Some(writing) = self.try_writing()
+                {
+                    run.last_process = Some((now, used));
+                    let event = Event { seq: next_seq(), at_ns: self.elapsed(), kind };
+                    drop(state);
+                    self.send_unlocked(writing, &id, vec![Message::BenchmarkEvent { event }]);
+                    state = self.state();
+                }
+            }
+            let Some(run) = state.run.as_mut() else { continue };
             if run.measured && Instant::now() >= run.next_memory {
                 let id = run.id.clone();
                 drop(state);
@@ -733,7 +757,7 @@ fn start_run(start: &BenchmarkStart<'_>) {
     pengvin_gpu::frame::set_benchmark_uncapped(uncapped && !limited);
     pengvin_runtime::hud::start_flight(
         benchmark_hud_now,
-        if uncapped { Level::Mini } else { Level::Ultra },
+        if uncapped || pengvin_runtime::script_hook::track_flight() { Level::Mini } else { Level::Ultra },
     );
     run.unsent.push(Message::BenchmarkStarted {
         epoch,
@@ -771,6 +795,10 @@ fn session_event(run_id: &str, at_ns: u64, event: BenchmarkSessionEvent) {
             Provider::Fsr4 => format!("fsr4:{quality}"),
             Provider::Dlss => format!("{}:{quality}", active.dlss().tag()),
             Provider::Xess => format!("xess:{quality}"),
+            Provider::ApexNr => format!(
+                "{}:{quality}",
+                if active.apex_rr() { "apex_rr" } else { "apex_nr" }
+            ),
             Provider::Unknown => String::new(),
         };
         run.unsent.push(Message::BenchmarkDisplay {
@@ -847,6 +875,8 @@ fn take_session_event(run: &mut Producer, at_ns: u64, event: BenchmarkSessionEve
                 BenchmarkFlightEvent::SegmentStarted { segment } => EventKind::SegmentStarted { segment },
                 BenchmarkFlightEvent::SegmentEnded { segment } => EventKind::SegmentEnded { segment },
                 BenchmarkFlightEvent::CameraRetaken => EventKind::CameraRetaken,
+                BenchmarkFlightEvent::Scenario(scenario) => EventKind::Scenario { scenario },
+                BenchmarkFlightEvent::CameraSample(camera) => EventKind::CameraSample { camera },
                 BenchmarkFlightEvent::RouteAborted { failure } => {
                     run.route_aborted = true;
                     run.route_failure = failure;
@@ -1284,6 +1314,31 @@ fn flush_run_on(sink: &BenchmarkSink, job: FinishJob, progress: &FlushProgress) 
     };
     if !silent {
         update_benchmark_results_export(&run_id, acknowledgement);
+    }
+}
+
+/// CPU time this process has used.
+fn cpu_seconds() -> f64 {
+    let mut used = std::mem::MaybeUninit::<libc::rusage>::zeroed();
+    // SAFETY: a zeroed `rusage` is valid and `getrusage` fills it.
+    let used = unsafe {
+        libc::getrusage(libc::RUSAGE_SELF, used.as_mut_ptr());
+        used.assume_init()
+    };
+    let seconds = |t: libc::timeval| t.tv_sec as f64 + t.tv_usec as f64 / 1e6;
+    seconds(used.ru_utime) + seconds(used.ru_stime)
+}
+
+/// VIrage's process metrics, the Linux way: `private_bytes` is anonymous memory, resident or swapped.
+fn process_sample(cpu_percent: f64) -> EventKind {
+    let status = std::fs::read_to_string("/proc/self/status").unwrap_or_default();
+    let bytes = |name| field(&status, name).and_then(kib);
+    EventKind::Process {
+        cpu_percent,
+        handles: std::fs::read_dir("/proc/self/fd").map_or(0, |fds| fds.count() as u64),
+        threads: field(&status, "Threads:").and_then(|v| v.trim().parse().ok()).unwrap_or(0),
+        working_set_bytes: bytes("VmRSS:"),
+        private_bytes: bytes("RssAnon:").map(|anon| anon + bytes("VmSwap:").unwrap_or(0)),
     }
 }
 

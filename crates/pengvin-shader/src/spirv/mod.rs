@@ -473,6 +473,7 @@ pub struct StageInputs {
     pub vertex_buffer_extents: bool,
     pub ps_output_kinds: [u8; 8],
     pub ps_normalized: u8,
+    pub ps_added: u8,
     pub ps_unused_channels: u32,
     pub ngg_es_verts: u32,
     pub payload_bytes: u32,
@@ -495,6 +496,8 @@ pub struct StageInputs {
     pub mesh_offset: Option<MeshOffset>,
     pub raw_reflections: bool,
     pub mip_bias: i16,
+    /// What the code can end with, where that is chosen for the targets of the draw.
+    pub endings: Option<std::sync::Arc<crate::native::ExportEndings>>,
 }
 
 impl StageInputs {
@@ -579,6 +582,7 @@ impl StageInputs {
             vertex_buffer_extents: HashedVertexExtents(self.vertex_buffer_extents),
             ps_output_kinds: self.ps_output_kinds,
             ps_normalized: self.ps_normalized,
+            ps_added: self.ps_added,
             ps_unused_channels: self.ps_unused_channels,
             material_word: None,
             ngg_es_verts: self.ngg_es_verts,
@@ -635,6 +639,7 @@ pub struct ShaderOptions {
     pub user_sgpr_base: u32,
     pub ps_output_kinds: [u8; 8],
     pub ps_normalized: u8,
+    pub ps_added: u8,
     pub ps_unused_channels: u32,
     pub material_word: Option<crate::lane::MaterialValue>,
     pub compute_rsrc2: u32,
@@ -719,6 +724,7 @@ impl std::hash::Hash for ShaderOptions {
             user_sgpr_base,
             ps_output_kinds,
             ps_normalized,
+            ps_added,
             ps_unused_channels,
             material_word,
             compute_rsrc2,
@@ -927,6 +933,10 @@ impl std::hash::Hash for ShaderOptions {
         if target.lane_ir && *ps_normalized != 0 {
             state.write(b"pengvin-ps-normalized-v1");
             state.write_u8(*ps_normalized);
+        }
+        if target.lane_ir && *ps_added != 0 {
+            state.write(b"pengvin-ps-added-v1");
+            state.write_u8(*ps_added);
         }
         std::hash::Hash::hash(compute_rsrc2, state);
         std::hash::Hash::hash(ps_input_addr, state);
@@ -1227,6 +1237,7 @@ impl Default for ShaderOptions {
             vertex_buffer_extents: HashedVertexExtents(false),
             ps_output_kinds: [0; 8],
             ps_normalized: 0,
+            ps_added: 0,
             ps_unused_channels: 0,
             material_word: None,
             compute_rsrc2: 0,

@@ -338,21 +338,25 @@ impl Drop for Service {
 }
 
 impl Home {
-    pub fn enabled(&self) -> bool {
+    pub fn shares_reports(&self) -> bool {
         self.dir.join("connected").is_file()
     }
     pub fn online(&self) -> bool {
-        self.enabled() && pengvin_link::Access::check().is_ok()
+        match pengvin_link::Access::current() {
+            pengvin_link::Access::Blocked => false,
+            pengvin_link::Access::Experiments => true,
+            pengvin_link::Access::Ask => self.shares_reports() || self.relay(),
+        }
     }
     pub fn relay(&self) -> bool {
         self.dir.join("relay").is_file()
     }
-    pub fn configure(&self, online: bool, relay: bool) -> Result<()> {
-        if online {
+    pub fn configure(&self, share: bool, relay: bool) -> Result<()> {
+        if share || relay {
             pengvin_link::Access::check()?;
         }
         crate::store::private_dir(&self.dir)?;
-        for (name, on) in [("connected", online), ("relay", relay)] {
+        for (name, on) in [("connected", share), ("relay", relay)] {
             let path = self.dir.join(name);
             if on {
                 std::fs::write(path, [])?;

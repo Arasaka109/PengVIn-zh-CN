@@ -110,7 +110,7 @@ impl CommandList {
     }
 
     /// The card's coarse depth still holds what was drawn before, and would hide what compute uncovered.
-    fn shaders_wrote_depth(&mut self, depth: backend::VkImage) {
+    pub(super) fn shaders_wrote_depth(&mut self, depth: backend::VkImage) {
         let Some(told) = backend::get().filter(|_| self.cmd != 0).and_then(|vk| vk.fns.cmd_shaders_wrote_depth) else { return };
         self.pause_rendering();
         self.stray();

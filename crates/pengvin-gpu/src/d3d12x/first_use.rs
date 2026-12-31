@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::fs::File;
 use std::io::{Read, Write};
@@ -1037,6 +1038,8 @@ pub struct MergeCount {
     pub same: usize,
     pub title_code: usize,
     pub unresolved: usize,
+    /// Left out because there was no room for more.
+    pub beyond: usize,
     pub origins_added: usize,
     pub roots_added: usize,
 }
@@ -1070,6 +1073,20 @@ fn resolve(
     }
 }
 
+/// The contents of `USES`, `MASKED`, `ROOTS`, `ORIGINS` and `STAGES`.
+type Files<'a> = [Cow<'a, [u8]>; 5];
+
+fn read_journal(dir: &Path) -> Result<Files<'static>, String> {
+    let read = |name: &str| {
+        read_or_missing(&dir.join(name)).map(|data| Cow::Owned(data.unwrap_or_default())).map_err(|e| format!("{}: {e}", dir.join(name).display()))
+    };
+    let files: Files<'static> = [read(USES)?, read(MASKED)?, read(ROOTS)?, read(ORIGINS)?, read(STAGES)?];
+    if !files[0].starts_with(USES_MAGIC) {
+        return Err(format!("{}: no {USES} with its magic", dir.display()));
+    }
+    Ok(files)
+}
+
 /// `graphics` holds the depth format each of the archive's pipelines declares.
 pub(crate) fn merge_journals(
     game: &Path,
@@ -1078,18 +1095,78 @@ pub(crate) fn merge_journals(
     compute: &HashSet<[u8; 32]>,
     out: &Path,
 ) -> Result<Vec<MergeCount>, String> {
-    let read = |dir: &Path, name: &str| {
-        read_or_missing(&dir.join(name)).map(Option::unwrap_or_default).map_err(|e| format!("{}: {e}", dir.join(name).display()))
-    };
-    let mut files = Vec::with_capacity(inputs.len());
-    for dir in inputs {
-        let plain = read(dir, USES)?;
-        if !plain.starts_with(USES_MAGIC) {
-            return Err(format!("{}: no {USES} with its magic", dir.display()));
+    let files = inputs.iter().map(|dir| read_journal(dir)).collect::<Result<Vec<_>, _>>()?;
+    let (counts, [plain, masked, roots, origins, stages], _) = merge(game, inputs, &files, usize::MAX, graphics, compute)?;
+    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
+    if stages.len() == STAGES_MAGIC.len() {
+        match std::fs::remove_file(out.join(STAGES)) {
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                return Err(format!("{}: {e}", out.join(STAGES).display()));
+            }
+            _ => {}
         }
-        files.push([plain, read(dir, MASKED)?, read(dir, ROOTS)?, read(dir, ORIGINS)?, read(dir, STAGES)?]);
+    } else {
+        replace(out, STAGES, &stages).map_err(|e| format!("{}: {e}", out.join(STAGES).display()))?;
     }
+    for (name, bytes) in [(ORIGINS, &origins), (ROOTS, &roots), (MASKED, &masked), (USES, &plain)] {
+        replace(out, name, bytes).map_err(|e| format!("{}: {e}", out.join(name).display()))?;
+    }
+    Ok(counts)
+}
 
+/// The uses in one upload. With their origins they stay under a megabyte.
+const MOST_UNSHIPPED: usize = 700;
+
+/// What runs used that the shipped lists lack, as journal files that name the title's shader files and never hold them.
+pub struct Unshipped {
+    pub found: usize,
+    /// Uses that no list can name, or that didn't fit.
+    pub left_out: usize,
+    pub files: Vec<(&'static str, Vec<u8>)>,
+}
+
+pub(crate) fn unshipped(
+    game: &Path,
+    dirs: &[&Path],
+    graphics: &HashMap<[u8; 32], Option<u32>>,
+    compute: &HashSet<[u8; 32]>,
+) -> Result<Unshipped, String> {
+    let files = dirs.iter().map(|dir| read_journal(dir)).collect::<Result<Vec<_>, _>>()?;
+    let shipped: Files<'static> =
+        [shipped_uses().into(), shipped_masked().into(), shipped_roots().into(), shipped_origins().into(), Cow::Borrowed(&[])];
+    let dirs: Vec<_> = std::iter::once(Path::new("the shipped lists")).chain(dirs.iter().copied()).collect();
+    let files: Vec<_> = std::iter::once(shipped).chain(files).collect();
+    let (counts, [plain, masked, roots, origins, _], first) = merge(game, &dirs, &files, MOST_UNSHIPPED, graphics, compute)?;
+    let after = |bytes: Vec<u8>, magic: &[u8; 8], first: usize| [magic, &bytes[first..]].concat();
+    let (plain, masked) = (after(plain, USES_MAGIC, first[0]), after(masked, MASKED_MAGIC, first[1]));
+    // The journal also has the roots of what the player used before.
+    let wanted: HashSet<_> = both_uses(&plain, &masked).filter_map(|u| u.origin).collect();
+    let mut wanted_roots = ROOTS_MAGIC.to_vec();
+    for (source, flags) in parse_roots(&roots[first[2]..]).filter(|(source, _)| wanted.contains(source)) {
+        root_bytes(&mut wanted_roots, &source, flags);
+    }
+    Ok(Unshipped {
+        found: counts[1..].iter().map(|c| c.kept).sum(),
+        left_out: counts[1..].iter().map(|c| c.title_code + c.unresolved + c.beyond).sum(),
+        files: vec![
+            (USES, plain),
+            (MASKED, masked),
+            (ROOTS, wanted_roots),
+            (ORIGINS, after(origins, ORIGINS_MAGIC, first[3])),
+        ],
+    })
+}
+
+/// The merged files, and how much of the first four came from the first input.
+#[allow(clippy::type_complexity)]
+fn merge(
+    game: &Path,
+    inputs: &[&Path],
+    files: &[Files<'_>],
+    most: usize,
+    graphics: &HashMap<[u8; 32], Option<u32>>,
+    compute: &HashSet<[u8; 32]>,
+) -> Result<(Vec<MergeCount>, [Vec<u8>; 5], [usize; 4]), String> {
     let [d16_s8, d32_s8] = [crate::vk::ffi::VK_FORMAT_D16_UNORM_S8_UINT, crate::vk::ffi::VK_FORMAT_D32_SFLOAT_S8_UINT];
     let mut roots: HashMap<[u8; 32], Option<u32>> = HashMap::new();
     let mut root_order = Vec::new();
@@ -1143,6 +1220,7 @@ pub(crate) fn merge_journals(
     let (mut plain_out, mut masked_out, mut origins_bytes) =
         (USES_MAGIC.to_vec(), MASKED_MAGIC.to_vec(), ORIGINS_MAGIC.to_vec());
     let mut counts = Vec::with_capacity(inputs.len());
+    let (mut first, mut added) = ([0; 4], 0);
     let mut origins: HashMap<[u8; 32], (u8, &[u8])> = HashMap::new();
     for (i, [plain, masked, _, recorded, _]) in files.iter().enumerate() {
         // A journal leaves out the origins its release shipped: those are an earlier input's.
@@ -1193,6 +1271,11 @@ pub(crate) fn merge_journals(
                 c.same += 1;
                 continue;
             }
+            if i > 0 && added >= most {
+                c.beyond += 1;
+                continue;
+            }
+            added += usize::from(i > 0);
             for (id, kind, payload) in records {
                 let payload = payload.as_slice();
                 match origin_out.get(&id) {
@@ -1216,27 +1299,16 @@ pub(crate) fn merge_journals(
             c.kept += 1;
         }
         counts.push(c);
+        if i == 0 {
+            first = [plain_out.len(), masked_out.len(), ROOTS_MAGIC.len() + ROOT_RECORD * roots_added[0], origins_bytes.len()];
+        }
     }
 
     let mut roots_bytes = ROOTS_MAGIC.to_vec();
     for source in root_order {
         root_bytes(&mut roots_bytes, &source, roots[&source]);
     }
-    std::fs::create_dir_all(out).map_err(|e| format!("{}: {e}", out.display()))?;
-    if stages.is_empty() {
-        match std::fs::remove_file(out.join(STAGES)) {
-            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
-                return Err(format!("{}: {e}", out.join(STAGES).display()));
-            }
-            _ => {}
-        }
-    } else {
-        replace(out, STAGES, &stages_bytes).map_err(|e| format!("{}: {e}", out.join(STAGES).display()))?;
-    }
-    for (name, bytes) in [(ORIGINS, &origins_bytes), (ROOTS, &roots_bytes), (MASKED, &masked_out), (USES, &plain_out)] {
-        replace(out, name, bytes).map_err(|e| format!("{}: {e}", out.join(name).display()))?;
-    }
-    Ok(counts)
+    Ok((counts, [plain_out, masked_out, roots_bytes, origins_bytes, stages_bytes], first))
 }
 
 pub(crate) fn roots() -> HashMap<[u8; 32], Option<u32>> {

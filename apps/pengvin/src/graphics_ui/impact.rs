@@ -367,6 +367,10 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Darkens what the sun makes too bright and keeps its detail. Shadows stay as they are."),
             en("Costs almost no GPU time."),
         ),
+        "display.smooth_power_cables" => (
+            en("Keeps power cables from fraying with an upscaler, but makes them darker and heavier."),
+            en("Uses no extra GPU time."),
+        ),
         "display.water_filter" => (
             en("Calms the grain in water reflections, most of all in water far away."),
             en("Uses a little more GPU time when water fills the screen."),
@@ -727,13 +731,13 @@ pub fn lookup(key: &str) -> Option<Impact> {
             en("Adds a fourth camera view through your character's eyes on foot and in vehicles."),
             en("The option itself costs little, though the new view can change GPU load."),
         ),
+        "title.population" => (
+            en("Fewer people and cars on the streets, moving and parked. Missions keep their own."),
+            en("Raises FPS where the processor is the limit, most of all in busy streets."),
+        ),
         "title.free_roam_rain" => (
             en("Replaces the title's own rain, which varies from place to place, with the same rain everywhere."),
             en("The option itself costs little, though more rain on screen can change GPU load."),
-        ),
-        "title.docked_power" => (
-            en("Keeps the picture as it is."),
-            en("Raises FPS where the graphics are the limit, with more heat and fan noise."),
         ),
         "run.precompile" => (
             en("Prepares effects ahead of time without changing how they look."),

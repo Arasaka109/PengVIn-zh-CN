@@ -15,7 +15,9 @@ pub const UDEV_SOURCES: u16 = 9;
 pub const NVK_BUILDS: u16 = 10;
 pub const BRIDGE_BUILDS: u16 = 11;
 pub const MAX_RAM: u16 = 12;
-pub const PROTOCOL: u16 = MAX_RAM;
+pub const RISK: u16 = 13;
+pub const SHADER_LISTS: u16 = 14;
+pub const PROTOCOL: u16 = SHADER_LISTS;
 pub const PROTOCOLS: std::ops::RangeInclusive<u16> = 1..=PROTOCOL;
 pub const DELTA_LIMIT: usize = 1 << 20;
 pub const FAILURE_LIMIT: u32 = 2;
@@ -61,6 +63,7 @@ impl Vendor {
         match driver {
             Driver::Radv => Self::Amd,
             Driver::Nvk => Self::Nvidia,
+            Driver::Anv => Self::Intel,
         }
     }
 }
@@ -94,6 +97,8 @@ pub struct Target {
     pub architectures: Vec<Architecture>,
     pub devices: Vec<u32>,
     pub min_vram_gb: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub vram_gib: Option<u64>,
     pub min_ram_gb: u64,
     /// A PC sold with 16 GB reports a little less than 16 GiB, which can be over 16 GB.
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -104,6 +109,8 @@ pub struct Target {
     pub min_pcie_gt: u32,
     pub sockets: Option<u32>,
     pub rebar: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reported_driver: Option<String>,
     pub gpu_model: String,
     pub driver: String,
     pub cpu: String,
@@ -148,13 +155,29 @@ impl Hardware {
 }
 
 impl Target {
+    pub(crate) fn specialized(&self) -> bool {
+        self.vram_gib.is_some()
+            || !self.architectures.is_empty()
+            || !self.devices.is_empty()
+            || !self.gpu_model.is_empty()
+            || !self.driver.is_empty()
+            || !self.distribution.is_empty()
+            || !self.machines.is_empty()
+    }
     pub fn allows(&self, peer: &str) -> bool {
         self.machines.is_empty() || self.machines.iter().any(|m| m == peer)
     }
     /// The vendor this is limited to, by name or by its architectures.
     pub fn only(&self) -> Option<Vendor> {
-        let mut vendors = self.architectures.iter().map(|architecture| architecture.vendor());
-        self.vendor.or_else(|| vendors.next().filter(|first| vendors.all(|vendor| vendor == *first)))
+        let mut vendors = self
+            .architectures
+            .iter()
+            .map(|architecture| architecture.vendor());
+        self.vendor.or_else(|| {
+            vendors
+                .next()
+                .filter(|first| vendors.all(|vendor| vendor == *first))
+        })
     }
     pub fn proprietary(&self) -> bool {
         self.driver.to_ascii_lowercase().contains("nvidia")
@@ -164,14 +187,46 @@ impl Target {
         let most = self.max_ram_gib.map_or(u64::MAX, |n| n.saturating_mul(1 << 30));
         self.min_ram_gb.saturating_mul(1_000_000_000)..=most
     }
+    fn reported_version(&self, hw: &Hardware) -> bool {
+        let Some(reported) = &self.reported_driver else {
+            return true;
+        };
+        let Some((family, version)) = reported.split_once(' ') else {
+            return false;
+        };
+        let parts = |s: &str| {
+            s.split('.')
+                .map(str::parse::<u32>)
+                .collect::<Result<Vec<_>, _>>()
+                .ok()
+        };
+        match family {
+            "radv" | "nvk" => hw.driver.split_once("Mesa ").is_some_and(|(_, info)| {
+                info.split(|c: char| !c.is_ascii_digit() && c != '.').next() == Some(version)
+            }),
+            "nvidia" => {
+                let Some(mut actual) = hw.driver.split_ascii_whitespace().nth(1).and_then(parts)
+                else {
+                    return false;
+                };
+                actual.resize(4, 0);
+                parts(version).as_ref() == Some(&actual)
+            }
+            _ => false,
+        }
+    }
     pub fn matches(&self, hw: &Hardware) -> bool {
-        self.driver.eq_ignore_ascii_case(NVK_RM) == hw.nvk_rm()
+        self.reported_version(hw)
+            && self.driver.eq_ignore_ascii_case(NVK_RM) == hw.nvk_rm()
             && self.vendor.is_none_or(|v| v == hw.vendor)
             && (self.architectures.is_empty()
                 || hw
                     .architecture
                     .is_some_and(|a| self.architectures.contains(&a)))
             && (self.devices.is_empty() || self.devices.contains(&hw.device))
+            && self
+                .vram_gib
+                .is_none_or(|gib| hw.vram.div_ceil(1 << 30) == gib)
             && hw.vram >= self.min_vram_gb.saturating_mul(1_000_000_000)
             && self.ram().contains(&hw.ram)
             && hw.threads >= self.min_threads
@@ -273,10 +328,12 @@ impl Config {
     fn validate(&self) -> bool {
         self.resolution
             .is_none_or(|r| r.into_iter().all(|d| (320..=8192).contains(&d)))
-            && self
-                .upscaler
-                .as_deref()
-                .is_none_or(|v| matches!(v, "title" | "off" | "fsr3" | "fsr4" | "dlss" | "xess"))
+            && self.upscaler.as_deref().is_none_or(|v| {
+                matches!(
+                    v,
+                    "title" | "off" | "fsr3" | "fsr4" | "dlss" | "xess" | "apex_nr"
+                )
+            })
             && self.quality.as_deref().is_none_or(|v| {
                 matches!(
                     v,
@@ -439,6 +496,8 @@ pub enum Policy {
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default, deny_unknown_fields)]
 pub struct Settings {
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub elevated_risk: bool,
     /// The driver built from each setup's Mesa patch. Its name in the files is from when that was always RADV.
     #[serde(rename = "radv", skip_serializing_if = "Option::is_none")]
     pub mesa: Option<crate::mesa::Plan>,
@@ -464,6 +523,7 @@ pub struct Settings {
 impl Default for Settings {
     fn default() -> Self {
         Self {
+            elevated_risk: false,
             preset: None,
             resolution: None,
             mesa: None,
@@ -603,6 +663,23 @@ impl Experiment {
         ensure!(
             s.scenario != Scenario::RushHour || self.min_protocol >= RUSH_HOUR,
             "Rush hour requires protocol {RUSH_HOUR}"
+        );
+        ensure!(
+            self.target
+                .vram_gib
+                .is_none_or(|gib| gib > 0 && self.min_protocol >= RISK),
+            "Unsupported VRAM filter"
+        );
+        ensure!(
+            self.target
+                .reported_driver
+                .as_deref()
+                .is_none_or(|v| s.elevated_risk && printable(v, 128)),
+            "A telemetry driver filter requires an opted-in investigation"
+        );
+        ensure!(
+            !s.elevated_risk || self.min_protocol >= RISK,
+            "Crash investigations require a participant risk limit"
         );
         let seeded = s.launches_title() && self.min_protocol >= crate::save::PROTOCOL;
         ensure!(
@@ -1225,6 +1302,92 @@ pub struct Execution {
     pub outcome: Outcome,
     pub failure: Option<Failure>,
     pub measurements: Vec<Measurement>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub shaders: Option<ShaderLists>,
+}
+
+/// The title's shaders that a run used and the launcher's own lists lack, as journal files that name them.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ShaderLists {
+    pub found: usize,
+    /// More that no list can name, or that didn't fit.
+    #[serde(default)]
+    pub left_out: usize,
+    files: BTreeMap<String, String>,
+}
+
+impl ShaderLists {
+    const FILES: [&str; 4] = ["first-use.bin", "first-use-masked.bin", "native-roots.bin", "origins.bin"];
+    const LIMIT: usize = 1 << 20;
+
+    pub fn new(found: usize, left_out: usize, files: Vec<(&str, Vec<u8>)>) -> Result<Self> {
+        use base64::Engine;
+        let encode = |bytes| base64::engine::general_purpose::STANDARD.encode(bytes);
+        let lists = Self { found, left_out, files: files.into_iter().map(|(name, bytes)| (name.to_owned(), encode(bytes))).collect() };
+        lists.decoded()?;
+        Ok(lists)
+    }
+
+    pub fn decoded(&self) -> Result<Vec<(&str, Vec<u8>)>> {
+        use base64::Engine;
+        ensure!(self.files.keys().all(|name| Self::FILES.contains(&name.as_str())), "invalid shader lists");
+        ensure!(self.files.values().map(|text| text.len() / 4 * 3).sum::<usize>() <= Self::LIMIT, "shader lists too large");
+        let decode = |text| base64::engine::general_purpose::STANDARD.decode(text);
+        let files = self.files.iter().map(|(name, text)| Ok((name.as_str(), decode(text)?))).collect::<Result<Vec<_>>>()?;
+        // Every shader file starts with this. The lists only name them.
+        ensure!(files.iter().all(|(_, bytes)| !bytes.windows(4).any(|w| w == b"DXBC")), "shader lists hold shaders");
+        Ok(files)
+    }
+
+    /// Writes the files into a folder of their own in `dir`.
+    pub fn export(&self, dir: &std::path::Path, id: &str) -> Result<std::path::PathBuf> {
+        let folder = dir.join(id);
+        let files = self.decoded()?;
+        crate::storage::folder(&folder)?;
+        ensure!(folder.symlink_metadata()?.is_dir(), "invalid shader export directory");
+        for (name, bytes) in files {
+            use std::io::Write;
+            let mut file = tempfile::NamedTempFile::new_in(&folder)?;
+            file.write_all(&bytes)?;
+            file.persist(folder.join(name))?;
+        }
+        Ok(folder)
+    }
+}
+
+impl Execution {
+    pub(crate) fn crash_variant(&self) -> Option<usize> {
+        self.stopped
+            .as_ref()
+            .filter(|s| {
+                self.outcome == Outcome::Failed
+                    && !s.diagnostic
+                    && s.stage == Stage::Benchmarking
+                    && s.exit_code.is_some_and(crashed)
+            })
+            .map(|s| s.variant)
+    }
+    pub fn incident(&self) -> pengvin_mesh::guard::Incident {
+        let signature = self
+            .stopped
+            .as_ref()
+            .filter(|_| {
+                self.outcome == Outcome::Failed
+                    && !matches!(self.failure, Some(Failure::Interrupted))
+                    && !self.transient_download()
+            })
+            .and_then(|stop| {
+                let reason = stop.reason.as_deref().filter(|s| !s.trim().is_empty())?;
+                Some(digest(
+                    &serde_json::to_vec(&(stop.stage, stop.variant, &stop.end, reason)).ok()?,
+                ))
+            });
+        pengvin_mesh::guard::Incident {
+            signature,
+            gpu: self.gpu_failed(),
+        }
+    }
 }
 
 #[derive(Clone, Default, Serialize, Deserialize)]
@@ -1236,6 +1399,14 @@ pub struct Metrics {
     pub samples: usize,
     pub fps_mad: Option<f64>,
     pub fps_values: Vec<f64>,
+    #[serde(default)]
+    pub low1_values: Vec<Option<f64>>,
+    #[serde(default)]
+    pub p99_values: Vec<Option<f64>>,
+    #[serde(default)]
+    pub ram_values: Vec<u64>,
+    #[serde(default)]
+    pub vram_values: Vec<u64>,
     pub median_ms: Option<f64>,
     pub p999: Option<f64>,
     pub max_ms: Option<f64>,
@@ -1322,6 +1493,7 @@ impl Execution {
             outcome: Outcome::Failed,
             failure: Some(failure),
             measurements: Vec::new(),
+            shaders: None,
         }
     }
 
@@ -1380,9 +1552,10 @@ impl Execution {
         };
         self.stopped.as_ref().is_some_and(|stop| {
             stop.end == Some(End::DeviceLost) || stop.diagnosis.as_ref().is_some_and(fault)
-        }) || self.traces.iter().any(|trace| {
-            trace.end == End::DeviceLost || fault(&trace.diagnosis)
-        })
+        }) || self
+            .traces
+            .iter()
+            .any(|trace| trace.end == End::DeviceLost || fault(&trace.diagnosis))
     }
 
     pub fn failure_message(&self) -> Option<&str> {
@@ -1403,7 +1576,9 @@ impl Execution {
         }
         Some(match stop.end.unwrap_or_default() {
             End::Killed if stop.exit_code.is_some_and(crashed) => "The title crashed",
-            End::Killed if stop.exit_code == Some(128 + libc::SIGABRT) => "The title ended itself after an error",
+            End::Killed if stop.exit_code == Some(128 + libc::SIGABRT) => {
+                "The title ended itself after an error"
+            }
             End::Killed => "The benchmark process was killed",
             End::Interrupted => "The benchmark was interrupted",
             End::NoGameplay => "The title never reached gameplay",
@@ -1701,7 +1876,11 @@ impl Execution {
                     .filter(|p| p.index.is_none())
                     .filter_map(|p| p.micros.map(|n| n as f64 / 1000.)),
             );
-            let runs = || self.traces.iter().filter(move |t| t.variant == v && !t.diagnostic);
+            let runs = || {
+                self.traces
+                    .iter()
+                    .filter(move |t| t.variant == v && !t.diagnostic)
+            };
             let mut programs = vec![];
             if let Some(first) = self.traces.iter().find(|t| t.variant == v) {
                 for &index in &first.selected {
@@ -1754,6 +1933,10 @@ impl Execution {
                 samples: rows.iter().map(|r| r.samples()).sum(),
                 fps_mad: fps.and_then(|f| deviation(&fps_values, f)),
                 fps_values,
+                low1_values: stats.iter().map(|s| s.low_1_percent_fps).collect(),
+                p99_values: stats.iter().map(|s| s.p99_frame_ms).collect(),
+                ram_values: rows.iter().map(|m| m.peak_ram).collect(),
+                vram_values: rows.iter().map(|m| m.peak_vram).collect(),
                 fps,
                 device_ms,
                 preparation_mad: deviation(&preparation_values, preparation),
@@ -1783,6 +1966,8 @@ impl Execution {
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Record {
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub active_seconds: Option<u64>,
     pub lease: Lease,
     pub hardware: Hardware,
     pub at: u64,

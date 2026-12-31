@@ -7,6 +7,7 @@ pub const PREFIX: &str = "dev.gpu.";
 pub enum Host {
     Nvidia,
     Nvk,
+    Intel,
     Other,
 }
 
@@ -16,6 +17,7 @@ pub enum Starts {
     Nvidia,
     Nvk,
     NvidiaAndNvk,
+    Intel,
     Other,
     Never,
 }
@@ -27,6 +29,7 @@ impl Starts {
             Self::Nvidia => matches!(host, Host::Nvidia),
             Self::Nvk => matches!(host, Host::Nvk),
             Self::NvidiaAndNvk => matches!(host, Host::Nvidia | Host::Nvk),
+            Self::Intel => matches!(host, Host::Intel),
             Self::Other => matches!(host, Host::Other),
             Self::Never => false,
         }

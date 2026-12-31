@@ -28,8 +28,6 @@ mod openxbl;
 mod pengvin_menu;
 mod playtime;
 mod policy;
-#[cfg(feature = "launcher")]
-mod priority;
 #[cfg(feature = "profiling")]
 mod profiling;
 mod replay;
@@ -247,6 +245,22 @@ fn maps_the_title() -> bool {
 #[global_allocator]
 static REGIONS: pengvin_linux::region::Regions = pengvin_linux::region::Regions;
 
+#[cfg(feature = "launcher")]
+fn distribution(cli: pengvin_dist::cli::Cli) -> ExitCode {
+    use pengvin_dist::cli::DistCommand;
+    let result = match cli.command {
+        DistCommand::Radicle { .. } | DistCommand::Verify { .. } => pengvin_dist::cli::run(cli),
+        _ => pengvin_dist::cli::run_until(cli, pengvin_link::Access::p2p_disabled()),
+    };
+    match result {
+        Ok(()) => ExitCode::SUCCESS,
+        Err(error) => {
+            eprintln!("pengvin dist: {error:#}");
+            ExitCode::from(20)
+        }
+    }
+}
+
 fn main() -> ExitCode {
     let helper = std::env::args_os().nth(1);
     if helper.as_ref().is_some_and(|command| command == pengvin_win32::steam_overlay::HELPER) {
@@ -265,13 +279,7 @@ fn main() -> ExitCode {
         let Command::Dist(cli) = Cli::parse().command else {
             unreachable!();
         };
-        return match pengvin_dist::cli::run(cli) {
-            Ok(()) => ExitCode::SUCCESS,
-            Err(error) => {
-                eprintln!("pengvin dist: {error:#}");
-                ExitCode::from(20)
-            }
-        };
+        return distribution(cli);
     }
     let window = maps_the_title().then(|| pengvin_linux::mem::hold(pengvin_linux::mem::SPACE));
     let _logging = crate::logging::init();
@@ -479,15 +487,7 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             return Ok(ExitCode::SUCCESS);
         }
         #[cfg(feature = "launcher")]
-        Command::Dist(cli) => {
-            return Ok(match pengvin_dist::cli::run(cli) {
-                Ok(()) => ExitCode::SUCCESS,
-                Err(error) => {
-                    eprintln!("pengvin dist: {error:#}");
-                    ExitCode::from(20)
-                }
-            });
-        }
+        Command::Dist(cli) => return Ok(distribution(cli)),
         #[cfg(feature = "profiling")]
         Command::Profiling(cli) => return profiling::run(cli),
         Command::Light(cli) => light::read(cli)?,
@@ -563,6 +563,9 @@ fn dispatch(command: Command) -> Result<ExitCode> {
             }
             if let Some(round) = handoff.round {
                 benchmark::round::title::install(round);
+            }
+            if let Some(id) = handoff.benchmark_mod {
+                run::benchmark_mod::install(id);
             }
             pengvin_gpu::d3d12x::on_device_lost(device_lost);
             pengvin_gpu::d3d12x::on_card_stopped(card_stopped);

@@ -226,11 +226,7 @@ msgid "View log"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "NVIDIA preview"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Not ready to play. Only on Nightly."
+msgid "Only on Nightly."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -250,6 +246,10 @@ msgid "Needs a driver update."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "NVIDIA’s own driver is running."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Keep this driver, or your PC restarts with NVIDIA’s."
 msgstr ""
 
@@ -258,11 +258,11 @@ msgid "A setting keeps you on NVIDIA’s own driver."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Expect crashes, broken graphics and low frame rates."
+msgid "Not set up yet."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Not ready to play."
+msgid "NEW YEAR / {year}"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -274,7 +274,7 @@ msgid "Get the firmware"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Set up the preview"
+msgid "Set up the driver"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -530,7 +530,39 @@ msgid "Christmas"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "New Year"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Falling snow"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Moving fireworks"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "On the home page. The midnight show still plays."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Midnight show"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Starts by itself at midnight on New Year’s Eve."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Watch"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Show sound"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Music, the cannon and the fireworks of the midnight show."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -602,15 +634,19 @@ msgid "Find optimized settings (Alpha)"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Reset"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Reset all"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Reset every {group} setting to default?"
+msgid "Reset graphics and keep window settings?"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Reset"
+msgid "Reset every {group} setting to default?"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -691,42 +727,6 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "No setting matches the search. Dev options adds the Profiling and Dev groups."
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "CPU Priority"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Pauses {program} while you play."
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Stays off while {program} runs."
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "This version of PengVIn has a newer one."
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Keeps the title smooth while shaders build or other programs run."
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Waiting for your password…"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Update"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Turn on"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "{action} CPU priority"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -898,19 +898,7 @@ msgid "A card not fully seated, a riser cable, or dirty contacts, which make the
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "NVIDIA support is not ready to play"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Your whole PC can freeze or restart"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Save your work and close everything else first."
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Crashes, broken graphics and low frame rates"
+msgid "Before you start"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -930,15 +918,11 @@ msgid "This turns on stability reports in Privacy."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "I saved my work and my PC may crash"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "Go back"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Start anyway"
+msgid "Continue"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -946,11 +930,11 @@ msgid "Go back to NVIDIA’s driver?"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Switch to the preview’s driver?"
+msgid "Switch to PengVIn’s driver?"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Your programs close and you are logged out."
+msgid "Save your work. Your programs close and you are logged out."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -998,7 +982,7 @@ msgid "The graphics driver the title runs on. Required on AMD cards."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "The kernel side of the NVIDIA preview."
+msgid "The kernel side of the NVIDIA driver."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1166,10 +1150,6 @@ msgid "Skip"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Continue"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "Complete"
 msgstr ""
 
@@ -1191,6 +1171,102 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Roll back"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Release {version}"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Size"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Connections"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Uploaded"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Sharing details"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Sharing paused"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "No files to share"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Upload speed"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Uploaded this session"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Upload speed over the last 5 minutes"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Peak: {speed}"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Today"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "This week"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "All time"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Last upload"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Active for"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Try again"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Upload limit"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Unlimited"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Pause while playing"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Resume"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Pause"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "15 minutes"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "1 hour"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1234,6 +1310,14 @@ msgid "{date} · {subject}. Older builds may not support channel switching."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Help seed PengVIn"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Others can download PengVIn from your PC while the launcher is open."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "{time} elapsed"
 msgstr ""
 
@@ -1243,10 +1327,6 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Check again"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Try again"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1310,7 +1390,15 @@ msgid "Other players can see your IP address during downloads and uploads."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "PengVIn’s P2P network is off while Radicle is selected."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "PengVIn can’t verify updates from this source."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Default"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1351,14 +1439,6 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Update notifications"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Help seed PengVIn"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Others can download PengVIn from your PC while the launcher is open."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1534,11 +1614,19 @@ msgid "{count} runs"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Benchmark"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Benchmark mode"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Frame replay"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Start {benchmark}"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1595,6 +1683,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "View checks"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Your saves don’t change."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -1874,19 +1966,11 @@ msgid "Choose what to share"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Keep the title smooth while shaders build or other programs run"
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Turning it on asks for your password once."
-msgstr ""
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "Get newer firmware from NVIDIA?"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Your card didn’t start on the preview’s driver, and newer firmware may fix that (420 MB)."
+msgid "Your card didn’t start on PengVIn’s driver, and newer firmware may fix that (420 MB)."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -2074,7 +2158,7 @@ msgid "What you share"
 msgstr ""
 
 #: crates/pengvin-gui/ui/experiments-intro.slint
-msgid "Each run sends your installation ID, hardware, driver, settings, progress and results to PengVIn, sometimes with screenshots of the test scene and memory use by category."
+msgid "Authorized researchers receive your installation ID, hardware, driver, settings, progress and results for each run, and the IDs of shaders you’ve used. Some tests also share screenshots and memory use by category."
 msgstr ""
 
 #: crates/pengvin-gui/ui/experiments-intro.slint
@@ -2099,6 +2183,46 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/experiments.slint
 msgid "The next run will rebuild these files."
+msgstr ""
+
+#: crates/pengvin-gui/ui/experiments.slint
+msgid "Run limits"
+msgstr ""
+
+#: crates/pengvin-gui/ui/experiments.slint
+msgid "Close run limits"
+msgstr ""
+
+#: crates/pengvin-gui/ui/experiments.slint
+msgid "Stop at this GPU temperature"
+msgstr ""
+
+#: crates/pengvin-gui/ui/experiments.slint
+msgid "GPU temperature"
+msgstr ""
+
+#: crates/pengvin-gui/ui/experiments.slint
+msgid "Off"
+msgstr ""
+
+#: crates/pengvin-gui/ui/experiments.slint
+msgid "Keep free on disk"
+msgstr ""
+
+#: crates/pengvin-gui/ui/experiments.slint
+msgid "Free disk space"
+msgstr ""
+
+#: crates/pengvin-gui/ui/experiments.slint
+msgid "Allow runs that try to reproduce crashes"
+msgstr ""
+
+#: crates/pengvin-gui/ui/experiments.slint
+msgid "Use builds signed by the study author"
+msgstr ""
+
+#: crates/pengvin-gui/ui/experiments.slint
+msgid "Save limits"
 msgstr ""
 
 #: crates/pengvin-gui/ui/experiments.slint
@@ -2243,14 +2367,6 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/experiments.slint
 msgid "Ends at {time}"
-msgstr ""
-
-#: crates/pengvin-gui/ui/experiments.slint
-msgid "Resume"
-msgstr ""
-
-#: crates/pengvin-gui/ui/experiments.slint
-msgid "Pause"
 msgstr ""
 
 #: crates/pengvin-gui/ui/experiments.slint
@@ -2450,6 +2566,10 @@ msgid "Open settings.ini"
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
+msgid "Update"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
 msgid "Enabled"
 msgstr ""
 
@@ -2631,6 +2751,30 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "It was put in your mods folder by hand, so Browse leaves it as it is."
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Earlier versions"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Show"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "An earlier version stays until you update it. It may not work with this PengVIn or your saved settings."
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Installed mods that need this one may stop working with an earlier version."
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Loading versions…"
+msgstr ""
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "No earlier versions."
 msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
@@ -2847,6 +2991,54 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/mods.slint
 msgid "Settings are kept for the next install."
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "Time to {year}"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "hours"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "minutes"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "seconds"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "Thank you"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "HAPPY NEW YEAR"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "DEVELOPERS"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "SUPPORTERS"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "PLAYERS"
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "For every line of code and every late-night fix."
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "For believing in PengVIn and helping it grow."
+msgstr ""
+
+#: crates/pengvin-gui/ui/new-year.slint
+msgid "For every report and every hour you play."
 msgstr ""
 
 #: crates/pengvin-gui/ui/optimizer.slint
@@ -3110,6 +3302,14 @@ msgid "Names and versions of the mods turned on, and which ones were running in 
 msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
+msgid "What each run sends"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Installation ID, hardware, driver, settings, progress and results, sometimes screenshots of the test scene and memory use. Completed experiments can also share missing shader IDs and settings from the test and your earlier play sessions. Shader code and file paths stay on your PC."
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
 msgid "Last recorded values"
 msgstr ""
 
@@ -3119,6 +3319,54 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
 msgid "Not recorded"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Research access"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Store encrypted reports for others"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Uses up to 1 GiB for shared files."
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Copy public ID"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Researchers"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Expires {date}"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Revoke access"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Revoke access to new data?"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Researcher's public ID"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Paste public ID"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "This researcher can run code on participating PCs and read new measurements, crash reports and attachments."
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Grant access for 30 days"
 msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
@@ -3134,11 +3382,11 @@ msgid "Experiments, diagnostic sharing and problem reports use iroh.link."
 msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
-msgid "Sharing paused"
+msgid "Share with the PengVIn team"
 msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
-msgid "Share with the PengVIn team"
+msgid "Include authorized researchers in new reports"
 msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
@@ -3783,6 +4031,146 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/studio.slint
 msgid "{count} machines online"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "No experiment selected"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "New experiment"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Public title"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "What are you testing?"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Test type"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Single version"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "A/B comparison"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Baseline"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Version"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Branch or commit"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Candidate"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Scenario"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Rush hour"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Downtown"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Shader compilation"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "First launch"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Participants run the candidate first."
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Publishing experiment…"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Publish experiment"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Search reports"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Crashes"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Problems"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Reading reports…"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "No shared reports yet"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "200 most recent reports"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Select a report"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Export report"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Save file"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Report data"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Research"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Telemetry"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Waiting for first sync"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Synced just now"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Last sync {time} ago"
+msgstr ""
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Couldn’t refresh public experiments."
 msgstr ""
 
 #: crates/pengvin-gui/ui/study.slint
@@ -4694,6 +5082,14 @@ msgid "Costs almost no GPU time."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Keeps power cables from fraying with an upscaler, but makes them darker and heavier."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Uses no extra GPU time."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Calms the grain in water reflections, most of all in water far away."
 msgstr ""
 
@@ -4703,10 +5099,6 @@ msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Makes reflections in water brighter, a little by day and more at night."
-msgstr ""
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Uses no extra GPU time."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -5374,19 +5766,19 @@ msgid "The option itself costs little, though the new view can change GPU load."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Fewer people and cars on the streets, moving and parked. Missions keep their own."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Raises FPS where the processor is the limit, most of all in busy streets."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Replaces the title's own rain, which varies from place to place, with the same rain everywhere."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "The option itself costs little, though more rain on screen can change GPU load."
-msgstr ""
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Keeps the picture as it is."
-msgstr ""
-
-#: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Raises FPS where the graphics are the limit, with more heat and fan noise."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -5403,6 +5795,10 @@ msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid "A larger cache takes more disk space and can prevent repeat compilation."
+msgstr ""
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Keeps the picture as it is."
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui/impact.rs
@@ -5514,10 +5910,6 @@ msgid "On"
 msgstr ""
 
 #: apps/pengvin/src/graphics_ui.rs
-msgid "Off"
-msgstr ""
-
-#: apps/pengvin/src/graphics_ui.rs
 msgid "Crashed the title in a 4K test with the PS5 Pro preset and the other settings on Ultra."
 msgstr ""
 
@@ -5539,6 +5931,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/benchmark.rs
 msgid "Unreadable report"
+msgstr ""
+
+#: apps/pengvin/src/gui/benchmark.rs
+msgid "Not valid"
 msgstr ""
 
 #: apps/pengvin/src/gui/bindings.rs
@@ -5773,6 +6169,54 @@ msgstr ""
 msgid "Couldn't read the full result on this PC."
 msgstr ""
 
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "Crash"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "Problem report"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "CPU"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "Average FPS"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "Median frame time"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "99th percentile"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "Longest frame"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "Outcome"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "Signature"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "GPU fault"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "Expected result"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "File saved"
+msgstr ""
+
 #: apps/pengvin/src/gui/experiments.rs
 msgid "City sweep"
 msgstr ""
@@ -5787,14 +6231,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
 msgid "Compute compilation"
-msgstr ""
-
-#: apps/pengvin/src/gui/experiments.rs
-msgid "Shader compilation"
-msgstr ""
-
-#: apps/pengvin/src/gui/experiments.rs
-msgid "First launch"
 msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
@@ -5926,10 +6362,6 @@ msgid "Route segment"
 msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
-msgid "Downtown"
-msgstr ""
-
-#: apps/pengvin/src/gui/experiments.rs
 msgid "Samples per shader"
 msgstr ""
 
@@ -5943,6 +6375,14 @@ msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
 msgid "Compute shaders"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Run type"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Crash investigation"
 msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
@@ -6019,10 +6459,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
 msgid "Not set"
-msgstr ""
-
-#: apps/pengvin/src/gui/experiments.rs
-msgid "Default"
 msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
@@ -6123,6 +6559,42 @@ msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
 msgid "Cache"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "99th percentile frame time"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Startup time"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Shader preparation"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Improved"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Regressed"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Within the study margin"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Varied with run order"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Inconclusive"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Study result"
 msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
@@ -6354,10 +6826,6 @@ msgid "Launch"
 msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
-msgid "Benchmark"
-msgstr ""
-
-#: apps/pengvin/src/gui/experiments.rs
 msgid "Initializing Vulkan"
 msgstr ""
 
@@ -6406,6 +6874,10 @@ msgid "Cache is empty"
 msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
+msgid "Experiment {id} published"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
 msgid "Device time"
 msgstr ""
 
@@ -6418,23 +6890,7 @@ msgid "P99.9 frame time"
 msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
-msgid "Longest frame"
-msgstr ""
-
-#: apps/pengvin/src/gui/experiments.rs
-msgid "Average FPS"
-msgstr ""
-
-#: apps/pengvin/src/gui/experiments.rs
 msgid "0.1% low"
-msgstr ""
-
-#: apps/pengvin/src/gui/experiments.rs
-msgid "Startup time"
-msgstr ""
-
-#: apps/pengvin/src/gui/experiments.rs
-msgid "Shader preparation"
 msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
@@ -6475,6 +6931,14 @@ msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
 msgid "Median"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Median change per PC"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "95% confidence interval"
 msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
@@ -6554,6 +7018,10 @@ msgid "Per GPU"
 msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
+msgid "Public experiment"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
 msgid "Reserved"
 msgstr ""
 
@@ -6571,6 +7039,14 @@ msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
 msgid "All compatible machines are busy."
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Four PCs reported the same error"
+msgstr ""
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "GPU models on hold"
 msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
@@ -6830,6 +7306,10 @@ msgid "No report saved"
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
+msgid "Benchmark failed: {error}"
+msgstr ""
+
+#: apps/pengvin/src/gui/mod.rs
 msgid "An unexpected error occurred."
 msgstr ""
 
@@ -6954,11 +7434,19 @@ msgid "Your PC stopped during your last session."
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "{display} is set to {size} at {hz} Hz. The preview’s driver may lose signal at this refresh rate; lower it in your display settings before switching."
+msgid "{display} is set to {size} at {hz} Hz. PengVIn’s driver may lose signal at this refresh rate; lower it in your display settings before switching."
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "System language"
+msgstr ""
+
+#: apps/pengvin/src/gui/mods/browser.rs
+msgid "Stays on {from} until you update. A newer build is available."
+msgstr ""
+
+#: apps/pengvin/src/gui/mods/browser.rs
+msgid "Stays on {from} until you update. {to} is available."
 msgstr ""
 
 #: apps/pengvin/src/gui/mods/browser.rs
@@ -7011,6 +7499,30 @@ msgstr ""
 
 #: apps/pengvin/src/gui/mods/browser.rs
 msgid "Removed {mod}."
+msgstr ""
+
+#: apps/pengvin/src/gui/mods/hotkey.rs
+msgid "TV full screen on the keyboard"
+msgstr ""
+
+#: apps/pengvin/src/gui/mods/hotkey.rs
+msgid "TV full screen on a controller"
+msgstr ""
+
+#: apps/pengvin/src/gui/mods/hotkey.rs
+msgid "Unbound"
+msgstr ""
+
+#: apps/pengvin/src/gui/mods/hotkey.rs
+msgid "Esc cancels, Backspace or Delete clears."
+msgstr ""
+
+#: apps/pengvin/src/gui/mods/hotkey.rs
+msgid "Press buttons…"
+msgstr ""
+
+#: apps/pengvin/src/gui/mods/hotkey.rs
+msgid "Couldn’t save the setting: {error}"
 msgstr ""
 
 #: apps/pengvin/src/gui/mods/library.rs
@@ -7131,10 +7643,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/mods/mod.rs
 msgid "Failed to load {when}"
-msgstr ""
-
-#: apps/pengvin/src/gui/mods/mod.rs
-msgid "Couldn’t save the setting: {error}"
 msgstr ""
 
 #: apps/pengvin/src/gui/mods/mod.rs
@@ -7267,10 +7775,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
 msgid "Suggestion"
-msgstr ""
-
-#: apps/pengvin/src/gui/optimizer/mod.rs
-msgid "Rush hour"
 msgstr ""
 
 #: apps/pengvin/src/gui/optimizer/mod.rs
@@ -7430,7 +7934,7 @@ msgid "Building the kernel module. You are logged out when it’s ready."
 msgstr ""
 
 #: apps/pengvin/src/gui/preview.rs
-msgid "{display} ({size} at {hz} Hz) and {extra} other display(s) may lose signal on the preview’s driver at these refresh rates; lower them in your display settings before switching."
+msgid "{display} ({size} at {hz} Hz) and {extra} other display(s) may lose signal on PengVIn’s driver at these refresh rates; lower them in your display settings before switching."
 msgstr ""
 
 #: apps/pengvin/src/gui/preview.rs
@@ -7439,22 +7943,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/preview.rs
 msgid "Could not switch the driver: {why}"
-msgstr ""
-
-#: apps/pengvin/src/gui/priority.rs
-msgid "CPU priority is on."
-msgstr ""
-
-#: apps/pengvin/src/gui/priority.rs
-msgid "CPU priority is off and removed."
-msgstr ""
-
-#: apps/pengvin/src/gui/priority.rs
-msgid "Could not turn on CPU priority: {why}"
-msgstr ""
-
-#: apps/pengvin/src/gui/priority.rs
-msgid "Could not turn off CPU priority: {why}"
 msgstr ""
 
 #: apps/pengvin/src/gui/privacy.rs
@@ -7478,10 +7966,6 @@ msgid "Yesterday, {time}"
 msgstr ""
 
 #: apps/pengvin/src/gui/privacy.rs
-msgid "Today"
-msgstr ""
-
-#: apps/pengvin/src/gui/privacy.rs
 msgid "Yesterday"
 msgstr ""
 
@@ -7495,6 +7979,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Delivery unconfirmed"
+msgstr ""
+
+#: apps/pengvin/src/gui/privacy.rs
+msgid "Shared"
 msgstr ""
 
 #: apps/pengvin/src/gui/privacy.rs
@@ -7519,10 +8007,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Stability report"
-msgstr ""
-
-#: apps/pengvin/src/gui/privacy.rs
-msgid "Problem report"
 msgstr ""
 
 #: apps/pengvin/src/gui/privacy.rs
@@ -7579,6 +8063,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/privacy.rs
 msgid "The server is busy. PengVIn will try again."
+msgstr ""
+
+#: apps/pengvin/src/gui/privacy.rs
+msgid "Waiting for another PC to save an encrypted copy."
 msgstr ""
 
 #: apps/pengvin/src/gui/privacy.rs
@@ -7978,10 +8466,6 @@ msgid "Installation"
 msgstr ""
 
 #: apps/pengvin/src/gui/reports.rs
-msgid "Crash"
-msgstr ""
-
-#: apps/pengvin/src/gui/reports.rs
 msgid "Other"
 msgstr ""
 
@@ -8123,6 +8607,54 @@ msgstr ""
 
 #: apps/pengvin/src/gui/reports.rs
 msgid "Details added to the report"
+msgstr ""
+
+#: apps/pengvin/src/gui/research.rs
+msgid "Invalid public ID."
+msgstr ""
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Never"
+msgstr ""
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Paused for {minutes} min"
+msgstr ""
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Checking files"
+msgstr ""
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Couldn’t share files"
+msgstr ""
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Uploading"
+msgstr ""
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Ready to share"
+msgstr ""
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Trying to reach peers…"
+msgstr ""
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Waiting for peers"
+msgstr ""
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Files announced to the network"
+msgstr ""
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Connecting to the network…"
+msgstr ""
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Couldn’t announce files. Retrying automatically."
 msgstr ""
 
 #: apps/pengvin/src/gui/shaders.rs
@@ -8458,7 +8990,7 @@ msgid "Overridden by Render Scale."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Requires the PengVIn page in the pause menu (General)."
+msgid "Requires the PengVIn page in the pause menu."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -8531,10 +9063,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "{count} hours"
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
-msgid "Never"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -8690,6 +9218,10 @@ msgid "{count} files missing."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
+msgid "The title may not start with this driver while Resizable BAR is off."
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
 msgid "{setting} keeps you on NVIDIA’s own driver."
 msgstr ""
 
@@ -8703,10 +9235,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "System Clock"
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
-msgid "NVIDIA preview: expect crashes, broken graphics and low frame rates."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -8746,11 +9274,15 @@ msgid "Configuration error"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "NVIDIA preview, expect problems"
+msgid "NVIDIA card not set up yet"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "NVIDIA preview, not ready to play"
+msgid "NVIDIA’s own driver is running"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Not ready"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -8771,10 +9303,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Vulkan driver not found"
-msgstr ""
-
-#: apps/pengvin/src/gui/view.rs
-msgid "Not ready"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -8966,6 +9494,10 @@ msgid "Raise it"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
+msgid "Turn on"
+msgstr ""
+
+#: apps/pengvin/src/gui/view.rs
 msgid "Installs before launch"
 msgstr ""
 
@@ -8994,7 +9526,7 @@ msgid "Color code, e.g. #ff8800"
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
-msgid "Adjust it in Detail & Effects settings."
+msgid "Adjust it in Graphics settings."
 msgstr ""
 
 #: apps/pengvin/src/gui/view.rs
@@ -9063,10 +9595,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/welcome.rs
 msgid "Match the display"
-msgstr ""
-
-#: apps/pengvin/src/gui/welcome.rs
-msgid "Couldn’t import saves from {folder}: {error}"
 msgstr ""
 
 #: apps/pengvin/src/light/report.rs
@@ -9306,10 +9834,6 @@ msgid "GPU power"
 msgstr ""
 
 #: apps/pengvin/src/light/report.rs
-msgid "GPU temperature"
-msgstr ""
-
-#: apps/pengvin/src/light/report.rs
 msgid "CPU affinity"
 msgstr ""
 
@@ -9442,6 +9966,10 @@ msgid "The kernel module did not build. The log is /var/lib/pengvin/nouveau/buil
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
+msgid "Your desktop can’t use your graphics card without {name}: update the whole system."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
 msgid "Your desktop can’t use your graphics card: NVK’s nouveau_icd file is missing from /usr/share/vulkan/icd.d."
 msgstr ""
 
@@ -9458,6 +9986,10 @@ msgid "Your desktop can’t use your graphics card, so the processor draws it sl
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
+msgid "Preparing graphics firmware…"
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
 msgid "A switch is still waiting for you to log in."
 msgstr ""
 
@@ -9471,6 +10003,14 @@ msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
 msgid "This desktop didn’t ask for your password."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The driver was already kept. Switch once more to go back."
+msgstr ""
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The switch hasn’t answered yet. Your request is still waiting."
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
@@ -9494,11 +10034,11 @@ msgid "Restart your PC, then switch the driver."
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
-msgid "PengVIn couldn’t save the current driver for recovery, so nothing changed."
+msgid "Wait until all packages are installed, then switch the driver."
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
-msgid "Preparing graphics firmware…"
+msgid "PengVIn couldn’t save the current driver for recovery, so nothing changed."
 msgstr ""
 
 #: apps/pengvin/src/run/nouveau.rs
@@ -9790,14 +10330,6 @@ msgid "Split keeps title threads on separate cores. All cores lets Linux decide.
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
-msgid "Docked Power"
-msgstr ""
-
-#: apps/pengvin/src/settings.rs
-msgid "Lets the Xbox Ally X use 45 W while it is plugged in. Needs CPU priority."
-msgstr ""
-
-#: apps/pengvin/src/settings.rs
 msgid "First person as the fourth step of the View button's camera, and an entry of the camera menu."
 msgstr ""
 
@@ -9811,6 +10343,14 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Fast Simulation"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Crowds and Traffic"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Fewer people and cars raise FPS when your processor is the limit."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -10258,6 +10798,10 @@ msgid "Ray Reconstruction"
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
+msgid "Reduces ray tracing noise on supported GPUs."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
 msgid "Shown frames per rendered frame. FSR: 2x only."
 msgstr ""
 
@@ -10299,6 +10843,14 @@ msgstr ""
 
 #: apps/pengvin/src/settings.rs
 msgid "Less glare on sunlit sand, walls and clouds."
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Smooth Power Cables"
+msgstr ""
+
+#: apps/pengvin/src/settings.rs
+msgid "Less frayed power cables, but darker and heavier."
 msgstr ""
 
 #: apps/pengvin/src/settings.rs
@@ -11906,7 +12458,7 @@ msgid "The Nouveau module builds on Linux 7.2, 7.3 and 7.4 only."
 msgstr ""
 
 #: apps/pengvin/src/setup/nouveau.rs
-msgid "The kernel’s source on this PC was changed. Set up the preview again."
+msgid "The kernel’s source on this PC was changed. Set up the driver again."
 msgstr ""
 
 #: apps/pengvin/src/setup/nouveau.rs
@@ -11982,7 +12534,7 @@ msgid "Downloading {name}…"
 msgstr ""
 
 #: apps/pengvin/src/setup/sdk.rs
-msgid "Downloading Apex NR FG Beta from Apex Compute…"
+msgid "Downloading Apex NR 0.2.0 from Apex Compute…"
 msgstr ""
 
 #: apps/pengvin/src/setup/tool.rs
@@ -12015,10 +12567,6 @@ msgstr ""
 
 #: apps/pengvin-installer/src/main.rs
 msgid "Finding the latest release"
-msgstr ""
-
-#: apps/pengvin-installer/src/main.rs
-msgid "Checking files"
 msgstr ""
 
 #: apps/pengvin-installer/src/main.rs
@@ -13106,7 +13654,7 @@ msgid "Another installation is running."
 msgstr ""
 
 #: apps/pengvin-installer/setup.sh
-msgid "NVIDIA cards only run on Nightly, as a preview that is not ready to play."
+msgid "NVIDIA cards only run on Nightly for now."
 msgstr ""
 
 #: apps/pengvin-installer/setup.sh

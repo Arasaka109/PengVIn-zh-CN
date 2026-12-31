@@ -346,7 +346,7 @@ impl App {
         let Some(from) = pengvin_gui::pick_folder(&worded(&self.ui, en("Import saves"), &[])) else { return };
         let saves = resolved.settings.paths.saves.to_path_buf();
         let stamp = crate::run::clock::compact(crate::run::clock::now());
-        match pengvin_hle::modules::import_saves(&game, &saves, &from, &stamp) {
+        match pengvin_hle::modules::import_saves(&game, &saves, std::slice::from_ref(&from), &stamp) {
             Ok(done) => match view::imported_saves(&done) {
                 Ok(text) => self.success(text),
                 Err(text) => self.app().set_message(s(text)),

@@ -495,6 +495,7 @@ fn waits_for_the_world(ahead: Option<&Ahead>) -> Option<Option<Instant>> {
         let chosen = *PICKED.wait_timeout(lock(&CHOSEN), LOOKS).unwrap_or_else(|e| e.into_inner()).0;
         pengvin_gpu::pacing::hurry(pengvin_game::loading::hurries());
         if pengvin_game::loading::playing() {
+            pengvin_gpu::splash::in_world();
             return Some(chosen);
         }
         if chosen.is_some_and(|chosen| chosen.elapsed() > LONGEST) {

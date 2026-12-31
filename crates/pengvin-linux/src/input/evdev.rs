@@ -826,8 +826,12 @@ fn parse_ignored(list: &str) -> Vec<(u16, u16)> {
         .collect()
 }
 
+fn steam_launch() -> bool {
+    std::env::var_os("SteamGameId").is_some_and(|id| !id.is_empty())
+}
+
 fn steam_desktop() -> bool {
-    std::env::var_os("SteamGameId").is_none_or(|id| id.is_empty())
+    !steam_launch()
         && std::fs::read_dir("/proc").into_iter().flatten().flatten().any(|entry| {
             entry.file_name().as_encoded_bytes().first().is_some_and(u8::is_ascii_digit)
                 && std::fs::read(entry.path().join("comm")).is_ok_and(|comm| comm == b"steam\n")
@@ -853,6 +857,7 @@ pub struct Controllers {
     /// The pads that would not open, and why. Another one can have the same path by the next scan.
     failures: std::collections::HashMap<PathBuf, (Plugged, std::io::ErrorKind)>,
     steam_desktop: Option<bool>,
+    steam_grace: Duration,
 }
 
 impl Controllers {
@@ -869,6 +874,7 @@ impl Controllers {
             self.focused = focused;
             self.steam.clear();
             self.steam_desktop = None;
+            self.steam_grace = if steam_launch() { RESCAN } else { Duration::ZERO };
             self.scanned = None;
         }
         if self.scanned.is_none_or(|t| t.elapsed() >= RESCAN) {
@@ -891,23 +897,27 @@ impl Controllers {
                 false
             }
         });
-        self.steam.retain_mut(|(id, controller)| match controller.state() {
+        self.steam.retain_mut(|(id, controller)| match controller.state(self.scanned, self.steam_grace) {
             Ok(Some(report)) => {
                 out.push((*id, steam_state(report)));
                 true
             }
-            Ok(None) => true,
+            Ok(None) => {
+                if controller.needs_scan() {
+                    self.scanned = None;
+                }
+                true
+            }
             Err(error) => {
-                let manual = match error.kind() {
-                    std::io::ErrorKind::Unsupported => true,
-                    std::io::ErrorKind::TimedOut => controller.has_input_node(),
-                    _ => false,
-                };
+                // Generic Puck slots have no evdev fallback. Leave them eligible
+                // for the next scan even if hidraw reports an unsupported operation.
+                let manual = controller.has_input_node()
+                    && matches!(error.kind(), std::io::ErrorKind::Unsupported | std::io::ErrorKind::TimedOut);
                 if manual {
-                    self.manual.push(controller.node.clone());
-                    tracing::warn!(path = %controller.node.display(), %error, "using evdev; hold Menu for half a second to switch modes");
+                    self.manual.push(controller.client().node.clone());
+                    tracing::warn!(path = %controller.client().node.display(), %error, "using evdev; hold Menu for half a second to switch modes");
                 } else if controller.reported() {
-                    tracing::info!(path = %controller.node.display(), %error, "Steam Controller disconnected");
+                    tracing::info!(path = %controller.client().node.display(), %error, "Steam Controller disconnected");
                 }
                 false
             }
@@ -919,7 +929,7 @@ impl Controllers {
         let found = pad::scan(dev, sys);
         let (clients, has_grips) = pad::steam_interfaces(dev, sys, false);
         self.has_steam_grips = has_grips;
-        self.manual.retain(|node| node.exists());
+        self.manual.retain(|node| found.iter().any(|pad| pad.steam_client() == Some(node)));
         self.failures.retain(|node, _| found.iter().any(|f| f.event == *node) || clients.iter().any(|c| c.node == *node));
         self.left_out
             .retain(|p| found.iter().any(|f| f.event == *p));
@@ -935,8 +945,13 @@ impl Controllers {
                 .iter()
                 .any(|f| f.idle_joystick() && f.event == pad.path())
         });
+        let slots = if has_grips || found.iter().any(|pad| steam_virtual::is_virtual(pad.vendor, pad.product)) {
+            steam_virtual::read().unwrap_or_default()
+        } else {
+            String::new()
+        };
         if self.focused {
-            self.open_steam(&clients, &found, ignored);
+            self.open_steam(&clients, &found, ignored, &slots);
         }
         for entry in found {
             if entry.idle_joystick() {
@@ -968,7 +983,7 @@ impl Controllers {
             let seated = self.pads.iter().position(|p| p.path() == entry.event);
             if let Some(node) = entry.steam_client()
                 && !self.manual.iter().any(|path| path == node)
-                && (!self.focused || self.steam.iter().any(|(_, pad)| pad.node == node))
+                && (!self.focused || self.steam.iter().any(|(_, pad)| pad.client().node == node))
             {
                 continue;
             }
@@ -1008,25 +1023,16 @@ impl Controllers {
             }
         }
         // Last, for the pads of this scan as well.
-        self.refresh_steam_virtual_prompts();
+        self.refresh_steam_virtual_prompts(&slots);
     }
 
-    fn refresh_steam_virtual_prompts(&mut self) {
-        if !self
-            .pads
-            .iter()
-            .any(|p| steam_virtual::is_virtual(p.pad.found.vendor, p.pad.found.product))
-        {
-            return;
-        }
-        // A file that cannot be read says as little as an empty one.
-        let text = steam_virtual::read().unwrap_or_default();
+    fn refresh_steam_virtual_prompts(&mut self, text: &str) {
         for pad in &mut self.pads {
             if !steam_virtual::is_virtual(pad.pad.found.vendor, pad.pad.found.product) {
                 continue;
             }
-            pad.stands_for = steam_virtual::ids(&text, &pad.pad.found.name);
-            if let Some(prompts) = steam_virtual::refresh(&text, &pad.pad.found.name)
+            pad.stands_for = steam_virtual::ids(text, &pad.pad.found.name);
+            if let Some(prompts) = steam_virtual::refresh(text, &pad.pad.found.name)
                 && prompts != pad.prompts
             {
                 tracing::info!(
@@ -1046,12 +1052,38 @@ impl Controllers {
         self.failures.insert(node.to_path_buf(), refusal.clone()) == Some(refusal)
     }
 
-    fn open_steam(&mut self, clients: &[pad::SteamClient], found: &[Found], ignored: &[(u16, u16)]) {
+    fn open_steam(&mut self, clients: &[pad::SteamClient], found: &[Found], ignored: &[(u16, u16)], slots: &str) {
+        // A Puck can have a different PID from the pad Steam lists. Respect a
+        // pending mapping even before its virtual device appears. A known pad
+        // of a different family can coexist with a native Steam Controller.
+        let virtuals = || found.iter().filter(|pad| steam_virtual::is_virtual(pad.vendor, pad.product));
+        let mut incomplete = false;
+        let remapped = ignored.iter().copied().any(steam::grips::matches_ids)
+            || steam_virtual::slots(slots).any(|(slot, ids)| match ids {
+                Some(ids) => steam::grips::matches_ids(ids),
+                None => !virtuals().any(|pad| steam_virtual::slot(&pad.name) == Some(slot)),
+            })
+            || virtuals().any(|pad| {
+                if steam_virtual::ids(slots, &pad.name).is_some() {
+                    return false;
+                }
+                // Tolerate one mid-write snapshot for an unrelated pad on
+                // the same open node. The scan clears stands_for below.
+                incomplete = true;
+                !self.pads.iter().any(|old| {
+                    old.stands_for.is_some_and(|ids| !steam::grips::matches_ids(ids))
+                        && old.pad.same_connection(pad)
+                })
+            });
+        if remapped || incomplete {
+            self.steam.retain(|(_, pad)| !pad.client().generic || (!remapped && pad.active()));
+        }
         for client in clients {
             let node = client.node.as_path();
-            if ignored.contains(&(client.vendor, client.product))
+            if (client.generic && (remapped || incomplete))
+                || ignored.contains(&(client.vendor, client.product))
                 || self.manual.iter().any(|path| path == node)
-                || self.steam.iter().any(|(_, pad)| pad.node == node)
+                || self.steam.iter().any(|(_, pad)| pad.client().node == node)
             {
                 continue;
             }
@@ -1093,7 +1125,7 @@ impl Controllers {
     /// Which connection pad `id` is, to find it among others like it. `None` for a pad that a program made.
     pub fn plugged(&self, id: u64) -> Option<Plugged> {
         match self.steam.iter().find(|(steam, _)| *steam == id) {
-            Some((_, controller)) => Some(Plugged::at(&controller.node)),
+            Some((_, controller)) => Some(Plugged::at(&controller.client().node)),
             None => self.pads.iter().find(|pad| pad.id == id)?.pad.plugged(),
         }
     }
@@ -1116,8 +1148,8 @@ impl Controllers {
     /// file can tell. The prompts do not. They show an Xbox pad where nobody knows.
     pub fn ids(&self, id: u64) -> Option<(u16, u16)> {
         let Some(pad) = self.pads.iter().find(|pad| pad.id == id) else {
-            // Read from its HID node, as only Valve's are. Which of them it is does not matter.
-            return Some((steam_virtual::VENDOR, 0));
+            let (_, pad) = self.steam.iter().find(|(seat, _)| *seat == id)?;
+            return Some((pad.client().vendor, pad.client().product));
         };
         let own = (pad.pad.found.vendor, pad.pad.found.product);
         if pad.pad.found.is_virtual() && own != (NINTENDO, JOYCOND) { pad.stands_for } else { Some(own) }
@@ -1128,9 +1160,19 @@ impl Controllers {
         self.ids(id).is_none_or(|(vendor, product)| Sony::of(vendor, product).is_some())
     }
 
-    /// The physical HID worker validates Steam's slot metadata. Never route
-    /// grip output to a second controller or take the virtual pad's inputs.
+    /// A native seat identifies its exact HID connection. Steam Input seats
+    /// instead require a unique virtual slot and a separate physical check.
     pub fn steam_grips(&self, seats: &[Option<u64>], strength: f32) -> Option<u64> {
+        if self.focused && !self.steam.is_empty() {
+            let mut candidates = self.steam.iter().filter(|(id, pad)| {
+                seats.contains(&Some(*id)) && pad.can_play_grips()
+            });
+            if let Some((id, pad)) = candidates.next() && candidates.next().is_none() {
+                return pad.route_grips(strength).then_some(*id);
+            }
+            steam::grips::route(None, strength);
+            return None;
+        }
         // All Steam Input pads look alike. Only consider taking over rumble
         // if a physical Steam Controller or receiver was also present.
         if !self.has_steam_grips {
@@ -1139,7 +1181,9 @@ impl Controllers {
         }
         let mut candidates = self.pads.iter().filter_map(|pad| {
             let found = &pad.pad.found;
-            if (found.vendor, found.product) != (0x28de, 0x11ff) {
+            if !steam_virtual::is_virtual(found.vendor, found.product)
+                || pad.stands_for.is_some_and(|ids| !steam::grips::matches_ids(ids))
+            {
                 return None;
             }
             let slot = found.name.strip_prefix("Microsoft X-Box 360 pad ")?.parse::<u8>().ok()?;

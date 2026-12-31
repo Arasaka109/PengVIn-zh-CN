@@ -181,6 +181,7 @@ enum Refusal {
     NoCard,
     Already(Driver),
     NoDesktopNvk,
+    NvkLacks(String),
     NoNvkManifest,
     Leftover(&'static str),
     NoFirmware(MissingFirmware),
@@ -199,6 +200,9 @@ impl std::fmt::Display for Refusal {
             Self::NoDesktopNvk => f.write_str(en(
                 "The desktop needs your distribution’s NVK driver first: install vulkan-nouveau, or mesa-vulkan-drivers.",
             )),
+            Self::NvkLacks(library) => {
+                write!(f, "The desktop can’t load your distribution’s NVK driver without {library}: update the whole system first.")
+            }
             Self::NoNvkManifest => f.write_str(en(
                 "The desktop can’t find your distribution’s NVK driver: its nouveau_icd file is missing from /usr/share/vulkan/icd.d.",
             )),
@@ -233,6 +237,8 @@ impl std::fmt::Display for Refusal {
 /// What a switch needs from the machine, read before anyone is logged out.
 struct Machine {
     desktop_nvk: bool,
+    /// A library that keeps every NVK of the desktop from loading.
+    nvk_lacks: Option<String>,
     nvk_library: bool,
     /// A variable in the desktop's session that keeps NVK from it.
     leftover: Option<&'static str>,
@@ -365,7 +371,13 @@ fn refusal(cards: &[Driver], to: Driver, machine: &Machine) -> Option<Refusal> {
         Some(Refusal::Unsigned)
     } else if to != Driver::Nvidia && !machine.desktop_nvk {
         // On recent cards Mesa's OpenGL for Nouveau runs on NVK, so without it the desktop starts with a dark screen.
-        Some(if machine.nvk_library { Refusal::NoNvkManifest } else { Refusal::NoDesktopNvk })
+        Some(if let Some(library) = &machine.nvk_lacks {
+            Refusal::NvkLacks(library.clone())
+        } else if machine.nvk_library {
+            Refusal::NoNvkManifest
+        } else {
+            Refusal::NoDesktopNvk
+        })
     } else if let Some(name) = machine.leftover.filter(|_| to != Driver::Nvidia) {
         Some(Refusal::Leftover(name))
     } else {
@@ -389,9 +401,18 @@ fn within(host: &Path, path: &Path) -> PathBuf {
     host.join(path.strip_prefix("/").unwrap_or(path))
 }
 
+fn system_manifests(host: &Path) -> impl Iterator<Item = PathBuf> {
+    SYSTEM_ICD_DIRS.iter().flat_map(move |dir| manifests(&within(host, Path::new(dir))))
+}
+
 /// The manifests of the system's NVK for the desktop, not of PengVIn's own build.
 fn desktop_nvk(host: &Path) -> Vec<PathBuf> {
-    SYSTEM_ICD_DIRS.iter().flat_map(|dir| manifests(&within(host, Path::new(dir)))).filter(|manifest| is_nvk(host, manifest)).collect()
+    system_manifests(host).filter(|manifest| loads_nvk(host, manifest)).collect()
+}
+
+/// The library that the system's NVK lacks, where none loads.
+fn nvk_lacks(host: &Path) -> Option<String> {
+    system_manifests(host).filter_map(|manifest| nvk_library(host, &manifest)).find_map(|library| lacks(host, &library))
 }
 
 /// Some systems have the library without its manifest, as Bazzite's image for NVIDIA cards does.
@@ -403,36 +424,50 @@ fn manifests(dir: &Path) -> Vec<PathBuf> {
     std::fs::read_dir(dir).into_iter().flatten().flatten().map(|entry| entry.path()).collect()
 }
 
-/// Whether a Vulkan manifest names a 64-bit NVK. The desktop cannot load a 32-bit one and would draw on the processor.
-fn is_nvk(host: &Path, manifest: &Path) -> bool {
+/// Whether a Vulkan manifest names an NVK that the desktop can load. Without one it would draw on the processor.
+fn loads_nvk(host: &Path, manifest: &Path) -> bool {
+    nvk_library(host, manifest).is_some_and(|library| lacks(host, &library).is_none())
+}
+
+/// The 64-bit NVK that a Vulkan manifest names. The desktop cannot load a 32-bit one.
+fn nvk_library(host: &Path, manifest: &Path) -> Option<PathBuf> {
     if manifest.extension().is_none_or(|ext| ext != "json") || !manifest.is_file() {
-        return false;
+        return None;
     }
-    let Some(data) = std::fs::read(manifest).ok().and_then(|text| serde_json::from_slice::<serde_json::Value>(&text).ok()) else {
-        return false;
-    };
+    let data = serde_json::from_slice::<serde_json::Value>(&std::fs::read(manifest).ok()?).ok()?;
     let icd = &data["ICD"];
     if icd["library_arch"].as_str().is_some_and(|arch| arch != "64") {
-        return false;
+        return None;
     }
-    let Some(library) = icd["library_path"].as_str().map(Path::new) else { return false };
+    let library = Path::new(icd["library_path"].as_str()?);
     if !library.file_name().is_some_and(|name| name.to_string_lossy().starts_with("libvulkan_nouveau.so")) {
-        return false;
+        return None;
     }
+    let found = |path: PathBuf| is_64_bit(&path).then_some(path);
     if library.is_absolute() {
-        return is_64_bit(&within(host, library));
+        return found(within(host, library));
     }
     if library.components().count() > 1 {
-        return manifest.parent().is_some_and(|dir| is_64_bit(&dir.join(library)));
+        return found(manifest.parent()?.join(library));
     }
-    if LIBRARY_DIRS.iter().any(|dir| is_64_bit(&within(host, Path::new(dir)).join(library))) {
-        return true;
-    }
-    let Ok(cache) = tool::on_host("ldconfig").arg("-p").output() else { return false };
-    String::from_utf8_lossy(&cache.stdout).lines().any(|line| {
-        let Some((entry, file)) = line.split_once(" => ") else { return false };
-        entry.split_whitespace().next().map(Path::new) == Some(library) && is_64_bit(&within(host, Path::new(file)))
-    })
+    // The loader takes the one in its cache, whatever else lies in the folders.
+    let cache = tool::on_host("ldconfig").arg("-p").output().map(|cache| cache.stdout).unwrap_or_default();
+    let cached = String::from_utf8_lossy(&cache).lines().find_map(|line| {
+        let (entry, file) = line.split_once(" => ")?;
+        if entry.split_whitespace().next().map(Path::new) == Some(library) { found(within(host, Path::new(file))) } else { None }
+    });
+    cached.or_else(|| LIBRARY_DIRS.iter().find_map(|dir| found(within(host, Path::new(dir)).join(library))))
+}
+
+/// The first library that `library` needs and the host lacks, `None` also where `ldd` cannot say. The loader prints the
+/// list without starting anything in them, and `ldd` succeeds even with some missing.
+fn lacks(host: &Path, library: &Path) -> Option<String> {
+    let library = Path::new("/").join(library.strip_prefix(host).ok()?);
+    // The launcher may have library folders of its own, which the desktop doesn't. The same goes for an `ldd` from Nix
+    // or Conda, so this names the system's.
+    let ldd = ["-u", "LD_LIBRARY_PATH", "-u", "LD_PRELOAD", "timeout", "-s", "KILL", "2", "/usr/bin/ldd"];
+    let out = tool::on_host("env").args(ldd).arg(library).output().ok()?;
+    String::from_utf8_lossy(&out.stdout).lines().find_map(|line| Some(line.trim().strip_suffix(" => not found")?.to_owned()))
 }
 
 fn is_64_bit(library: &Path) -> bool {
@@ -453,7 +488,7 @@ fn leftover(host: &Path, nvk: &[PathBuf], session: &HashMap<String, String>) -> 
         Some((_, value)) => listed(value)
             .into_iter()
             .flat_map(|path| if path.is_dir() { manifests(&path) } else { vec![path] })
-            .filter(|manifest| is_nvk(host, manifest))
+            .filter(|manifest| loads_nvk(host, manifest))
             .collect(),
         None => nvk.to_vec(),
     };
@@ -520,21 +555,25 @@ fn has_screen(gpu: &Gpu) -> bool {
 }
 
 /// What to tell the player when the processor draws the launcher, and so the desktop, with Nouveau loaded. The text may
-/// name the variable beside it.
-pub fn drawn_by_processor() -> Option<(&'static str, &'static str)> {
+/// name the library or the variable beside it.
+pub fn drawn_by_processor() -> Option<(&'static str, String)> {
     if !Path::new("/sys/module/nouveau").exists() {
         return None;
     }
     let host = tool::host();
     let nvk = desktop_nvk(&host);
-    Some(if nvk.is_empty() && has_nvk_library(&host) {
-        (en("Your desktop can’t use your graphics card: NVK’s nouveau_icd file is missing from /usr/share/vulkan/icd.d."), "")
-    } else if nvk.is_empty() {
-        (en("Your desktop can’t use your graphics card: install vulkan-nouveau, or mesa-vulkan-drivers."), "")
+    Some(if nvk.is_empty() {
+        if let Some(library) = nvk_lacks(&host) {
+            (en("Your desktop can’t use your graphics card without {name}: update the whole system."), library)
+        } else if has_nvk_library(&host) {
+            (en("Your desktop can’t use your graphics card: NVK’s nouveau_icd file is missing from /usr/share/vulkan/icd.d."), String::new())
+        } else {
+            (en("Your desktop can’t use your graphics card: install vulkan-nouveau, or mesa-vulkan-drivers."), String::new())
+        }
     } else if let Some(name) = leftover(&host, &nvk, &own()) {
-        (en("Your desktop can’t use your graphics card: remove {name}, then log in again."), name)
+        (en("Your desktop can’t use your graphics card: remove {name}, then log in again."), name.to_owned())
     } else {
-        (en("Your desktop can’t use your graphics card, so the processor draws it slowly."), "")
+        (en("Your desktop can’t use your graphics card, so the processor draws it slowly."), String::new())
     })
 }
 
@@ -738,9 +777,19 @@ const KEEP: &str = "/run/pengvin-driver-keep";
 const BACK: &str = "/run/pengvin-driver-back";
 const UNDONE: &str = "/run/pengvin-driver-undone";
 const HIDDEN: &str = "/run/pengvin-driver-hidden";
+/// The text logins the switch masks, one unit a line.
+const GETTYS: &str = "/run/pengvin-driver-gettys";
+/// What the service runs when it ends. A file, because systemd 252 writes `\;` for each `;` of a command when it
+/// reloads.
+const AFTER: &str = "/run/pengvin-driver-after";
 const FIRMWARE: &str = "/run/pengvin-firmware";
 /// The folder the kernel looks for firmware in first.
 const FIRMWARE_PATH: &str = "/sys/module/firmware_class/parameters/path";
+/// How long the desktop has to stay open after login. One that cannot start can take some seconds to end.
+const STAY_SECONDS: u32 = 15;
+/// Shell functions: the sessions there are, and one property of one.
+const SESSIONS: &str = r#"sessions() { timeout 5 loginctl list-sessions --no-legend 2>/dev/null | while read -r id _; do echo "$id"; done | tr '\n' ' '; }
+about() { timeout 5 loginctl show-session "$1" -p "$2" --value 2>/dev/null; }"#;
 /// The service that restarts the PC when a switch to Nouveau is not confirmed, and the script it runs.
 const WATCH_UNIT: &str = "pengvin-driver-watch";
 const WATCH: &str = "/run/pengvin-driver-watch.sh";
@@ -751,14 +800,29 @@ const ANSWER: &str = "/run/pengvin-driver-answer";
 /// How long the switch may take, and going back to the old driver after it failed.
 const SWITCH_SECONDS: u32 = 120;
 /// How long the question whether to keep the driver waits for an answer.
-const ANSWER_SECONDS: u32 = 30;
+const ANSWER_SECONDS: u32 = 60;
 /// How long the login screen waits for a login.
 const LOGIN_SECONDS: u32 = 90;
+/// How long Enter alone does not go back once the text console asks: a monitor can still be waking up, and the press may
+/// have been meant for something before it.
+const ENTER_SECONDS: u32 = 5;
+
+/// Whether packages are being installed. That blocks the shutdown as root, and cut off, it can leave a system that does
+/// not start any more. When logind does not answer in time, its last answer counts.
+const INSTALLS: &str = r#"installing="" answered=""
+installs() {
+    if blocks=$(timeout 2 busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager ListInhibitors 2>/dev/null); then
+        answered=1 installing=""
+        printf '%s\n' "$blocks" | grep -qE '"([^"]*:)?shutdown(:[^"]*)?" "[^"]*" "[^"]*" "block" 0 ' && installing=1
+    fi
+    [ -n "$installing" ]
+}
+"#;
 
 /// Restarts the PC once the time in the file `$1` is over, whatever the switch, the screen or the desktop do. Without
 /// that file the switch is settled. The restart is forced when the normal one does not get through in 30 seconds, as
 /// with a driver that hangs. A hardware watchdog does the same when the whole kernel stops, where the PC has one that
-/// can be stopped again and nothing else uses it.
+/// can be stopped again and nothing else uses it. Runs after `INSTALLS`.
 const WATCHER: &str = r#"set -u
 due=$1
 dog=""
@@ -777,15 +841,19 @@ while [ -e "$due" ]; do
     sleep 1
 done
 if [ ! -e "$due" ]; then feed V; exit 0; fi
-# A package installation blocks the shutdown as root. Cut off, it can leave a system that does not start any more.
-installs() {
-    timeout 2 busctl call org.freedesktop.login1 /org/freedesktop/login1 org.freedesktop.login1.Manager ListInhibitors 2>/dev/null |
-        grep -qE '"([^"]*:)?shutdown(:[^"]*)?" "[^"]*" "[^"]*" "block" 0 '
-}
-tries=600
-while [ $tries -gt 0 ] && installs; do
-    [ $tries -lt 600 ] || echo "pengvin driver: the restart waits for a package installation"
+# As long as logind has not answered once, an installation can be running.
+tries=10
+while ! installs && [ -z "$answered" ] && [ $tries -gt 0 ]; do
     tries=$((tries - 1))
+    feed .
+    sleep 1
+done
+read -r up rest < /proc/uptime
+until=$((${up%%.*} + 600))
+told=""
+while installs && read -r up rest < /proc/uptime && [ "${up%%.*}" -lt "$until" ]; do
+    [ -n "$told" ] || echo "pengvin driver: the restart waits for a package installation"
+    told=1
     feed .
     sleep 1
 done
@@ -838,14 +906,18 @@ fn slot_name(name: &str) -> bool {
 /// Other programs can load NVIDIA's driver at any moment. Such a load can block the unloading of that driver or make
 /// loading it fail, so on the way back to it Nouveau is unloaded first, and going back is tried a few times.
 ///
+/// systemd offers a text login on an empty console once it shows, and that of a closed desktop is empty. The text login
+/// then owns the console, and the login manager cannot open the next desktop there. So `reserve` masks it, and
+/// [`unmask`] ends that.
+///
 /// A switch to Nouveau then has to be confirmed twice, because only somebody who sees the screen can do that: on the text
-/// console before the login screen starts, and in a window (`driver-confirm`) after the login. "Go back" is marked first,
-/// so pressing Enter at a dark screen goes back. Without an answer in `ANSWER_SECONDS`, or a login in `LOGIN_SECONDS`,
+/// console before the login screen starts, and in a window on every monitor (`driver-confirm`) after the login. "Go back" is marked first,
+/// so pressing Enter at a dark screen goes back after a few seconds. Without an answer in `ANSWER_SECONDS`, or a login in `LOGIN_SECONDS`,
 /// `WATCHER` restarts the PC, which loads the driver it always starts with. It runs before anything is switched, so it
 /// also does that when the switch itself hangs. `pengvin driver keep` confirms from anywhere, and `pengvin driver nvidia`
 /// goes back without a restart. A PC without a keyboard is only asked on the desktop, and one without a login screen only
-/// on the console. `program` is this program for the window, or empty where it has none: a login only keeps
-/// the driver there after an answer on the console.
+/// on the console. `program` is this program for the window, or empty where it has none. Without the window,
+/// keeping the driver needs a console answer and a desktop that stays open for `STAY_SECONDS`.
 /// A switch to NVIDIA's driver, which every restart loads anyway, does not ask. `cards` pairs each card with the driver it
 /// goes back to. `root` is empty on a real machine.
 ///
@@ -887,6 +959,7 @@ fn script(
     let to = to.name();
     let dm = u8::from(display_manager);
     let icds = SYSTEM_ICD_DIRS.join(" ");
+    let after = unmask();
     let program = quoted(program);
     format!(
         r#"set -u
@@ -896,6 +969,7 @@ keep="$root{KEEP}"
 back="$root{BACK}"
 undone="$root{UNDONE}"
 hidden="$root{HIDDEN}"
+gettys="$root{GETTYS}"
 record={record}
 folder={folder}
 firmware="$root{FIRMWARE}"
@@ -911,7 +985,6 @@ saved="$root/run/pengvin-driver-previous.ko"
 due="$root{DUE}"
 watch="$root{WATCH}"
 answer="$root{ANSWER}"
-program={program}
 staged=""
 log() {{ echo "pengvin driver: $*"; }}
 slots() {{ for c in $cards; do echo "$c" | sed 's/=.*//'; done; }}
@@ -989,11 +1062,16 @@ insmod_nouveau() {{
     fi
     insmod "$1"
 }}
+load_module() {{
+    for needed in $(modinfo -F depends "$1" | tr , ' '); do modprobe "$needed" || return 1; done
+    insmod_nouveau "$1"
+}}
 load_file() {{
     chcon -t modules_object_t "$incoming" 2>/dev/null
-    modprobe -a $(modinfo -F depends "$incoming" | tr , ' ') && insmod_nouveau "$incoming" && mv -f "$incoming" "$root{ACTIVE}"
+    load_module "$incoming" && mv -f "$incoming" "$root{ACTIVE}"
 }}
-load() {{ case $1 in nvidia) modprobe nvidia_drm && modprobe nvidia_uvm ;; nouveau) modprobe nouveau ;; file) load_file ;; none) true ;; esac && probe; }}
+# Linux's own Nouveau is loaded from its file too: Ubuntu's package of NVIDIA's driver keeps modprobe from loading it by name.
+load() {{ case $1 in nvidia) modprobe nvidia_drm && modprobe nvidia_uvm ;; nouveau) loaded nouveau || load_module "$(modinfo -n nouveau)" || loaded nouveau ;; file) load_file ;; none) true ;; esac && probe; }}
 fenced() {{
     links=$(cd "$root/proc" && find [0-9]*/task/[0-9]*/fd /dev/null -lname anon_inode:sync_file -o -lname "${{fresh}}anon_inode:syncobj_file" -o -lname "$fresh/dev/dri/*" -o -lname "$fresh/dmabuf:*" -o -path /dev/null 2>/dev/null)
     case $links in *"/dev/null") echo "$links" | sed '$d; s,/.*,,' | sort -u ;; *) return 1 ;; esac
@@ -1281,7 +1359,7 @@ load_back() {{
         return "$loaded_back"
     fi
     if ! loaded nouveau; then
-        modprobe -a $(modinfo -F depends "$saved" | tr , ' ') && insmod_nouveau "$saved"
+        load_module "$saved"
     fi
     if [ "$(cat "$root/sys/module/nouveau/version" 2>/dev/null)" = "$previous" ]; then
         probe
@@ -1393,13 +1471,55 @@ show() {{
     done; done
     rm -rf "$hidden"
 }}
+{SESSIONS}
+reserve() {{
+    [ -s "$root{AFTER}" ] || return 0
+    for id in $(sessions); do
+        case $(about "$id" Type) in wayland|x11) ;; *) continue ;; esac
+        vt=$(about "$id" VTNr)
+        [ "${{vt:-0}}" != 0 ] && ! systemctl is-active -q "getty@tty$vt.service" || continue
+        for unit in "getty@tty$vt.service" "autovt@tty$vt.service"; do
+            # The player's own mask stays. systemd calls both names masked when only one is, and still starts the other.
+            [ ! -e "$root/run/systemd/system/$unit" ] && [ ! -L "$root/run/systemd/system/$unit" ] || continue
+            echo "$unit" >> "$gettys" || continue
+            systemctl mask --runtime -q "$unit"
+        done
+    done
+}}
 services="nvidia-persistenced nvidia-powerd"
+# NVIDIA's persistence daemon can lock itself up when it is asked to stop. systemd would wait 90 seconds before it kills it.
+stop_service() {{
+    timeout 10 systemctl stop "$1" 2>/dev/null
+    [ $? = 124 ] || return 0
+    log "$1 does not stop, so it is killed"
+    systemctl kill -s KILL "$1" 2>/dev/null
+    systemctl stop "$1" 2>/dev/null
+}}
+# KDE's loading screen waits for a new ksmserver, and the old one outlives its desktop when a service needs
+# graphical-session.target. This prints the inode and path of its cgroup if it is the only one and logind says that its
+# user is $1. A new ksmserver gets a new cgroup.
+ksmserver() {{
+    state=$1
+    set -- "$root"/sys/fs/cgroup/user.slice/user-*.slice/user@*.service/session.slice/plasma-ksmserver.service
+    [ $# = 1 ] && [ -d "$1" ] || return 1
+    user=${{1#*/user@}}
+    said=$(timeout -s KILL 2 loginctl show-user "${{user%%.service/*}}" -p State 2>/dev/null) || return 1
+    echo "$said" | grep -qxE "State=($state)" && stat -c '%i %n' "$1"
+}}
 around() {{
     stopped_sys=""
-    for unit in $services; do systemctl stop "$unit" 2>/dev/null; done
+    [ {dm} = 0 ] || reserve
+    for unit in $services; do stop_service "$unit"; done
+    kde=""
+    [ {dm} = 0 ] || kde=$(ksmserver 'active|online')
     [ {dm} = 0 ] || systemctl stop display-manager
     fresh=""
     close
+    # A stop would hold up the next login while the old ksmserver still closes. From inside its folder, the kill cannot
+    # reach a new one.
+    if [ -n "$kde" ] && [ "$(ksmserver 'lingering|closing')" = "$kde" ]; then
+        (cd "${{kde#* }}" && [ "$(stat -c %i .)" = "${{kde%% *}}" ] && echo 1 > cgroup.kill) 2>/dev/null
+    fi
     [ {dm} = 0 ] || stop_fenced
     if unfenced; then
         fresh=-
@@ -1426,7 +1546,7 @@ allow() {{ echo $(($(uptime) + $1)) > "$due.new" && mv -f "$due.new" "$due"; }}
 guard() {{
     systemctl stop {WATCH_UNIT} 2>/dev/null
     allow {SWITCH_SECONDS} && (umask 077; cat > "$watch") <<'WATCH' || return 1
-{WATCHER}WATCH
+{INSTALLS}{WATCHER}WATCH
     rm -f "$due.on"
     # It is not part of the normal shutdown, which would wait for it.
     systemd-run --unit={WATCH_UNIT} --collect --quiet -p DefaultDependencies=no -p Conflicts=shutdown.target /bin/sh "$watch" "$due" || return 1
@@ -1463,6 +1583,7 @@ confirm() {{
     enter=$(printf '\r')
     choice=back
     said=""
+    chosen=""
     end=$(($(uptime) + {ANSWER_SECONDS}))
     while left=$((end - $(uptime))) && [ "$left" -gt 0 ]; do
         # This file settles the whole switch, so it stays for the loop after the login screen's start.
@@ -1476,10 +1597,10 @@ confirm() {{
         printf '\r\n  %s\r\n' "Confirm driver switch" "Your PC restarts with its old driver in $left seconds." "" "$buttons" "" "Choose with the arrow keys, then press Enter." > "$tty"
         key=$(dd if="$tty" bs=8 count=1 2>/dev/null; echo .)
         case ${{key%.}} in
-            "$esc[D"|"$esc[A") choice=keep ;;
-            "$esc[C"|"$esc[B") choice=back ;;
-            "$tab") [ $choice = keep ] && choice=back || choice=keep ;;
-            "$enter") said=1; break ;;
+            "$esc[D"|"$esc[A") choice=keep chosen=1 ;;
+            "$esc[C"|"$esc[B") choice=back chosen=1 ;;
+            "$tab") chosen=1; [ $choice = keep ] && choice=back || choice=keep ;;
+            "$enter") if [ -n "$chosen" ] || [ "$left" -le $(({ANSWER_SECONDS} - {ENTER_SECONDS})) ]; then said=1; break; fi ;;
         esac
     done
     [ -n "$said" ] || choice=back
@@ -1504,8 +1625,22 @@ ask_desktop() {{
         setpriv --reuid "$1" --regid "$(id -g "$1")" --init-groups xargs -0 sh -c 'program=$1; left=$2; shift 2; exec env -i PATH=/usr/bin:/bin SLINT_BACKEND=winit-software "$@" "$program" driver-confirm "$left"' sh "$program" "$left" > "$answer" 2>/dev/null &
     asking=$!
 }}
-sessions() {{ loginctl list-sessions --no-legend 2>/dev/null | while read -r id _; do echo "$id"; done | tr '\n' ' '; }}
+# Whether a splash or a lock screen covers the desktop, where nobody sees the question. Most desktops tell logind, and
+# Light Locker switches to another screen. Xfce, MATE and older Cinnamon only answer on the user's bus. The rest goes by
+# name, as their files in /proc can belong to root. The window itself finds out about any other one.
+covered() {{
+    ! loginctl show-session "$session" -p LockedHint -p Active 2>/dev/null | grep -qxE 'LockedHint=yes|Active=no' || return 0
+    for desktop in xfce mate cinnamon; do
+        case $(setpriv --reuid "$user" --regid "$(id -g "$user")" --init-groups env -i PATH=/usr/bin:/bin XDG_RUNTIME_DIR="/run/user/$user" \
+            busctl --user --auto-start=no --timeout=1 call org.$desktop.ScreenSaver /org/$desktop/ScreenSaver org.$desktop.ScreenSaver GetActive 2>/dev/null) in
+            "b true") return 0 ;;
+        esac
+    done
+    find "$root/proc" -maxdepth 2 -path '*/[0-9]*/comm' -exec grep -lxE '(ksplashqml|kscreenlocker|swaylock|hyprlock|gtklock|waylock|i3lock).*' {{}} + 2>/dev/null | grep -q .
+}}
 rm -f "$keep" "$back" "$undone"
+cat > "$root{AFTER}" << 'END'
+{after}END
 finish() {{
     withdraw
     if ! any_on nouveau && ! loaded nouveau; then
@@ -1561,6 +1696,12 @@ if ! prepare_firmware; then
     echo firmware > "$undone"
     exit 1
 fi
+# The switch closes the terminal or the store that installs them.
+{INSTALLS}if installs; then
+    log "packages are being installed, so nothing changed"
+    echo install > "$undone"
+    exit 1
+fi
 mark="pengvin driver: switch $$"
 [ -z "$record" ] || echo "$mark" > "$root/dev/kmsg"
 if [ {waits} = 1 ] && ! guard; then
@@ -1576,7 +1717,9 @@ fi
 [ {dm} = 1 ] || [ -z "$confirmed" ] || kept "confirmed on the console"
 allow {LOGIN_SECONDS}
 user=""
+stable=""
 shown=""
+opened=""
 failed=0
 while [ "$(uptime)" -lt "$(cat "$due")" ]; do
     sleep 1
@@ -1585,24 +1728,37 @@ while [ "$(uptime)" -lt "$(cat "$due")" ]; do
     if [ -z "$user" ]; then
         for id in $(sessions); do
             case " $before " in *" $id "*) continue ;; esac
-            [ "$(loginctl show-session "$id" -p Class --value)" = user ] || continue
-            [ "$(loginctl show-session "$id" -p Remote --value)" != yes ] || continue
-            case $(loginctl show-session "$id" -p Type --value) in wayland|x11) ;; *) continue ;; esac
+            [ "$(about "$id" Class)" = user ] || continue
+            [ "$(about "$id" Remote)" = no ] || continue
+            case $(about "$id" Type) in wayland|x11) ;; *) continue ;; esac
+            case $(about "$id" State) in active|online) ;; *) continue ;; esac
             # Only the person who asked for the switch is asked, as the window is their program. Root's is anyone's.
-            who=$(loginctl show-session "$id" -p User --value)
+            who=$(about "$id" User) || continue
             case {uid} in 0|"$who") user=$who ;; *) continue ;; esac
+            session=$id
+            program={program}
             # Steam's gaming mode has no place for the window.
-            case $(loginctl show-session "$id" -p Desktop --value) in *gamescope*|*steam*) program="" ;; esac
+            case $(about "$id" Desktop) in *gamescope*|*steam*) program="" ;; esac
         done
         [ -n "$user" ] || continue
         if ! setpriv --reuid "$user" --regid "$(id -g "$user")" --init-groups test -x "$program"; then program=""; fi
-        # A login alone does not show that anyone sees the desktop: gaming mode logs in by itself.
-        if [ -z "$program" ] && [ -n "$confirmed" ]; then kept "confirmed on the console, and someone logged in"; fi
         log "someone logged in to the desktop"
-        allow $((2 * {ANSWER_SECONDS}))
+        [ -n "$stable" ] || allow {LOGIN_SECONDS}
+        stable=$(($(uptime) + {STAY_SECONDS}))
     fi
-    [ -n "$program" ] || continue
-    if [ -z "$asking" ]; then ask_desktop "$user"; continue; fi
+    if [ -z "$program" ]; then
+        [ -n "$confirmed" ] && [ "$(uptime)" -ge "$stable" ] || continue
+        case $(about "$session" State) in
+            active|online) kept "confirmed on the console, and the desktop stayed open" ;;
+            *) user=""; failed=0 ;;
+        esac
+        continue
+    fi
+    # The countdown only starts where it can be seen. At a screen that stays dark, nobody unlocks it, and the time runs out.
+    if [ -z "$asking" ]; then
+        if ! covered && ask_desktop "$user" && [ -z "$opened" ]; then opened=1; allow {LOGIN_SECONDS}; fi
+        continue
+    fi
     # Looked at before its answer is read, as it can answer and end in between.
     open=1
     kill -0 "$asking" 2>/dev/null || open=""
@@ -1611,10 +1767,18 @@ while [ "$(uptime)" -lt "$(cat "$due")" ]; do
         *back*) restart "the driver was not kept on the desktop" ;;
         shown*) [ -n "$shown" ] || {{ shown=1; allow $(({ANSWER_SECONDS} + 5)); }} ;;
     esac
+    if covered; then
+        # The window is a child of this one. It would go on counting, so the next one gets an answer file of its own.
+        kill $(cat "$root/proc/$asking/task/$asking/children" 2>/dev/null) "$asking" 2>/dev/null
+        rm -f "$answer"
+        asking="" shown="" opened=""
+        allow {LOGIN_SECONDS}
+        continue
+    fi
     if [ -z "$open" ]; then
         asking=""
         [ -n "$shown" ] || failed=$((failed + 1))
-        if [ $failed -ge 5 ] && [ -n "$confirmed" ]; then kept "confirmed on the console, as the window does not open"; fi
+        if [ $failed -ge 5 ] && [ -n "$confirmed" ]; then program=""; fi
     fi
 done
 if [ "$(uptime)" -ge "$(cat "$due")" ]; then
@@ -1625,6 +1789,71 @@ log "going back as asked, so each card goes back to the driver it had"
 reason=
 around restore || returned || restart "the old driver did not come back"
 log "went back as asked"
+"#
+    )
+}
+
+/// Lets systemd offer the text logins again that the switch masked. It runs when the switch's service ends, also when
+/// it was killed. The text login starts together with the login manager, so this waits until that shows something.
+fn unmask() -> String {
+    format!(
+        r#"rm -f {AFTER}
+[ -e {GETTYS} ] || exit 0
+{SESSIONS}
+# The time since the start, because the clock can be set back.
+now() {{ read -r up _ < /proc/uptime; echo "${{up%.*}}"; }}
+end=$(($(now) + 30))
+waiting() {{ [ "$(now)" -lt $end ]; }}
+shown() {{
+    waiting || return 1
+    for id in $(sessions); do
+        waiting || return 1
+        case $(about "$id" Type) in wayland|x11) ;; *) continue ;; esac
+        waiting || return 1
+        vt=$(about "$id" VTNr)
+        waiting || return 1
+        [ "${{vt:-0}}" = 0 ] || [ "$(about "$id" State)" = closing ] || return 0
+    done
+    return 1
+}}
+remove_links() {{ while read -r unit; do rm -f "/run/systemd/system/$unit"; done < {GETTYS}; }}
+while waiting; do
+    # A soft reboot keeps /run. systemd is ending itself then, so the links go without it.
+    if [ "$(systemctl is-system-running)" = stopping ]; then
+        remove_links
+        rm -f {GETTYS}
+        exit 0
+    fi
+    sleep 1
+    shown && break
+done
+sleep 2
+xargs -r systemctl unmask --runtime -q < {GETTYS} || {{ remove_links; systemctl daemon-reload; }}
+rm -f {GETTYS}
+"#
+    )
+}
+
+/// What `go_back` ends with if the switch was kept before it heard the request.
+const ALREADY_KEPT: i32 = 113;
+/// And if the switch neither heard it nor ended within 20 seconds, as when `loginctl` hangs.
+const UNHEARD: i32 = 114;
+
+/// Asks the waiting switch to go back, and waits until it has heard that or ended: it can be kept at any moment, such as
+/// while the password is typed.
+fn go_back() -> String {
+    format!(
+        r#"touch {BACK} || exit 1
+for _ in $(seq 100); do
+    sleep 0.2
+    [ -e {BACK} ] && [ ! -e {UNDONE} ] || exit 0
+    systemctl is-active -q {UNIT} && continue
+    # Not kept while the time still runs: the PC restarts with its old driver. The watcher ends a moment after a kept
+    # switch, and a killed one can leave the file behind.
+    [ -e {DUE} ] && systemctl is-active -q {WATCH_UNIT} || exit {ALREADY_KEPT}
+    exit 0
+done
+exit {UNHEARD}
 "#
     )
 }
@@ -1671,7 +1900,12 @@ impl Prepared {
             Some((build, _)) => vec!["/bin/sh", "-c", build, "sh"],
             None => Vec::new(),
         };
-        command.extend(["systemd-run", "--unit=pengvin-driver", "--collect", "--quiet", "/bin/sh", "-c", &self.script]);
+        command.extend(["systemd-run", "--unit=pengvin-driver", "--collect", "--quiet"]);
+        // Without a description, systemd takes the script as one, and loses `ExecStopPost` over its lines when it reloads.
+        command.push("--description=PengVIn driver switch");
+        // Some systems give a service only 10 seconds to end, and `unmask` can take more than 30.
+        command.extend(["--property=TimeoutStopSec=60", "--property=ExecStopPost=-/bin/sh /run/pengvin-driver-after"]);
+        command.extend(["/bin/sh", "-c", &self.script]);
         command
     }
 }
@@ -1701,6 +1935,10 @@ fn movable(gpus: &[Gpu]) -> Vec<(&Gpu, Driver)> {
 }
 
 fn prepare(to: Driver, module: Option<&Path>, built: Option<&Built>, firmware: Option<&Firmware>) -> Result<Prepared, String> {
+    let service = tool::on_host("systemctl").args(["is-active", UNIT]).stderr(Stdio::null()).output();
+    if service.is_ok_and(|output| output.stdout.starts_with(b"deactivating")) {
+        return Err("The last switch is still finishing. Try again in a few seconds.".to_owned());
+    }
     // The service runs in /, so a relative path would name another file there.
     let module = match module.map(|file| (file, std::fs::canonicalize(file))) {
         Some((_, Ok(file))) if file.is_file() => Some(file),
@@ -1745,13 +1983,14 @@ fn prepare(to: Driver, module: Option<&Path>, built: Option<&Built>, firmware: O
         }
     }
     let host = tool::host();
-    let nvk = desktop_nvk(&host);
+    let nvk = if to == Driver::Nvidia { Vec::new() } else { desktop_nvk(&host) };
     let leftover = if to == Driver::Nvidia { None } else { leftover(&host, &nvk, &session()) };
     // A desktop that draws on another card can keep to that card's driver.
     let on_nvidia = || desktop::card_vendor().map_or_else(|| cards.iter().any(|(gpu, _)| has_screen(gpu)), |vendor| vendor == NVIDIA);
     let machine = Machine {
         desktop_nvk: !nvk.is_empty(),
-        nvk_library: has_nvk_library(&host),
+        nvk_lacks: if to != Driver::Nvidia && nvk.is_empty() { nvk_lacks(&host) } else { None },
+        nvk_library: to != Driver::Nvidia && nvk.is_empty() && has_nvk_library(&host),
         leftover: leftover.filter(|_| on_nvidia()),
         missing: ["nvidia_drm", "nvidia_uvm", "nouveau"].into_iter().filter(|name| !module_present(name)).collect(),
         firmware: absent,
@@ -1799,7 +2038,7 @@ pub fn ask(module: Option<&Built>, firmware: Option<&Firmware>, reporter: &Repor
     }
     let mut command = tool::on_host("pkexec");
     if waiting {
-        command.args(["touch", BACK]);
+        command.args(["/bin/sh", "-c", &go_back()]);
         return as_root(command);
     }
     let to = if module.is_some() { Driver::File } else { Driver::Nvidia };
@@ -1832,7 +2071,7 @@ pub fn keep() -> Asked {
 }
 
 /// Why pkexec gave no administrator rights, where it says so. It returns 127 for every reason but a closed window.
-pub fn refused(said: &str) -> Option<&'static str> {
+fn refused(said: &str) -> Option<&'static str> {
     if said.contains("Not authorized") {
         Some(en("The password was wrong, or this account can’t act as administrator."))
     } else if said.contains("authentication agent") {
@@ -1883,6 +2122,8 @@ fn finished(child: Child) -> Asked {
     match output.status.code() {
         Some(0) => Asked::Done,
         Some(DISMISSED) => Asked::Dismissed,
+        Some(ALREADY_KEPT) => Asked::Failed(en("The driver was already kept. Switch once more to go back.").to_owned()),
+        Some(UNHEARD) => Asked::Failed(en("The switch hasn’t answered yet. Your request is still waiting.").to_owned()),
         _ => {
             let said = String::from_utf8_lossy(&output.stderr);
             tracing::warn!(status = %output.status, said = %said.trim(), "the driver switch did not start");
@@ -1918,6 +2159,7 @@ pub fn undone(switching: bool) -> Option<(&'static str, String)> {
         "replaced" => Some(en("Your previous driver didn’t start, so NVIDIA’s is running.")),
         "restart" if !programs.is_empty() => Some(en("Close {programs} or restart, then switch the driver.")),
         "restart" => Some(en("Restart your PC, then switch the driver.")),
+        "install" => Some(en("Wait until all packages are installed, then switch the driver.")),
         _ if !switching => None,
         "restore" => Some(en("PengVIn couldn’t save the current driver for recovery, so nothing changed.")),
         "firmware" => Some(en("PengVIn couldn’t use the graphics firmware, so nothing changed.")),
@@ -2044,6 +2286,15 @@ pub fn pending() -> bool {
 /// started again, so the person logs in again on the same screen.
 pub fn switch(args: Args) -> std::process::ExitCode {
     use std::io::Write;
+    let answer = match args.to {
+        Choice::Keep => Some(KEEP),
+        Choice::Nvidia => Some(BACK),
+        Choice::Nouveau => None,
+    };
+    if let Some(answer) = answer.filter(|_| args.dry_run && pending()) {
+        println!("touch {answer}");
+        return std::process::ExitCode::SUCCESS;
+    }
     let to = match (args.to, &args.module) {
         (Choice::Keep, _) => {
             if !pending() {
@@ -2057,12 +2308,26 @@ pub fn switch(args: Args) -> std::process::ExitCode {
             return std::process::ExitCode::from(10);
         }
         (Choice::Nvidia, _) if pending() => {
-            if sudo(&["touch", BACK]) {
-                println!("The cards go back to the driver they had. Log in again once the login screen shows.");
-                return std::process::ExitCode::SUCCESS;
-            }
-            eprintln!("The waiting switch could not be asked to go back.");
-            return std::process::ExitCode::from(10);
+            let asked = tool::on_host("sudo").args(["/bin/sh", "-c", &go_back()]).status();
+            return match asked.ok().and_then(|status| status.code()) {
+                Some(0) => {
+                    println!("The cards go back to the driver they had. Log in again once the login screen shows.");
+                    std::process::ExitCode::SUCCESS
+                }
+                Some(ALREADY_KEPT) => {
+                    let pengvin = pengvin_core::paths::program();
+                    eprintln!("The driver was already kept. Run `{pengvin} driver nvidia` again to go back.");
+                    std::process::ExitCode::from(2)
+                }
+                Some(UNHEARD) => {
+                    eprintln!("The switch has not answered yet. The request to go back is still waiting.");
+                    std::process::ExitCode::from(10)
+                }
+                _ => {
+                    eprintln!("The waiting switch could not be asked to go back.");
+                    std::process::ExitCode::from(10)
+                }
+            };
         }
         (_, _) if pending() => {
             let pengvin = pengvin_core::paths::program();

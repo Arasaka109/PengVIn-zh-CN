@@ -49,6 +49,10 @@ pub(super) struct Preferences {
 impl Preferences {
     fn save(&mut self, db: &Connection) -> Result<()> {
         self.epoch += 1;
+        self.persist(db)
+    }
+
+    fn persist(&self, db: &Connection) -> Result<()> {
         db.execute(
             "INSERT OR REPLACE INTO preferences VALUES(1,?1)",
             [serde_json::to_string(self)?],
@@ -122,11 +126,11 @@ impl Preferences {
 }
 
 pub(super) fn research_enabled() -> bool {
-    super::cli::development().is_none() && pengvin_mesh::Home::project().enabled()
+    super::cli::development().is_none() && pengvin_mesh::Home::project().shares_reports()
 }
 
-fn database() -> &'static str {
-    if research_enabled() {
+fn database(shared: bool) -> &'static str {
+    if shared {
         "research.sqlite"
     } else {
         "reports.sqlite"
@@ -139,13 +143,37 @@ pub(super) fn distributed(db: &Connection) -> bool {
 }
 
 pub(super) fn exists() -> bool {
-    home().join(database()).is_file()
+    sources().next().is_some()
+}
+
+pub(super) fn sources() -> impl Iterator<Item = bool> {
+    let active = research_enabled();
+    [active, !active].into_iter().filter(|&shared| {
+        (!shared || super::cli::development().is_none()) && home().join(database(shared)).is_file()
+    })
 }
 
 pub(super) fn open() -> Result<Connection> {
+    open_source(research_enabled())
+}
+
+pub(super) fn original(id: &str) -> Result<Connection> {
+    for source in sources() {
+        let db = open_source(source)?;
+        if db
+            .prepare("SELECT 1 FROM reports WHERE id=?")?
+            .exists([id])?
+        {
+            return Ok(db);
+        }
+    }
+    anyhow::bail!("Report not found.")
+}
+
+pub(super) fn open_source(shared: bool) -> Result<Connection> {
     let path = home();
     private(&path)?;
-    let mut db = Connection::open(path.join(database()))?;
+    let mut db = Connection::open(path.join(database(shared)))?;
     db.busy_timeout(Duration::from_millis(250))?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? != 3 {
@@ -195,10 +223,49 @@ pub(super) fn prefs(db: &Connection) -> Result<Preferences> {
 }
 
 pub(super) fn preferences() -> Result<Preferences> {
-    if !exists() {
+    if !home().join(database(research_enabled())).is_file() {
         return Ok(Preferences::default());
     }
     prefs(&open()?)
+}
+
+#[cfg(feature = "launcher")]
+pub fn sharing(share: bool, relay: bool) -> Result<()> {
+    let network = pengvin_mesh::Home::project();
+    if share == research_enabled() {
+        return network.configure(share, relay);
+    }
+    Access::check()?;
+    private(&home())?;
+    let guard = File::options()
+        .write(true)
+        .create(true)
+        .truncate(false)
+        .open(home().join("sender.lock"))?;
+    guard
+        .try_lock()
+        .context("Another delivery is in progress.")?;
+    let mut current = open()?;
+    let mut next = open_source(share)?;
+    let old = current.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let new = next.transaction_with_behavior(TransactionBehavior::Immediate)?;
+    let mut p = prefs(&old)?;
+    p.epoch = p.epoch.max(prefs(&new)?.epoch);
+    for db in [&old, &new] {
+        if distributed(db) {
+            let store = network.open()?;
+            let mut q = db.prepare("SELECT id FROM reports WHERE kind!='bug' AND status IN ('recording','queued','failed')")?;
+            for id in q.query_map([], |r| r.get::<_, String>(0))? {
+                store.withdraw_all(&id?)?;
+            }
+        }
+        db.execute("UPDATE reports SET status=CASE WHEN attempted=1 THEN 'unconfirmed' ELSE 'local' END,failure='' WHERE kind!='bug' AND status IN ('recording','queued','failed')", [])?;
+    }
+    p.save(&old)?;
+    p.persist(&new)?;
+    new.commit()?;
+    old.commit()?;
+    network.configure(share, relay)
 }
 
 pub(super) fn configure(choice: Option<(Consent, u64)>) -> Result<()> {
@@ -338,7 +405,7 @@ pub(super) fn follow_up(id: &str, text: &str) -> Result<()> {
         !text.trim().is_empty() && text.chars().count() <= TEXT_LIMIT,
         "Write a message of up to {TEXT_LIMIT} characters"
     );
-    let mut db = open()?;
+    let mut db = original(id)?;
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let changed = tx.execute("UPDATE reports SET retry=0,failures=0 WHERE id=?1 AND kind='bug' AND status NOT IN ('deleting','queued','local','failed','unconfirmed') AND target=?2 AND (SELECT count(*) FROM notes WHERE report=?1)<64", params![id,CHANNEL])?;
     ensure!(changed == 1, "This report cannot receive another reply");
@@ -370,12 +437,12 @@ pub(super) fn checkpoint(id: &str, body: &Envelope, finish: bool) -> Result<()> 
         return Ok(());
     }
     let bytes = encode(body)?;
-    open()?.execute("UPDATE reports SET body=?2, status=CASE WHEN ?3 THEN 'queued' ELSE 'recording' END WHERE id=?1 AND status='recording' AND target=?4", params![id,bytes,finish,CHANNEL])?;
+    original(id)?.execute("UPDATE reports SET body=?2, status=CASE WHEN ?3 THEN 'queued' ELSE 'recording' END WHERE id=?1 AND status='recording' AND target=?4", params![id,bytes,finish,CHANNEL])?;
     Ok(())
 }
 
 pub(super) fn settle(id: &str, explain: impl FnOnce(u64, &mut Stability) -> Result<()>) -> Result<()> {
-    let db = open()?;
+    let db = original(id)?;
     let found = db
         .query_row(
             "SELECT created,body FROM reports WHERE id=?1 AND kind='stability' AND status='recording' AND target=?2",
@@ -428,7 +495,7 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn snapshot() -> Result<Snapshot> {
-    if !home().join(database()).try_exists()? {
+    if !exists() {
         return Ok(Snapshot {
             invite: true,
             fields: shared_fields(None),
@@ -439,7 +506,7 @@ pub(super) fn snapshot() -> Result<Snapshot> {
     let tx = db.transaction()?;
     let prefs = prefs(&tx)?;
     let consent = prefs.effective();
-    let entries = entries(&tx, &prefs)?;
+    let mut records = entries(&tx, &prefs)?;
     let latest: Option<Vec<u8>> = if consent.performance || consent.stability {
         tx.query_row(
             "SELECT body FROM reports WHERE target=?1 AND status NOT IN ('deleting','recording')
@@ -453,13 +520,18 @@ pub(super) fn snapshot() -> Result<Snapshot> {
         None
     };
     tx.commit()?;
+    for source in sources().filter(|source| *source != distributed(&db)) {
+        let other = open_source(source)?;
+        records.extend(entries(&other, &self::prefs(&other)?)?);
+    }
+    records.sort_by_key(|r| std::cmp::Reverse(r.created));
     let changed = prefs.changed();
     Ok(Snapshot {
         epoch: prefs.epoch,
         invite: !prefs.dismissed || changed,
         changed,
         consent,
-        entries,
+        entries: records,
         fields: shared_fields(prefs.manifest),
         context: latest.and_then(|data| decode(&data).ok()?.environment),
         ..Default::default()
@@ -474,6 +546,7 @@ fn entries(db: &Connection, prefs: &Preferences) -> Result<Vec<Entry>> {
             EXISTS(SELECT 1 FROM notes WHERE report=reports.id AND sent=0)
          FROM reports ORDER BY created DESC,rowid DESC",
     )?;
+    let active = distributed(db) == research_enabled();
     let entries = stmt.query_map([], |r| {
         let kind: String = r.get(2)?;
         let status: String = r.get(3)?;
@@ -488,7 +561,8 @@ fn entries(db: &Connection, prefs: &Preferences) -> Result<Vec<Entry>> {
         let waiting = r.get::<_, u32>(11)? > 0;
         let can_retry = r.get::<_, String>(7)? == CHANNEL
             && (status == "deleting" && waiting
-                || prefs.allows(&kind)
+                || (manual || active)
+                    && prefs.allows(&kind)
                     && (status == "failed" || waiting && (status == "queued" || r.get(12)?)));
         Ok(Entry {
             sequence: r.get(9)?,
@@ -497,7 +571,11 @@ fn entries(db: &Connection, prefs: &Preferences) -> Result<Vec<Entry>> {
             id: r.get(0)?,
             created: r.get(1)?,
             kind,
-            status,
+            status: if distributed(db) && status == "sent" {
+                "shared".into()
+            } else {
+                status
+            },
             reply: r.get(4)?,
             fix_pr: r.get(5)?,
             fixed_in: r.get(6)?,
@@ -510,7 +588,7 @@ fn entries(db: &Connection, prefs: &Preferences) -> Result<Vec<Entry>> {
 }
 
 pub(super) fn inspect(id: &str, export: bool) -> Result<String> {
-    let db = open()?;
+    let db = original(id)?;
     let body: Option<Vec<u8>> =
         db.query_row("SELECT body FROM reports WHERE id=?", [id], |r| r.get(0))?;
     let compressed = body.context("Deletion requested")?;
@@ -554,10 +632,19 @@ pub(super) fn inspect(id: &str, export: bool) -> Result<String> {
 }
 
 pub(super) fn erase(id: Option<&str>) -> Result<()> {
-    if id.is_some() && !exists() {
-        return Ok(());
+    if let Some(id) = id {
+        if !exists() {
+            return Ok(());
+        }
+        return erase_from(original(id)?, Some(id));
     }
-    let mut db = open()?;
+    for source in sources() {
+        erase_from(open_source(source)?, None)?;
+    }
+    Ok(())
+}
+
+fn erase_from(mut db: Connection, id: Option<&str>) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if id.is_none() {
         prefs(&tx)?.save(&tx)?;

@@ -51,7 +51,7 @@ pub(crate) fn keep_latest(folder: &Path, protected: &[String]) {
     }
 }
 
-fn directory(path: &Path) -> bool {
+pub(crate) fn directory(path: &Path) -> bool {
     path.symlink_metadata().is_ok_and(|m| m.is_dir())
 }
 
@@ -157,7 +157,7 @@ fn disposable() -> Result<Vec<PathBuf>> {
         let name = item.file_name();
         let Some(name) = name.to_str() else { continue; };
         let path = item.path();
-        if matches!(name, "builds" | "shader-sets" | "radv" | "nvk" | "bridges")
+        if matches!(name, "builds" | "checked" | "shader-sets" | "radv" | "nvk" | "bridges")
             || (temporary(name)
                 && (path.join("base.tar").is_file() && path.join("source.diff").is_file()
                     || run_folder(&path) && !mounted(&path)))
@@ -176,6 +176,7 @@ pub fn clear_cache() -> Result<()> {
     let root = storage::cache();
     if !root.try_exists()? { return Ok(()); }
     let _lock = storage::lock(&root.join("execute.lock"))?.context("An experiment is using the cache.")?;
+    let _publication=storage::lock(&root.join("preflight.lock"))?.context("An experiment is using the cache.")?;
     let mut result = Ok(());
     for dir in disposable()? {
         unlock_overlays(&dir);
@@ -253,19 +254,20 @@ fn copy_catalog(source: &Path, destination: &Path) -> Result<()> {
     Ok(())
 }
 
-/// Whether an experiment takes `name` from the folder `relative` of the player's cache.
-fn wanted(relative: &Path, name: &str, folder: bool) -> bool {
+/// Whether an experiment takes `name` from the folder `relative` of the player's cache. `compiled` includes what only
+/// the driver that made it can use.
+fn wanted(relative: &Path, name: &str, folder: bool, compiled: bool) -> bool {
     let mut parts = relative.iter().filter_map(|part| part.to_str());
     let depth = relative.iter().count();
     match (parts.next(), parts.next()) {
         (Some("shader-objects"), None) if folder => {
             name == "translations-v1"
-                || name
+                || compiled && name
                     .strip_prefix("v2-")
                     .or_else(|| name.strip_prefix("spirv-v1-"))
                     .is_some_and(|id| model::hex(id.trim_end_matches("-merged"), 16))
         }
-        (Some("shader-objects"), None) => name == "literal-generation",
+        (Some("shader-objects"), None) => compiled && name == "literal-generation",
         (Some("shader-objects"), Some(_)) if folder => depth == 2 && model::hex(name, 2),
         (Some("shader-objects"), Some("translations-v1")) => {
             name.strip_suffix(".zst").is_some_and(|id| model::hex(id, 64))
@@ -286,24 +288,36 @@ fn wanted(relative: &Path, name: &str, folder: bool) -> bool {
 }
 
 /// Copies the shaders the player has prepared, so that an experiment only prepares what differs. The catalog says which
-/// ones are done: it is left out when a file is missing.
+/// ones are done: it is left out when a file is missing. `driver` is the folder of the driver's own cache, or `None` for
+/// a setup that runs another driver than the player.
 fn import(
     source: &Path,
     destination: &Path,
-    nvidia: bool,
+    driver: Option<&str>,
     cancel: &tokio::sync::watch::Receiver<bool>,
 ) -> Result<()> {
+    // The cache itself may be a link to another drive, what is inside it may not.
+    if !source.is_dir() {
+        return Ok(());
+    }
     let title = destination.join("PengVIn");
     let objects = title.join("shader-objects");
     storage::folder(&objects)?;
-    let catalog = source.join("shader-objects").join(CATALOG);
-    let mut complete = catalog.is_file()
+    let from = source.join("shader-objects");
+    let catalog = from.join(CATALOG);
+    let mut complete = directory(&from)
+        && catalog.symlink_metadata().is_ok_and(|m| m.is_file())
         && copy_catalog(&catalog, &objects.join(CATALOG))
             .inspect_err(|error| eprintln!("Could not reuse the shader catalog: {error:#}"))
             .is_ok();
     // The driver's own cache comes last: nothing in the catalog depends on it.
-    let driver = if nvidia { "nvidia" } else { "mesa" };
-    let mut pending = [driver, "shaders", "shader-objects"].map(PathBuf::from).to_vec();
+    // Only translations are independent of both the driver and the workload.
+    let mut pending = Vec::new();
+    if let Some(driver) = driver {
+        pending.push(PathBuf::from(driver));
+        pending.push(PathBuf::from("shaders"));
+    }
+    pending.push(PathBuf::from("shader-objects"));
     let mut budget = QUOTA / 2;
     let mut remaining = 500_000usize;
     let mut names = std::collections::HashMap::new();
@@ -312,7 +326,7 @@ fn import(
         if !directory(&dir) {
             continue;
         }
-        let needed = !relative.starts_with(driver);
+        let needed = driver.is_none_or(|driver| !relative.starts_with(driver));
         let out = title.join(&relative);
         storage::folder(&out)?;
         for entry in fs::read_dir(dir)? {
@@ -323,7 +337,7 @@ fn import(
             let name = entry.file_name();
             let Some(name) = name.to_str() else { continue };
             let folder = entry.file_type()?.is_dir();
-            if !wanted(&relative, name, folder) {
+            if !wanted(&relative, name, folder, driver.is_some()) {
                 continue;
             }
             if folder {
@@ -390,8 +404,8 @@ impl Store {
         &self,
         key: &str,
         revision: &str,
-        source: Option<PathBuf>,
-        nvidia: bool,
+        source: PathBuf,
+        driver: Option<&'static str>,
         cancel: &tokio::sync::watch::Receiver<bool>,
     ) -> Result<PathBuf> {
         let dir = root().join(model::digest(key.as_bytes()));
@@ -404,12 +418,12 @@ impl Store {
             }
         }
         storage::folder(&dir)?;
-        if !cache.exists() && let Some(source) = source {
+        if !cache.exists() {
             let stop = cancel.clone();
             let dest = cache.clone();
             tokio::task::spawn_blocking(move || -> Result<()> {
                 let staged = tempfile::tempdir_in(dest.parent().unwrap())?;
-                if import(&source, staged.path(), nvidia, &stop).is_ok() {
+                if import(&source, staged.path(), driver, &stop).is_ok() {
                     fs::rename(staged.path(), dest)?;
                 }
                 Ok(())

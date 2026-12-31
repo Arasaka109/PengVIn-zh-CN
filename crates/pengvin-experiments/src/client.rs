@@ -64,10 +64,18 @@ impl Client {
         }
     }
     pub async fn ask_versioned(&self, msg: Request) -> Result<(u16, Response)> {
-        match self {
-            Self::Host(h) => h.ask_versioned(msg).await,
-            Self::Research(m) => m.ask_versioned(msg).await,
+        let (version, page) = match self {
+            Self::Host(h) => h.ask_versioned(msg).await?,
+            Self::Research(m) => m.ask_versioned(msg).await?,
+        };
+        if let Response::Update{listings,more,findings}=page {
+            let host=self.id();
+            if version>=crate::model::RISK && let Ok(Err(e))=tokio::task::spawn_blocking(move||crate::session::store_findings(&host,&findings)).await {
+                eprintln!("Could not save study results: {e}");
+            }
+            return Ok((version, Response::Catalog { listings, more }));
         }
+        Ok((version, page))
     }
     pub async fn reserve(
         &self,

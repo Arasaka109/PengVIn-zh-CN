@@ -1396,7 +1396,8 @@ impl<'a> Emit<'a> {
         false
     }
 
-    fn cut(&self, v: V, past: bool) -> bool {
+    /// Whether `v` is cut to a half, with `past` only where it can be past that much.
+    fn cut(&self, v: V, past: Option<f32>) -> bool {
         let mut stack = vec![v];
         let mut seen = crate::lane::maps::HashSet::default();
         while let Some(v) = stack.pop() {
@@ -1405,7 +1406,7 @@ impl<'a> Emit<'a> {
             }
             let of = self.f.args(v);
             match self.f.op(v) {
-                Op::CutHalf if !past || !self.f.span(of[0], 5).within(HALF_MOST.into()) => return true,
+                Op::CutHalf if past.is_none_or(|most| !self.f.span(of[0], 5).within(most.into())) => return true,
                 Op::Select => stack.extend(&of[1..]),
                 Op::Phi | Op::FNeg | Op::FAbs | Op::FromHalf | Op::ToHalf | Op::CutHalf | Op::Bits => stack.extend(of),
                 _ => {}
@@ -1415,19 +1416,19 @@ impl<'a> Emit<'a> {
     }
 
     fn cut_inside(&self, v: V) -> bool {
-        self.cut(v, false)
+        self.cut(v, None)
     }
 
-    fn hold(&mut self, v: V, id: u32) -> u32 {
-        if !self.cut(v, true) {
+    fn hold(&mut self, v: V, id: u32, limit: f32) -> u32 {
+        if !self.cut(v, Some(limit)) {
             return id;
         }
         let (f, bool_ty) = (self.b.ty_f32(), self.b.ty_bool());
-        let (most, infinity) = (self.kf(HALF_MOST), self.kf(f32::INFINITY));
+        let (most, infinity) = (self.kf(limit), self.kf(f32::INFINITY));
         let (size, held) = if self.f.span(v, 5).lo >= 0.0 {
             (id, self.glsl(GLSL_N_MIN, f, &[id, most]))
         } else {
-            let least = self.kf(-HALF_MOST);
+            let least = self.kf(-limit);
             (self.glsl(GLSL_F_ABS, f, &[id]), self.glsl(GLSL_N_CLAMP, f, &[id, least, most]))
         };
         let finite = self.t(OP_F_ORD_LESS_THAN, bool_ty, &[size, infinity]);
@@ -1505,14 +1506,15 @@ impl<'a> Emit<'a> {
         let bool_ty = self.b.ty_bool();
         let mut ids: Vec<u32> = args.iter().map(|&a| self.id(a)).collect();
         let hold = match op {
-            Op::Color { slot, kind: 0, .. } => self.opts.ps_normalized & (1 << slot) == 0,
-            Op::ImageWrite { .. } | Op::StoreTyped { .. } => true,
-            _ => false,
+            Op::Color { slot, kind: 0, .. } if self.opts.ps_normalized & (1 << slot) != 0 => None,
+            Op::Color { slot, kind: 0, .. } if self.opts.ps_added & (1 << slot) != 0 => Some(ADDED_MOST),
+            Op::Color { kind: 0, .. } | Op::ImageWrite { .. } | Op::StoreTyped { .. } => Some(HALF_MOST),
+            _ => None,
         };
-        if hold {
+        if let Some(most) = hold {
             for (id, &a) in ids.iter_mut().zip(&args) {
                 if self.f.ty(a) == Ty::F32 {
-                    *id = self.hold(a, *id);
+                    *id = self.hold(a, *id, most);
                 }
             }
         }
@@ -1628,13 +1630,13 @@ impl<'a> Emit<'a> {
                 self.b.define(M_PACK_HALF_RTZ, ty, id, &[ids[0], ids.get(1).copied().unwrap_or(rest)]);
             }
             Op::PackHalves => {
-                let ids = [self.hold(args[0], ids[0]), self.hold(args[1], ids[1])];
+                let ids = [self.hold(args[0], ids[0], HALF_MOST), self.hold(args[1], ids[1], HALF_MOST)];
                 let pair = self.vector(f, &ids);
                 self.b.define(OP_GLSL + GLSL_PACK_HALF_2X16, ty, id, &[pair]);
             }
             Op::HalfBits => {
                 let zero = self.kf(0.0);
-                let half = self.hold(args[0], ids[0]);
+                let half = self.hold(args[0], ids[0], HALF_MOST);
                 let pair = self.vector(f, &[half, zero]);
                 self.b.define(OP_GLSL + GLSL_PACK_HALF_2X16, ty, id, &[pair]);
             }

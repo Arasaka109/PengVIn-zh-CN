@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use pengvin_core::paths;
+pub use pengvin_core::updates::Host;
 use rustix::fs::{self as at, AtFlags, Dir, FileType, Mode, OFlags};
 use rustix::io::Errno;
 use rustix::process::{Pid, PidfdFlags, Signal, kill_process, pidfd_open, pidfd_send_signal};
@@ -471,19 +472,6 @@ pub enum Channel {
     Unstable,
 }
 
-/// Where updates come from: signed BitTorrent releases, or another git host. Only BitTorrent's are signed.
-/// Serializes as `"radicle"` so rolling back to an older launcher build keeps reading `gui.json`.
-#[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "lowercase")]
-pub enum Host {
-    #[default]
-    #[serde(rename = "radicle", alias = "bittorrent")]
-    BitTorrent,
-    GitHub,
-    GitLab,
-    Custom,
-}
-
 /// How a git host is fetched from.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(rename_all = "lowercase")]
@@ -510,6 +498,7 @@ impl UpdateSource {
         let address = self.address.trim();
         let address = match self.host {
             Host::BitTorrent => return Ok(Vec::new()),
+            Host::Radicle => return Ok(vec!["--radicle".to_owned()]),
             _ if address.is_empty() => return Err(Failure::Requirement("Add the update address first".into())),
             _ => address,
         };
@@ -531,7 +520,7 @@ fn installer(mode: &str, channel: Channel, source: &UpdateSource) -> Result<Comm
     if channel == Channel::Unstable {
         command.arg("--unstable");
     }
-    if source.host == Host::BitTorrent
+    if source.host.signed()
         && let Ok(exe) = std::env::current_exe()
         && let Some(exe) = exe.to_str()
     {
@@ -629,11 +618,14 @@ fn parse_history(text: &str, current: &str) -> Result<Releases, Failure> {
     Ok(Releases { offer, installed_notes, previous })
 }
 
-pub fn available(channel: Channel, source: &UpdateSource, refresh: bool) -> Result<Releases, Failure> {
+pub fn available(channel: Channel, source: &UpdateSource, refresh: bool, prepare: bool) -> Result<Releases, Failure> {
     let current = installed().ok_or_else(|| Failure::Source("No installed build found".into()))?;
     let mut command = installer("--check", channel, source)?;
     if refresh {
         command.arg("--refresh");
+        if prepare {
+            command.arg("--prepare");
+        }
     }
     let output = command.arg("--history").output().at("update check")?;
     releases(&output, &current.commit)
@@ -641,8 +633,27 @@ pub fn available(channel: Channel, source: &UpdateSource, refresh: bool) -> Resu
 
 /// Asks the network for releases while the player does other things, until `ended`. `timeout` passes a stop on to
 /// everything the check started, and the kernel stops it when the launcher closes.
-pub fn available_quietly(channel: Channel, source: &UpdateSource, ended: impl Fn() -> bool + Sync) -> Result<Releases, Failure> {
+pub fn available_quietly(
+    channel: Channel,
+    source: &UpdateSource,
+    continuous: bool,
+    ended: impl Fn() -> bool + Sync,
+    mut updated: impl FnMut(Releases),
+) -> Result<Releases, Failure> {
     let current = installed().ok_or_else(|| Failure::Source("No installed build found".into()))?;
+    if source.host == Host::BitTorrent {
+        let stop = || ended() || !Host::p2p_enabled();
+        if stop() {
+            return Err(Failure::Fetch("Update check cancelled.".into()));
+        }
+        let bytes = pengvin_dist::check::watch(channel == Channel::Unstable, continuous, stop, |bytes| {
+            if let Ok(found) = parse_history(&String::from_utf8_lossy(bytes), &current.commit) {
+                updated(found);
+            }
+        })
+        .map_err(|error| Failure::Fetch(error.to_string()))?;
+        return parse_history(&String::from_utf8_lossy(&bytes), &current.commit);
+    }
     let check = installer("--check", channel, source)?;
     let mut command = Command::new("timeout");
     command.args(["-k", "3", "300"]).arg(check.get_program()).args(check.get_args()).args(["--refresh", "--history"]);

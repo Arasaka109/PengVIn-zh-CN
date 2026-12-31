@@ -82,6 +82,7 @@ pub trait ConsoleSide {
         false
     }
     fn title_froze(&self) {}
+    fn close_splash(&self) {}
 }
 
 #[macro_export]
@@ -240,6 +241,10 @@ pub(crate) fn restage_overrides() -> bool {
 
 pub fn title_froze() {
     pengvin_console_side().title_froze();
+}
+
+pub fn close_splash() {
+    pengvin_console_side().close_splash();
 }
 
 pub struct NoConsole;

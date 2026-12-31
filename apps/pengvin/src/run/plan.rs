@@ -760,6 +760,9 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
     if settings.display.softer_highlights {
         field(b"softer_highlights");
     }
+    if settings.display.smooth_power_cables {
+        field(b"smooth_power_cables");
+    }
     if settings.raw_reflections() {
         field(b"raw_reflections");
     }
@@ -815,7 +818,7 @@ fn stamp(game: &GameDir, driver: &Driver, gpus: &[Gpu], settings: &Settings, dec
         if driver.family == Family::Nvidia && matches!(key.as_str(), "__GL_SHADER_DISK_CACHE_PATH" | NVIDIA_CACHE_COMPATIBILITY) {
             continue;
         }
-        if ((key == "MESA_SHADER_CACHE_DIR" && (driver.family == Family::Radv || driver.mesa(settings).is_some()))
+        if ((key == "MESA_SHADER_CACHE_DIR" && (driver.family != Family::Nvidia || driver.mesa(settings).is_some()))
             || (key == "VK_DRIVER_FILES" && driver.mesa(settings).is_some()))
             && !settings.driver.env.keys().any(|name| name.as_str() == key)
         {

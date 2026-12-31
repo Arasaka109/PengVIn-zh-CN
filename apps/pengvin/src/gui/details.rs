@@ -339,6 +339,8 @@ pub(super) fn upscaler(value: &str) -> String {
         "dlss" => "DLSS Preset M",
         tag if tag.starts_with("dlss_") => pengvin_gpu::external::dlss::Active::ALL.into_iter().find(|p| p.tag() == tag).map_or(tag, |p|p.name()),
         "xess" => "XeSS",
+        "apex_nr" => "Apex NR",
+        "apex_rr" => "Apex RR",
         "fsr3" => "FSR 3.1",
         "title" => en("Built-in TAAU"),
         "off" => en("Native"),

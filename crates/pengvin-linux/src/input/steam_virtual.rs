@@ -54,10 +54,18 @@ pub fn refresh(text: &str, name: &str) -> Option<Family> {
 /// gives both. Only whole lines count, as the file can be read while Steam writes it.
 pub fn ids(text: &str, name: &str) -> Option<(u16, u16)> {
     let slot = slot(name)?;
-    let fields = text.split("[slot ").find_map(|section| {
+    slots(text).find(|(number, _)| *number == slot)?.1
+}
+
+/// A slot can be visible before Steam finishes writing its device IDs.
+pub fn slots(text: &str) -> impl Iterator<Item = (u32, Option<(u16, u16)>)> {
+    text.split("[slot ").skip(1).filter_map(|section| {
         let (number, fields) = section.split_once(']')?;
-        (number.trim().parse() == Ok(slot)).then_some(fields)
-    })?;
+        Some((number.trim().parse().ok()?, device_ids(fields)))
+    })
+}
+
+fn device_ids(fields: &str) -> Option<(u16, u16)> {
     let id = |key| {
         let mut lines = fields
             .split_inclusive('\n')
@@ -69,7 +77,7 @@ pub fn ids(text: &str, name: &str) -> Option<(u16, u16)> {
 }
 
 /// The slot in a virtual pad's name.
-fn slot(name: &str) -> Option<u32> {
+pub(super) fn slot(name: &str) -> Option<u32> {
     name.strip_prefix(NAME)?.trim().parse().ok()
 }
 

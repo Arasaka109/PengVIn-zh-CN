@@ -1,4 +1,5 @@
 use std::fs;
+use std::io::Write as _;
 use std::path::Path;
 use std::process::Command;
 use std::sync::Mutex;
@@ -33,8 +34,32 @@ fn options(architecture: Architecture) -> &'static [&'static str] {
 }
 
 fn list_of(library: &str, architecture: Architecture) -> String {
+    format!("{}{UNROLLED}", plain_list_of(library, architecture))
+}
+
+const UNROLLED: &str = "-unrolled.txt";
+
+fn plain_list_of(library: &str, architecture: Architecture) -> String {
     let raw = if options(architecture).is_empty() { "" } else { "-raw" };
-    format!("{}{raw}-unrolled.txt", &library[..16])
+    format!("{}{raw}", &library[..16])
+}
+
+/// PengVIn from before Dec 29 2026 looks for the list under a name without `UNROLLED`. It runs the same kernels, and
+/// experiments start such versions beside the current one, which cannot write here themselves.
+pub fn list_for_older(dir: &Path, architecture: Architecture, library: &str) -> Result<(), Failure> {
+    let folder = compiled_in(dir, architecture);
+    let old = folder.join(format!("{}.txt", plain_list_of(library, architecture)));
+    let Ok(list) = fs::read(folder.join(list_of(library, architecture))) else {
+        return Ok(());
+    };
+    if fs::read(&old).is_ok_and(|had| had == list) {
+        return Ok(());
+    }
+    // A version that starts meanwhile reads the whole list or none.
+    let mut part = tempfile::NamedTempFile::new_in(&folder).at(folder.display())?;
+    part.write_all(&list).at(part.path().display())?;
+    part.persist(&old).map_err(|why| why.error).at(old.display())?;
+    Ok(())
 }
 
 pub fn download() -> Download {
@@ -160,6 +185,7 @@ pub fn build(
         }
         let list = list.into_inner().unwrap().concat();
         fs::write(to.join(list_of(library.sha256, architecture)), list).at(to.display())?;
+        list_for_older(dir, architecture, library.sha256)?;
     }
     Ok(())
 }

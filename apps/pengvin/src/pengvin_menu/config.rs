@@ -14,7 +14,7 @@ use pengvin_gpu::external::rr;
 use pengvin_gpu::external::dlss::{Active, Preset, Reconstruction};
 use pengvin_probe::Mutex;
 use crate::settings::{AntiAliasing, AspectRatio, FogSmoothing, FrameGeneration, MenuFrameRate, NeuralHistory, NeuralLayers, NeuralModel, NeuralStrength, NeuralStyle, RayTracing, SmallObjects, TextureDetail};
-use pengvin_game::{haptics, pad_effects};
+use pengvin_game::{haptics, pad_effects, population};
 use crate::tree_lod;
 pub use crate::tree_lod::scale as tree_lod_distance;
 
@@ -444,6 +444,7 @@ fn performance_settings() -> pengvin_core::diagnostics::perf::Settings {
             Upscaler::Fsr3 => Shown::Fsr3,
             Upscaler::Fsr4 => Shown::Fsr4,
             Upscaler::Xess => Shown::Xess,
+            Upscaler::ApexNr => Shown::ApexNr,
             Upscaler::Title => Shown::BuiltIn,
         },
         upscaler_quality: upscaler_quality() as u8,
@@ -1136,6 +1137,11 @@ live! {
         bool, pengvin_gpu::vk::dlssg::refresh_slots(), Some, pengvin_gpu::vk::dlssg::set_refresh_slots;
     XEFG_ASYNC: xefg_async, set_xefg_async,
         bool, pengvin_gpu::vk::dlssg::xefg_async(), Some, pengvin_gpu::vk::dlssg::set_xefg_async;
+    APEX_RR: apex_rr, set_apex_rr,
+        bool, pengvin_hle::modules::fidelityfx::apex_rr(), Some, |v| {
+            pengvin_hle::modules::fidelityfx::set_apex_rr(v);
+            apply_regeneration();
+        };
     FRAME_CATCH_UP: frame_catch_up, set_frame_catch_up,
         bool, pengvin_gpu::vk::dlssg::frame_catch_up(), Some, pengvin_gpu::vk::dlssg::set_frame_catch_up;
     DEPTH_OF_FIELD: depth_of_field, set_depth_of_field,
@@ -1154,6 +1160,9 @@ live! {
         pengvin_hle::modules::set_rumble_strength;
     STEAM_HAPTICS: steam_haptics, set_steam_haptics,
         bool, pengvin_linux::input::steam::grips::enabled(), Some, pengvin_linux::input::steam::grips::set_enabled;
+    POPULATION: population, set_population,
+        f32 as population::Population, population::population().get(), |v| population::Population::new(v).ok(),
+        population::set_population;
     HAPTICS_STRENGTH: haptics_strength, set_haptics_strength(pad: haptics::Actuators),
         f32 as haptics::HapticsStrength, haptics::actuators().strength.get(), |v| haptics::HapticsStrength::new(v).ok(),
         |v| pad.strength = v;
@@ -1348,7 +1357,12 @@ pub(super) fn apply_regeneration() {
     let running = super::ultrawide::running_upscaler().map_or_else(upscaler_backend, |(backend, _)| backend);
     // A pick that waits for the next launch changes nothing yet.
     let reconstruction = if pengvin_hle::modules::fidelityfx::switching() { dlss_selection().1 } else { crate::settings::get().display.ray_reconstruction };
-    let reconstructed = super::gpu_caps::upscaler(running) == Upscaler::Dlss && reconstruction.active().is_some();
+    let apex_reconstructs = if pengvin_hle::modules::fidelityfx::switching() { apex_rr() } else { crate::settings::get().display.apex_ray_reconstruction };
+    let reconstructed = match super::gpu_caps::upscaler(running) {
+        Upscaler::Dlss => reconstruction.active().is_some(),
+        Upscaler::ApexNr => apex_reconstructs,
+        _ => false,
+    };
     pengvin_gpu::d3d12x::road_detail::set(reconstructed);
     if !rr::attached() {
         return;

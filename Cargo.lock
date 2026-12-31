@@ -6102,6 +6102,7 @@ dependencies = [
  "base64 0.22.1",
  "blake3",
  "clap",
+ "glow",
  "image",
  "libc",
  "libdeflater",
@@ -6169,6 +6170,7 @@ dependencies = [
  "schemars 1.2.3",
  "serde",
  "serde_json",
+ "sha2 0.10.9",
  "toml 1.2.2+spec-1.1.0",
  "tracing",
 ]
@@ -6182,14 +6184,17 @@ dependencies = [
  "clap",
  "ed25519-dalek",
  "futures-util",
+ "getrandom 0.4.3",
  "libc",
  "librqbit",
+ "librqbit-utp",
  "mainline",
  "serde",
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
  "tokio",
+ "tokio-util",
  "tracing",
 ]
 
@@ -6437,14 +6442,6 @@ version = "0.3.3"
 dependencies = [
  "object",
  "thiserror 2.0.21",
-]
-
-[[package]]
-name = "pengvin-priority"
-version = "0.3.3"
-dependencies = [
- "ed25519-dalek",
- "libc",
 ]
 
 [[package]]

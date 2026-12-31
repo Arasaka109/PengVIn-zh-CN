@@ -164,6 +164,9 @@ static PLACED: &[Setting] = &[
     choice(SID_DLSS_PRESET, 0x5056_0305, Last::Open(config::dlss_last), Label::Each(dlss_label))
         .when(|| compact_choices().upscalers.contains(&Upscaler::Dlss) && config::dlss_last() > 0)
         .locked(|| (upscaler() != Upscaler::Dlss as i32).then_some(H_DIS_NEED_DLSS_ACTIVE)).then(Then::Rebuild),
+    toggle(SID_APEX_RR, 0x5056_04ae)
+        .when(|| compact_choices().upscalers.contains(&Upscaler::ApexNr))
+        .locked(|| (upscaler() != Upscaler::ApexNr as i32).then_some(H_DIS_NEED_APEX_ACTIVE)).then(Then::Rebuild),
     list(SID_TAA.showing(|| config::title_taa(draft::taa_mode(), upscaler())), 0x5056_0401, AntiAliasing::MENU)
         .locked(|| (upscaler() != Upscaler::Off as i32).then_some(H_DIS_UPS_ACTIVE_AA)),
     choice(SID_FG_BACKEND.showing(draft::generation), 0x5056_0323, Last::Open(generation_last), Label::Each(generation_label))
@@ -193,6 +196,7 @@ static PLACED: &[Setting] = &[
     slider(SID_TREE_LOD, 0x5056_041D, crate::settings::TreeDistance::STEPS)
         .when(tree_lod::available),
     list(SID_SMALL_OBJECTS, 0x5056_043c, SmallObjects::MENU),
+    percent(SID_POPULATION, 0x5056_04b0, pengvin_game::population::Population::STEPS),
     toggle(SID_MBLUR, 0x5056_0403).then(Then::Dependents),
     percent(SID_MBLUR_SCALE, 0x5056_0405, config::BLUR_SCALE_STEPS)
         .locked(|| (!draft::motion_blur()).then_some(H_DIS_NEED_MBLUR)),
@@ -1023,9 +1027,13 @@ fn regeneration_lock() -> Option<u32> {
     reconstructs_rays().then_some(H_DIS_NEED_NO_RECONSTRUCTION)
 }
 
-/// Whether the picked upscaler and DLSS model run Ray Reconstruction.
+/// Whether the picked upscaler and model run Ray Reconstruction.
 pub(in crate::pengvin_menu) fn reconstructs_rays() -> bool {
-    gpu_caps::upscaler(upscaler()) == Upscaler::Dlss && config::dlss_reconstructs(draft::dlss_preset())
+    match gpu_caps::upscaler(upscaler()) {
+        Upscaler::Dlss => config::dlss_reconstructs(draft::dlss_preset()),
+        Upscaler::ApexNr => draft::apex_rr(),
+        _ => false,
+    }
 }
 
 fn regeneration_note() -> Option<String> {
@@ -1118,6 +1126,7 @@ fn upscaler_note() -> Option<String> {
             Provider::Fsr3 => Upscaler::Fsr3,
             Provider::Fsr4 => Upscaler::Fsr4,
             Provider::Xess => Upscaler::Xess,
+            Provider::ApexNr => Upscaler::ApexNr,
             Provider::Unknown => return None,
         };
         if !matches!(gpu_caps::upscaler(cur), Upscaler::Off | Upscaler::Title) {

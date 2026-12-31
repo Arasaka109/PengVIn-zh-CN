@@ -90,6 +90,13 @@ impl ToastQueue {
         self.active_count.store(entries.len(), Ordering::Release);
     }
 
+    /// Takes out the toasts that say `text`: it no longer holds.
+    pub(crate) fn withdraw(&self, text: &str) {
+        let mut entries = self.entries.lock().unwrap_or_else(|e| e.into_inner());
+        entries.retain(|entry| entry.text != text);
+        self.active_count.store(entries.len(), Ordering::Release);
+    }
+
     /// Returns whether any toast is currently active, pruning expired entries when non-empty.
     pub(crate) fn has_active(&self) -> bool {
         if self.active_count.load(Ordering::Relaxed) == 0 {
@@ -355,9 +362,9 @@ impl HotkeyCapture {
                 (HotkeyDevice::Controller, _) => return true,
                 (HotkeyDevice::Keyboard, 0) => return true,
                 (HotkeyDevice::Keyboard, _) if is_modifier_vk(vk) => return true,
-                (HotkeyDevice::Keyboard, _) => {
-                    actions.rebind(id, Rebind::Key(chord));
-                }
+                // Taken: another is waited for.
+                (HotkeyDevice::Keyboard, _) if !actions.rebind(id, Rebind::Key(chord)) => return true,
+                (HotkeyDevice::Keyboard, _) => (),
             }
             self.finish(&mut inner);
             true
@@ -380,8 +387,11 @@ impl HotkeyCapture {
             HotkeyDevice::Controller => match inner.peak {
                 None if buttons != 0 => (),
                 Some(peak) if buttons & peak != peak => {
-                    actions.rebind(id, Rebind::Pad(PadChord::new(peak)));
-                    self.finish(&mut inner);
+                    if actions.rebind(id, Rebind::Pad(PadChord::new(peak))) {
+                        self.finish(&mut inner);
+                    } else {
+                        inner.peak = (buttons == 0).then_some(0);
+                    }
                 }
                 _ => inner.peak = Some(buttons),
             },

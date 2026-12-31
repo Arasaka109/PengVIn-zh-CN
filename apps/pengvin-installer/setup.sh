@@ -38,7 +38,7 @@ machine() {
   printf '::pengvin::machine %s\t%s\n' "${NAME:-Linux}" "$gpu"
   case $gpu in
     AMD) ;;
-    NVIDIA) report warning 'NVIDIA cards only run on Nightly, as a preview that is not ready to play.' ;;
+    NVIDIA) report warning 'NVIDIA cards only run on Nightly for now.' ;;
     *) report warning 'No AMD graphics card detected. The stable release requires AMD RDNA 2 or newer.' ;;
   esac
   while [[ ! -d $path && $path != / ]]; do path=$(dirname "$path"); done

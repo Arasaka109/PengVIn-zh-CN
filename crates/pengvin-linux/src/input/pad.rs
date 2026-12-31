@@ -201,6 +201,8 @@ pub struct SteamClient {
     pub bus: u16,
     pub vendor: u16,
     pub product: u16,
+    pub(crate) grips: bool,
+    pub(crate) generic: bool,
 }
 
 pub fn steam_clients(dev: &Path, sys: &Path) -> Vec<SteamClient> {
@@ -211,8 +213,8 @@ pub(super) fn steam_grip_clients(dev: &Path, sys: &Path) -> Vec<SteamClient> {
     steam_interfaces(dev, sys, true).0
 }
 
-// Steam Input can leave the physical controller on hid-generic. Notice it
-// during the normal scan without opening a device or reading its descriptor.
+// The Puck also has a management interface. Only the controller slots
+// advertise the PCM output report. Check this before opening a generic HID.
 pub(super) fn steam_interfaces(dev: &Path, sys: &Path, grips: bool) -> (Vec<SteamClient>, bool) {
     let mut has_grips = false;
     let mut clients: Vec<SteamClient> = fs::read_dir(sys.join("class/hidraw"))
@@ -233,16 +235,13 @@ pub(super) fn steam_interfaces(dev: &Path, sys: &Path, grips: bool) -> (Vec<Stea
             }
             let supported = bus == BUS_USB && matches!(product, 0x1302 | 0x1304 | 0x1305);
             has_grips |= supported;
-            if grips {
-                // A Puck also has a management interface. Only the controller slots
-                // advertise the PCM output report. Leave Steam's input driver alone.
-                if !supported
-                    || !(group == Some(HID_GROUP_STEAM) || uevent.lines().any(|s| s == "DRIVER=hid-generic"))
-                    || !fs::read(hid.join("report_descriptor")).ok()?.windows(2).any(|w| w == [0x85, 0x88])
-                {
-                    return None;
-                }
-            } else if group != Some(HID_GROUP_STEAM) {
+            let generic = group != Some(HID_GROUP_STEAM);
+            if generic && !uevent.lines().any(|s| s == "DRIVER=hid-generic") {
+                return None;
+            }
+            let pcm = supported && fs::read(hid.join("report_descriptor"))
+                .is_ok_and(|d| d.windows(2).any(|w| w == [0x85, 0x88]));
+            if (grips || generic) && !pcm {
                 return None;
             }
             Some(SteamClient {
@@ -250,6 +249,8 @@ pub(super) fn steam_interfaces(dev: &Path, sys: &Path, grips: bool) -> (Vec<Stea
                 bus,
                 vendor,
                 product,
+                grips: pcm,
+                generic,
             })
         })
         .collect();
@@ -1543,6 +1544,11 @@ impl Pad {
             unannounced: None,
             grabbable,
         })
+    }
+
+    pub(super) fn same_connection(&self, found: &Found) -> bool {
+        self.found.same_device(found)
+            && connection(&self.event).is_ok_and(|node| Plugged::at(&found.event).node == Some(node))
     }
 
     /// This connection of the pad, or `None` for a pad that a program made. Which one the player

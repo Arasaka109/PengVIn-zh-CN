@@ -41,6 +41,8 @@ mod saved_settings;
 pub mod saves;
 mod screens;
 mod session;
+pub mod start;
+mod tv;
 mod window;
 mod graphics;
 pub use graphics::prepare_frame;
@@ -62,7 +64,8 @@ use libloading::os::unix::{Library, RTLD_LOCAL, RTLD_NOW};
 use callbacks::{Callbacks, HookKind};
 pub use callbacks::Callback;
 pub use config::ConfigKind;
-pub use saved_settings::{SavedSetting, SavedValue, save_setting, saved_settings};
+pub use saved_settings::{SavedSetting, SavedValue, save_setting, saved_settings, used_tv};
+pub use tv::{SavedHotkey, TvHotkeyCapture, reset_tv_hotkey, saved_tv_hotkey};
 pub use input_ext::{PAD_MASK_LEFT_TRIGGER, PAD_MASK_RIGHT_TRIGGER};
 pub use last_load::{LastLoad, last_loads};
 pub use packages::{
@@ -448,6 +451,8 @@ unsafe impl Send for StagingSlot {}
 unsafe impl Sync for StagingSlot {}
 
 struct Session {
+    /// The mods folder.
+    root: PathBuf,
     legacy: Arc<Callbacks>,
     services: HostServices,
     actions: actions::ActionRegistry,
@@ -462,6 +467,7 @@ struct Session {
     extent: AtomicU64,
     canvases: canvases::Registry,
     exit_requested: AtomicBool,
+    tv: Arc<tv::Tv>,
 }
 
 impl Session {
@@ -726,6 +732,8 @@ impl ModContext {
             line: calls::line(ctx_ptr),
             native_textures: native_textures::api(ctx_ptr),
             presents: window::presents(ctx_ptr),
+            // SAFETY: `ctx_ptr` is this pinned context's address.
+            tv: unsafe { tv::api(ctx_ptr) },
         }
     }
 
@@ -747,6 +755,7 @@ impl ModContext {
         native_watch::close_owner(self.owner());
         self.graphics.close();
         self.http.close();
+        session.tv.close_owner(self.owner());
         services.stop_upscale(&self.calls);
         if let Some(cb) = callbacks {
             if let Some(stop) = cb.shutdown {
@@ -1818,6 +1827,7 @@ impl<'a> InitEnv<'a> {
             image_size,
             timestamp,
             session: Arc::new(Session {
+                root: root.to_path_buf(),
                 legacy: Arc::default(),
                 services,
                 actions: actions::ActionRegistry::new(root),
@@ -1827,6 +1837,7 @@ impl<'a> InitEnv<'a> {
                 script_observers: ScriptObservers::default(),
                 fibers: fibers::Scheduler::default(),
                 events_bus: events::Bus::default(),
+                tv: tv::Tv::new(input_state.clone()),
                 input_state,
                 log_worker: LogWorker::new(root.to_path_buf()),
                 extent: AtomicU64::new(0),
@@ -1967,7 +1978,10 @@ impl<'a> InitEnv<'a> {
 
         // Complete init-time cross-mod event handshakes (e.g. add-on discovery) before the title boots.
         self.session.events_bus.drain_init();
-        self.session.config.save_records(self.root, loaded.iter().map(|m| m.ctx.identity.id.as_str()));
+        self.session.config.save_records(
+            self.root,
+            loaded.iter().map(|m| (m.ctx.identity.id.as_str(), self.session.tv.has_programs_of(m.ctx.owner()))),
+        );
 
         let has_mod_overlays = loaded.iter().any(|m| m.callbacks.overlay.is_some());
 
@@ -2001,6 +2015,9 @@ impl ModRuntime {
         let owner = self.session.input_state.focus_owner();
         if owner == 0 {
             return None;
+        }
+        if owner == tv::FOCUS {
+            return Some(tv::SECTION);
         }
         self.loaded
             .iter()
@@ -2093,6 +2110,12 @@ impl ModRuntime {
         }
         let mut configs = self.session.config.rows();
         let mut hotkeys = self.capture.bindings(&self.session.actions);
+        let tv = hotkeys.remove(tv::SECTION).filter(|_| self.session.tv.has_programs()).map(|hotkeys| ModSettingsSection {
+            mod_id: tv::SECTION.to_owned(),
+            mod_name: "TV".to_owned(),
+            configs: Vec::new(),
+            hotkeys,
+        });
         self.loaded.iter().filter_map(|loaded| {
             let id = &loaded.ctx.identity.id;
             let configs = configs.remove(id).unwrap_or_default();
@@ -2106,7 +2129,7 @@ impl ModRuntime {
                 configs,
                 hotkeys,
             })
-        }).collect()
+        }).chain(tv).collect()
     }
 
     pub fn start_hotkey_capture(&self, action_id: u32, device: HotkeyDevice) -> bool {
@@ -2127,6 +2150,7 @@ impl ModRuntime {
             return false;
         }
         self.session.toasts.has_active()
+            || self.session.tv.has_overlay()
             || self.has_mod_overlays
             || self.loaded.iter().any(|m| m.ctx.draw2d.has_content())
     }
@@ -2135,6 +2159,7 @@ impl ModRuntime {
         // Canvases released since the last pass, or left by a closed mod, go first.
         self.session.canvases.destroy_released(surface);
         let Some(_guard) = self.enter() else { return };
+        self.session.tv.overlay(surface);
         for m in &self.loaded {
             m.ctx.draw2d.render(surface);
             if let Some(draw) = m.callbacks.overlay {
@@ -2166,6 +2191,7 @@ impl ModRuntime {
             self.session.actions.drain_pending();
             self.session.config.drain_pending();
             self.session.events_bus.drain();
+            self.session.tv.tick(&self.session.actions, &self.session.toasts);
             for m in &self.loaded {
                 if let Some(tick_fn) = m.callbacks.tick {
                     let mark = crate::script_hook::ScriptLockMark::take();
@@ -2209,7 +2235,8 @@ impl ModRuntime {
             }
             let captured =
                 self.capture.handle_key(vk, down, modifiers, &self.session.actions, self.focus_owner_mod_id());
-            let mut taken = false;
+            let mut taken = !(captured && down) && self.session.tv.key(&self.session.actions, vk, down, repeats, modifiers);
+            let title_or_mods = !taken;
             for m in &self.loaded {
                 let Some(on_key) = m.callbacks.on_key else { continue };
                 // A press (and its repeats) goes to the mods that own the input now and
@@ -2219,7 +2246,7 @@ impl ModRuntime {
                 let send = if !down {
                     m.keys_down.has(vk)
                 } else {
-                    !captured && self.owns_input(m) && (repeats == 0 || m.keys_down.has(vk))
+                    !captured && title_or_mods && self.owns_input(m) && (repeats == 0 || m.keys_down.has(vk))
                 };
                 if !send {
                     continue;
@@ -2241,6 +2268,10 @@ impl ModRuntime {
     fn process_mouse(&self, buttons: u8, raw: (i32, i32), wheel: i32) -> bool {
         let Some(_guard) = self.enter() else { return false };
 
+        if self.session.tv.mouse(buttons, raw, wheel) {
+            self.mouse_consumed.store(true, Ordering::Release);
+            return true;
+        }
         let blocked = self.session.input_state.blocks_mouse();
         let mut consumed = false;
         for m in self.loaded.iter().filter(|m| self.owns_input(m)) {
@@ -2281,7 +2312,13 @@ impl ModRuntime {
         if self.capture.target().is_some() {
             return u32::MAX;
         }
-        let mut mask = 0u32;
+        let mut mask = self.session.tv.pad(slot, pad);
+        if mask == u32::MAX {
+            return mask;
+        }
+        if let Some(pad) = pad.as_mut() {
+            pad.buttons &= !mask;
+        }
         for m in self.loaded.iter().filter(|m| self.owns_input(m)) {
             if let Some(on_gamepad) = m.callbacks.on_gamepad {
                 let mut state = pad.unwrap_or_default();
@@ -2486,7 +2523,7 @@ pub unsafe fn load(
                 crate::phone::start(base, title, folder);
             }
         }
-        phone_ready(&[]);
+        all_loaded(None);
         return Ok(());
     }
     plan.start_programs();
@@ -2521,7 +2558,7 @@ pub unsafe fn load(
         },
     );
     // Also when the mods did not load: what the player changed on the phone goes on without them.
-    phone_ready(runtime.as_ref().map_or(&[], |r| &r.loaded));
+    all_loaded(runtime.as_ref().ok());
     let runtime = runtime?;
     ensure!(MODS.set(runtime).is_ok(), "native mods already loaded");
     // Mods may ask where the picture sits in the window (`pointer_view`).
@@ -2536,14 +2573,18 @@ pub unsafe fn load(
     Ok(())
 }
 
-/// Every mod has loaded: the phone's natives are watched and its hooks go in, before the title runs.
-fn phone_ready(loaded: &[Loaded]) {
+/// Every mod has loaded: the phone's and the TVs' natives are watched and the phone's hooks go in,
+/// before the title runs.
+fn all_loaded(runtime: Option<&ModRuntime>) {
     let ended = native_watch::loaded();
     if !ended.is_empty() {
-        let watching = loaded.iter().filter(|m| ended.contains(&m.ctx.owner()));
+        let watching = runtime.iter().flat_map(|r| &r.loaded).filter(|m| ended.contains(&m.ctx.owner()));
         let mods: Vec<_> = watching.map(|m| m.ctx.identity.id.as_str()).collect();
         tracing::warn!(?mods, "mods: these mods' native watches ended: another mod changed the title's script interpreter");
         crate::phone::unwatched();
+        if let Some(runtime) = runtime {
+            runtime.session.tv.unwatched();
+        }
     }
     crate::phone::seal();
 }
@@ -2826,6 +2867,7 @@ mod tests {
             dir: dir.to_owned(),
             requires: Vec::new(),
             network: false,
+            benchmark: false,
             enabled: true,
             status: ModStatus::Active,
         }

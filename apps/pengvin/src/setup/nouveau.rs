@@ -20,7 +20,7 @@ macro_rules! patches {
     };
 }
 
-const FILES: [(&str, &[u8]); 42] = patches![
+const FILES: [(&str, &[u8]); 44] = patches![
     "build-nouveau.sh",
     "nouveau.sed",
     "nouveau.patch",
@@ -63,6 +63,8 @@ const FILES: [(&str, &[u8]); 42] = patches![
     "nouveau-dp-vrr.patch",
     "nouveau-dp-stale-infoframes.patch",
     "nouveau-dp-rtx50.patch",
+    "nouveau-dp-rtx50-240.patch",
+    "nouveau-clear-dumb.patch",
 ];
 /// Goes with `FILES` only on a computer whose small RTX 50 card needs the newer firmware.
 const NEWER_FIRMWARE: (&str, &[u8]) = patches!["gb206-r580.patch"][0];
@@ -173,7 +175,7 @@ impl Module {
         if digest(files.iter().map(|(name, content)| (name.as_str(), content.as_slice()))) != source.kept {
             let _ = std::fs::remove_dir_all(&root);
             let _ = std::fs::remove_file(self.stamp());
-            return Err(en("The kernel’s source on this PC was changed. Set up the preview again.").into());
+            return Err(en("The kernel’s source on this PC was changed. Set up the driver again.").into());
         }
         let mut archive = tar::Builder::new(Vec::new());
         let patches = self.files().map(|(name, content)| (format!("patches/{name}"), content));

@@ -11,7 +11,6 @@ pub mod host_sockets;
 pub mod input;
 pub mod mem;
 pub mod net;
-pub mod priority;
 pub mod programs;
 pub mod region;
 pub mod sys;

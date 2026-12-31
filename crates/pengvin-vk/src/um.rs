@@ -1613,26 +1613,27 @@ impl Um {
         let Some(store) = stores().get(&name).copied() else {
             return false;
         };
-        for page in pages.clone() {
+        for page in pages {
             if pengvin_linux::mem::page_gone(store, page).is_err() {
-                self.pages_back(name, pages.start..page);
                 return false;
             }
         }
         true
     }
 
-    fn pages_back(&self, name: binds::Name, pages: std::ops::Range<usize>) {
+    fn pages_back(&self, name: binds::Name, pages: std::ops::Range<usize>, partial_hide: bool) -> bool {
         let Some(store) = stores().get(&name).copied() else {
-            return;
+            return false;
         };
-        if pages.is_empty() {
-            return;
-        }
         let pool = name.id();
         let anew = self.door.maps_anew();
         // The pages the table still has it follows itself when they move.
-        let missing: Vec<usize> = pages.clone().filter(|&page| !anew || !pengvin_linux::mem::has_page(store, page)).collect();
+        let missing: Vec<usize> = pages.clone()
+            .filter(|&page| !(anew || partial_hide) || !pengvin_linux::mem::has_page(store, page))
+            .collect();
+        if missing.is_empty() {
+            return true;
+        }
         let ask = || {
             let mut described = vec![crate::vk::ffi::VkUnifiedMemoryPagePENGVIN::default(); pages.len()];
             let got = self.door.pages(pool, pages.start as u32, &mut described);
@@ -1642,7 +1643,7 @@ impl Um {
             }
             Some(missing.iter().map(|page| &described[page - pages.start]).map(|page| (page.present != 0).then_some(page.mapOffset)).collect::<Vec<_>>())
         };
-        let Some(mut told) = ask() else { return };
+        let Some(mut told) = ask() else { return false };
         loop {
             let refused: Vec<_> = missing
                 .iter()
@@ -1650,15 +1651,26 @@ impl Um {
                 .filter_map(|(&page, &offset)| Some((page, pengvin_linux::mem::page_back(store, page, offset?).err()?)))
                 .collect();
             // One that moved before the table had it again maps from elsewhere by now.
-            if anew && let Some(now) = ask() && now != told {
-                told = now;
-                continue;
+            if anew {
+                let Some(now) = ask() else { break };
+                if now != told {
+                    told = now;
+                    continue;
+                }
+            }
+            if refused.is_empty() && told.iter().all(Option::is_some) {
+                return true;
             }
             for (page, why) in refused {
                 tracing::error!(pool = format_args!("{pool:#x}"), page, %why, "unified memory: a page made again is not mapped in its pool's window");
             }
-            return;
+            break;
         }
+        // Do not let a later retry skip any offset we could not verify.
+        for page in missing {
+            let _ = pengvin_linux::mem::page_gone(store, page);
+        }
+        false
     }
 
     fn stored(&self, memory: u64, bytes: u64, card: bool) -> bool {
@@ -3115,7 +3127,7 @@ impl Um {
 }
 
 /// Gives the whole 2 MiB pages `[offset, offset + len)` of a pool back to the system: what they held is gone.
-/// The driver refuses the range whole when any address still shows part of it.
+/// True means the heap must restore before reuse, including an incomplete rollback.
 pub(crate) fn give_image_pages(id: u32, offset: u64, len: u64) -> bool {
     let Some(um) = get() else {
         return false;
@@ -3131,17 +3143,16 @@ pub(crate) fn give_image_pages(id: u32, offset: u64, len: u64) -> bool {
         };
         (pool.name, range, pool.want_card)
     };
-    if !um.pages_gone(name, range.backing.clone()) {
-        return false;
-    }
+    let hidden = um.pages_gone(name, range.backing.clone());
     let pool = name.id();
-    if !um.change(PageAction::Release { pool }, offset, len) {
-        // Refused before anything closed, or stopped part way: the second leaves pages without a buffer that we count as held, so they are made again.
-        if !um.change(PageAction::Restore { pool, card: want_card }, offset, len) {
-            tracing::warn!(id, offset, len, "unified memory: pages of a pool neither given back nor made again");
+    if !hidden || !um.change(PageAction::Release { pool }, offset, len) {
+        // A failed hide has not touched the driver. A failed release can be partial.
+        if (!hidden || um.change(PageAction::Restore { pool, card: want_card }, offset, len))
+            && um.pages_back(name, range.backing, !hidden)
+        {
+            return false;
         }
-        um.pages_back(name, range.backing);
-        return false;
+        tracing::error!(id, offset, len, "unified memory: image pages need repair before reuse, some backing may remain");
     }
     if let Some(Some(pool)) = um.state().pools.get_mut(id as usize) {
         for page in &mut pool.pages[range.grains] {
@@ -3210,7 +3221,9 @@ pub(crate) fn take_image_pages(id: u32, offset: u64, len: u64) -> bool {
     if !um.change(PageAction::Restore { pool: pool.name.id(), card }, offset, len) {
         return false;
     }
-    um.pages_back(pool.name, range.backing);
+    if !um.pages_back(pool.name, range.backing, false) {
+        return false;
+    }
     let tick = TICK.load(Ordering::Relaxed);
     for page in &mut pool.pages[range.grains] {
         if !page.gone {
@@ -3408,8 +3421,9 @@ pub struct CardView {
 }
 
 impl CardView {
+    /// The arena is made with the device, so the shader preparation has it too, where no title memory is bound.
     pub fn now() -> Option<Self> {
-        let arena = get()?.door.arena()?;
+        let arena = crate::vk::VkContext::global().ok()?.title_provider().ok()?.arena()?;
         Some(Self { origin: arena.origin(), span: arena.span(), pieces: arena.buffers() })
     }
 

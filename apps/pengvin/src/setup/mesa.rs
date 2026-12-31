@@ -45,19 +45,24 @@ const RADV_WITHOUT_SHADERS: [&str; 18] = [
 ];
 /// NVK's files that only record commands, submit them, manage memory or present. A shader binary
 /// keeps none of their output: what they derive from a shader is made again each time it loads.
-const NVK_WITHOUT_SHADERS: [&str; 15] = [
+/// A file the patch adds is hashed unless it is named here.
+const NVK_WITHOUT_SHADERS: [&str; 19] = [
     ":(exclude)src/nouveau/vulkan/nvk_cmd_buffer.c",
     ":(exclude)src/nouveau/vulkan/nvk_cmd_chain.c",
     ":(exclude)src/nouveau/vulkan/nvk_cmd_dispatch.c",
     ":(exclude)src/nouveau/vulkan/nvk_cmd_draw.c",
     ":(exclude)src/nouveau/vulkan/nvk_cmd_indirect.c",
+    ":(exclude)src/nouveau/vulkan/nvk_cmd_kept.c",
     ":(exclude)src/nouveau/vulkan/nvk_cmd_meta.c",
     ":(exclude)src/nouveau/vulkan/nvk_cmd_pass.c",
+    ":(exclude)src/nouveau/vulkan/nvk_cmd_piece.c",
     ":(exclude)src/nouveau/vulkan/nvk_device_memory.c",
     ":(exclude)src/nouveau/vulkan/nvk_event.c",
     ":(exclude)src/nouveau/vulkan/nvk_mme.c",
+    ":(exclude)src/nouveau/vulkan/nvk_progress.c",
     ":(exclude)src/nouveau/vulkan/nvk_queue.c",
     ":(exclude)src/nouveau/vulkan/nvk_um.c",
+    ":(exclude)src/nouveau/vulkan/nvk_um_rm.c",
     ":(exclude)src/nouveau/vulkan/nvkmd",
     ":(exclude)src/util/vma.*",
     ":(exclude)src/vulkan/wsi",
@@ -116,6 +121,14 @@ fn requirements(driver: Driver) -> Vec<Need> {
         ]);
         needs.extend(NVK_NEEDS);
     }
+    if driver == Driver::Anv {
+        needs.extend([
+            tool("llvm-config", "llvm clang", "llvm-devel clang-devel", "llvm-dev libclang-dev libclang-cpp-dev"),
+            module("libelf", "libelf", "elfutils-libelf-devel", "libelf-dev"),
+            llvm_module("LLVMSPIRVLib", "llvm spirv-llvm-translator", "llvm-devel spirv-llvm-translator-devel", "libllvmspirvlib-*-dev"),
+            module("SPIRV-Tools", "spirv-tools", "spirv-tools-devel", "spirv-tools-dev|spirv-tools"),
+        ]);
+    }
     needs
 }
 
@@ -141,7 +154,7 @@ fn pins(driver: Driver, patch: &[u8]) -> [String; 2] {
 fn fits(driver: Driver, abi: Option<u32>, shader_modules: Option<u32>) -> bool {
     abi == Some(VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN)
         && match driver {
-            Driver::Radv => true,
+            Driver::Radv | Driver::Anv => true,
             Driver::Nvk => shader_modules.is_some_and(|newest| newest >= NUMBERED_VERSION),
         }
 }
@@ -285,6 +298,7 @@ impl Mesa {
         let own = match choice.family {
             Family::Radv => Driver::Radv,
             Family::Nvidia => Driver::Nvk,
+            Family::Intel => Driver::Anv,
         };
         Self::for_driver(settings, choice.mesa(settings).unwrap_or(own))
     }
@@ -298,6 +312,7 @@ impl Mesa {
         let (build, install, icd) = match driver {
             Driver::Radv => (deps.join("mesa/build"), settings.paths.radv(), settings.paths.radv_icd()),
             Driver::Nvk => (deps.join("nvk-build"), settings.paths.nvk(), settings.paths.nvk_icd()),
+            Driver::Anv => (deps.join("anv-build"), settings.paths.anv(), settings.paths.anv_icd()),
         };
         Self {
             driver,
@@ -311,11 +326,11 @@ impl Mesa {
     }
 
     fn other_present(&self, settings: &Settings) -> bool {
-        let (other_install, other_build) = match self.driver {
-            Driver::Radv => (settings.paths.nvk(), settings.paths.deps.join("nvk-build")),
-            Driver::Nvk => (settings.paths.radv(), settings.paths.deps.join("mesa/build")),
-        };
-        other_install.symlink_metadata().is_ok() || other_build.symlink_metadata().is_ok()
+        [Driver::Radv, Driver::Nvk, Driver::Anv]
+            .into_iter()
+            .filter(|driver| *driver != self.driver)
+            .map(|driver| Self::for_driver(settings, driver))
+            .any(|other| other.install.symlink_metadata().is_ok() || other.build.symlink_metadata().is_ok())
     }
 
     fn own_source(&self) -> bool {
@@ -624,6 +639,7 @@ impl Mesa {
         .args(match self.driver {
             Driver::Radv => &RADV_WITHOUT_SHADERS[..],
             Driver::Nvk => &NVK_WITHOUT_SHADERS[..],
+            Driver::Anv => &[],
         })
         .args(foreign(self.driver).iter().map(|path| format!(":(exclude){path}")));
         let diff = tool::bytes(diff).map_err(source_failure)?;
@@ -773,6 +789,7 @@ impl Mesa {
             doing = Some(match self.driver {
                 Driver::Radv => en("Rebuilding Patched RADV after a system update…"),
                 Driver::Nvk => en("Rebuilding the graphics driver after a system update…"),
+                Driver::Anv => en("Rebuilding Patched ANV after a system update…"),
             });
             reporter.note(&format!("mesa: the driver in {to} does not load: {why}"));
             built = None;
@@ -783,6 +800,7 @@ impl Mesa {
             doing = Some(match self.driver {
                 Driver::Radv => en("Updating Patched RADV for this version…"),
                 Driver::Nvk => en("Updating the graphics driver for this version…"),
+                Driver::Anv => en("Updating Patched ANV for this version…"),
             });
         } else if built.is_none() && self.driver == Driver::Nvk {
             doing = Some(en("Building the graphics driver…"));
@@ -836,7 +854,7 @@ impl Mesa {
         let mut log = File::create(&self.log).at(self.log.display())?;
         self.python(&mut log, reporter)?;
         let rust = match self.driver {
-            Driver::Radv => None,
+            Driver::Radv | Driver::Anv => None,
             Driver::Nvk => Some(tool::rust(reporter)?),
         };
         // A download before this showed its own text.

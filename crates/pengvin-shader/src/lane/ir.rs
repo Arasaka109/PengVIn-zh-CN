@@ -588,6 +588,9 @@ pub(super) fn successors(end: End) -> SmallVec<[At; 2]> {
 }
 
 pub(super) const HALF_MOST: f32 = 65504.0;
+/// The most a half added to a target may be on a card that rounds the sum to nearest: 65504 and 16 would be infinite.
+/// The console's card cuts the sum off at 65504.
+pub(super) const ADDED_MOST: f32 = HALF_MOST - 4096.0;
 
 fn f(bits: u32) -> f32 {
     f32::from_bits(bits)

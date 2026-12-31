@@ -113,7 +113,7 @@ fn apply_selection() {
 const DEVICE_RESET_RVA: usize = 0x75DE420;
 
 fn external(backend: i32) -> bool {
-    matches!(gpu_caps::upscaler(backend), Upscaler::Fsr3 | Upscaler::Fsr4 | Upscaler::Dlss | Upscaler::Xess)
+    matches!(gpu_caps::upscaler(backend), Upscaler::Fsr3 | Upscaler::Fsr4 | Upscaler::Dlss | Upscaler::Xess | Upscaler::ApexNr)
 }
 
 fn remember(backend: i32, quality: i32) {
@@ -222,8 +222,8 @@ pub(super) fn fits(capacity: Option<pengvin_game::pool_sizes::Capacity>, output:
 pub fn picked_upscaler_swaps_live(picked: i32, quality: i32) -> bool {
     let Some(boot) = super::BOOT.get() else { return false };
     let st = boot.state;
-    if !fidelityfx::switching() && (matches!(gpu_caps::upscaler(picked), Upscaler::Dlss | Upscaler::Xess)
-        || matches!(gpu_caps::upscaler(st.upscaler), Upscaler::Dlss | Upscaler::Xess)) {
+    if !fidelityfx::switching() && (matches!(gpu_caps::upscaler(picked), Upscaler::Dlss | Upscaler::Xess | Upscaler::ApexNr)
+        || matches!(gpu_caps::upscaler(st.upscaler), Upscaler::Dlss | Upscaler::Xess | Upscaler::ApexNr)) {
         return false;
     }
     let settings = crate::settings::get();
@@ -303,9 +303,11 @@ fn sync_upscaler_scale() {
 /// Whether reflections are to be full size with the upscaler `picked`.
 fn full_reflections(picked: i32) -> bool {
     use pengvin_gpu::host_rt::parts::{Part, parts_off};
-    let reconstructs = gpu_caps::upscaler(picked) == Upscaler::Dlss
-        && config::dlss_selection().1.active().is_some()
-        && pengvin_gpu::external::raw::FULL_RAYS.on();
+    let reconstructs = match gpu_caps::upscaler(picked) {
+        Upscaler::Dlss => config::dlss_selection().1.active().is_some(),
+        Upscaler::ApexNr => config::apex_rr(),
+        _ => false,
+    } && pengvin_gpu::external::raw::FULL_RAYS.on();
     reconstructs || config::full_reflections() && parts_off() & Part::Reflections.bit() == 0
 }
 

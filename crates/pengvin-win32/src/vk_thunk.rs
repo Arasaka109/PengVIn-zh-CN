@@ -461,6 +461,7 @@ def_vk_thunks! {
     vkGetDeviceGroupPeerMemoryFeatures(device: usize, heap: u32, local: u32, remote: u32, pFeatures: *mut u32) -> ();
     vkQueueSubmit(queue: usize, count: u32, pSubmits: *const c_void, fence: u64) -> i32;
     vkQueueSubmit2(queue: usize, count: u32, pSubmits: *const c_void, fence: u64) -> i32;
+    vkQueueSubmit2KHR(queue: usize, count: u32, pSubmits: *const c_void, fence: u64) -> i32;
     vkQueueWaitIdle(queue: usize) -> i32;
     vkDeviceWaitIdle(device: usize) -> i32;
     vkCreateFence(device: usize, pInfo: *const c_void, pAlloc: Allocator, pFence: *mut u64) -> i32;
@@ -488,6 +489,7 @@ def_vk_thunks! {
     vkBindImageMemory(device: usize, image: u64, mem: u64, offset: u64) -> i32;
     vkBindImageMemory2(device: usize, count: u32, pInfos: *const c_void) -> i32;
     vkGetBufferDeviceAddress(device: usize, pInfo: *const c_void) -> u64;
+    vkGetBufferDeviceAddressKHR(device: usize, pInfo: *const c_void) -> u64;
     vkCreateBuffer(device: usize, pInfo: *const c_void, pAlloc: Allocator, pBuf: *mut u64) -> i32;
     vkDestroyBuffer(device: usize, buf: u64, pAlloc: Allocator) -> ();
     vkCreateBufferView(device: usize, pInfo: *const c_void, pAlloc: Allocator, pView: *mut u64) -> i32;
@@ -547,6 +549,8 @@ def_vk_thunks! {
     vkCmdSetStencilWriteMask(cmd: usize, faceMask: u32, writeMask: u32) -> ();
     vkCmdSetStencilReference(cmd: usize, faceMask: u32, reference: u32) -> ();
     vkCmdBindDescriptorSets(cmd: usize, bindPoint: u32, layout: u64, firstSet: u32, setCount: u32, pSets: *const u64, dynCount: u32, pDynOffsets: *const u32) -> ();
+    vkCmdPushDescriptorSet(cmd: usize, bindPoint: u32, layout: u64, set: u32, writeCount: u32, pWrites: *const c_void) -> ();
+    vkCmdPushDescriptorSetKHR(cmd: usize, bindPoint: u32, layout: u64, set: u32, writeCount: u32, pWrites: *const c_void) -> ();
     vkCmdBindIndexBuffer(cmd: usize, buf: u64, offset: u64, indexType: u32) -> ();
     vkCmdBindVertexBuffers(cmd: usize, first: u32, count: u32, pBufs: *const u64, pOffsets: *const u64) -> ();
     vkCmdDraw(cmd: usize, vertCount: u32, instCount: u32, firstVert: u32, firstInst: u32) -> ();
@@ -558,10 +562,14 @@ def_vk_thunks! {
     vkCmdDispatch(cmd: usize, x: u32, y: u32, z: u32) -> ();
     vkCmdDispatchIndirect(cmd: usize, buf: u64, offset: u64) -> ();
     vkCmdCopyBuffer(cmd: usize, src: u64, dst: u64, count: u32, pRegions: *const c_void) -> ();
+    vkCmdCopyBuffer2(cmd: usize, pInfo: *const c_void) -> ();
     vkCmdCopyImage(cmd: usize, src: u64, srcLayout: u32, dst: u64, dstLayout: u32, count: u32, pRegions: *const c_void) -> ();
+    vkCmdCopyImage2(cmd: usize, pInfo: *const c_void) -> ();
     vkCmdBlitImage(cmd: usize, src: u64, srcLayout: u32, dst: u64, dstLayout: u32, count: u32, pRegions: *const c_void, filter: u32) -> ();
     vkCmdCopyBufferToImage(cmd: usize, src: u64, dst: u64, dstLayout: u32, count: u32, pRegions: *const c_void) -> ();
+    vkCmdCopyBufferToImage2(cmd: usize, pInfo: *const c_void) -> ();
     vkCmdCopyImageToBuffer(cmd: usize, src: u64, srcLayout: u32, dst: u64, count: u32, pRegions: *const c_void) -> ();
+    vkCmdCopyImageToBuffer2(cmd: usize, pInfo: *const c_void) -> ();
     vkCmdUpdateBuffer(cmd: usize, dst: u64, offset: u64, size: u64, pData: *const c_void) -> ();
     vkCmdFillBuffer(cmd: usize, dst: u64, offset: u64, size: u64, data: u32) -> ();
     vkCmdClearColorImage(cmd: usize, img: u64, layout: u32, pColor: *const c_void, count: u32, pRanges: *const c_void) -> ();
@@ -577,6 +585,7 @@ def_vk_thunks! {
     vkCmdResetQueryPool(cmd: usize, pool: u64, first: u32, count: u32) -> ();
     vkCmdWriteTimestamp(cmd: usize, stage: u32, pool: u64, query: u32) -> ();
     vkCmdWriteTimestamp2(cmd: usize, stage: u64, pool: u64, query: u32) -> ();
+    vkCmdWriteTimestamp2KHR(cmd: usize, stage: u64, pool: u64, query: u32) -> ();
     vkCmdCopyQueryPoolResults(cmd: usize, pool: u64, first: u32, count: u32, dst: u64, offset: u64, stride: u64, flags: u32) -> ();
     vkCmdPushConstants(cmd: usize, layout: u64, stageFlags: u32, offset: u32, size: u32, pValues: *const c_void) -> ();
     vkCmdBeginRenderPass(cmd: usize, pInfo: *const c_void, contents: u32) -> ();
@@ -599,7 +608,16 @@ def_vk_thunks! {
     vkAcquireNextImageKHR(device: usize, swapchain: u64, timeout: u64, sem: u64, fence: u64, pIndex: *mut u32) -> i32;
     vkQueuePresentKHR(queue: usize, pInfo: *const c_void) -> i32;
     vkGetSemaphoreCounterValue(device: usize, sem: u64, pValue: *mut u64) -> i32;
+    vkGetSemaphoreCounterValueKHR(device: usize, sem: u64, pValue: *mut u64) -> i32;
     vkWaitSemaphores(device: usize, pInfo: *const c_void, timeout: u64) -> i32;
+    vkWaitSemaphoresKHR(device: usize, pInfo: *const c_void, timeout: u64) -> i32;
+
+    vkCreateCudaModuleNV(device: usize, pInfo: *const c_void, pAlloc: Allocator, pMod: *mut u64) -> i32;
+    vkGetCudaModuleCacheNV(device: usize, module: u64, pSize: *mut usize, pData: *mut c_void) -> i32;
+    vkCreateCudaFunctionNV(device: usize, pInfo: *const c_void, pAlloc: Allocator, pFunc: *mut u64) -> i32;
+    vkDestroyCudaModuleNV(device: usize, module: u64, pAlloc: Allocator) -> ();
+    vkDestroyCudaFunctionNV(device: usize, func: u64, pAlloc: Allocator) -> ();
+    vkCmdCudaLaunchKernelNV(cmd: usize, pInfo: *const c_void) -> ();
 }
 
 static DLL_PRESENTS: AtomicU64 = AtomicU64::new(0);

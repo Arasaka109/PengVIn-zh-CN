@@ -15,6 +15,9 @@ struct Stored {
     auto_update: bool,
     /// Opt-in: share downloaded signed release bundles over BitTorrent while the launcher stays open.
     seed_releases: bool,
+    seed_limit_kib: u32,
+    seed_resume_at: u64,
+    seed_pause_playing: bool,
     /// The release commit whose last automatic update failed to install or open; skipped until a newer one is offered.
     auto_update_failed: Option<String>,
     update_channel: Channel,
@@ -35,15 +38,21 @@ struct Stored {
     lab_gpu: Option<String>,
     /// The graphics card warning last dismissed: a different one shows again.
     card_dismissed: Option<String>,
-    priority_dismissed: bool,
     nvidia_preview: bool,
     /// Falling snow over the Christmas theme.
     snow: bool,
     /// The title's splash screen in the Christmas look while the launcher has it.
     christmas_splash: bool,
+    /// The New Year scene moves.
+    fireworks: bool,
+    new_year_sound: bool,
     while_playing: WhilePlaying,
     /// The last year the Christmas theme turned itself on, on December 25.
     christmas_year: i32,
+    /// The last year the New Year theme turned itself on for.
+    new_year: i32,
+    /// The last new year the midnight show played for.
+    new_year_show: i32,
     /// Where updates come from.
     update_source: UpdateSource,
     /// The starred mods, by id: the same mod is starred in the mods folder and in the catalog.
@@ -53,6 +62,11 @@ struct Stored {
     /// How Browse orders the catalog. It was `newest_mods_first`, on for the mods updated last.
     #[serde(alias = "newest_mods_first", deserialize_with = "catalog_order")]
     catalog_order: CatalogOrder,
+}
+
+/// The new year that December's days lead to and January's belong to.
+pub fn greeted_year((year, month, _): (i32, u32, u32)) -> i32 {
+    if month == 12 { year + 1 } else { year }
 }
 
 /// What the launcher does while Play runs the title.
@@ -105,6 +119,9 @@ impl Default for Stored {
             notify_updates: true,
             auto_update: true,
             seed_releases: false,
+            seed_limit_kib: pengvin_dist::swarm::DEFAULT_UPLOAD_CAP_BYTES_PER_SEC / 1024,
+            seed_resume_at: 0,
+            seed_pause_playing: false,
             auto_update_failed: None,
             update_channel: Channel::Stable,
             theme: String::new(),
@@ -117,12 +134,15 @@ impl Default for Stored {
             clean_builds: false,
             card_dismissed: None,
             lab_gpu: None,
-            priority_dismissed: false,
             nvidia_preview: false,
             snow: true,
             christmas_splash: true,
+            fireworks: true,
+            new_year_sound: true,
             while_playing: WhilePlaying::default(),
             christmas_year: 0,
+            new_year: 0,
+            new_year_show: 0,
             update_source: UpdateSource::default(),
             favorite_mods: std::collections::BTreeSet::new(),
             enabled_mods_first: false,
@@ -132,7 +152,7 @@ impl Default for Stored {
 }
 
 pub fn file() -> PathBuf {
-    pengvin_core::paths::config_home().join("gui.json")
+    pengvin_core::updates::preferences()
 }
 
 /// The launcher's own choices, kept apart from config.toml: update notices and the theme.
@@ -219,14 +239,6 @@ impl Preferences {
         self.update(|stored| stored.card_dismissed = Some(warning.to_owned()))
     }
 
-    pub fn priority_dismissed(&self) -> bool {
-        self.stored.priority_dismissed
-    }
-
-    pub fn dismiss_priority(&mut self) -> Result<(), Failure> {
-        self.update(|stored| stored.priority_dismissed = true)
-    }
-
     /// Whether the player read what the NVIDIA preview can do to the computer.
     pub fn nvidia_preview(&self) -> bool {
         self.stored.nvidia_preview
@@ -297,7 +309,7 @@ impl Preferences {
         self.update(|stored| {
             // A different source can supply unsigned builds or run a custom fetch command.
             if stored.update_source != source {
-                stored.auto_update = false;
+                stored.auto_update &= stored.update_source.host.signed() && source.host.signed();
                 stored.auto_update_failed = None;
                 stored.update_source = source;
             }
@@ -318,6 +330,7 @@ impl Preferences {
             "light" => Theme::Light,
             "dark" => Theme::Dark,
             "original" => Theme::Original,
+            "new-year" => Theme::NewYear,
             _ => Theme::Christmas,
         }
     }
@@ -331,7 +344,34 @@ impl Preferences {
     }
 
     pub fn set_seed_releases(&mut self, enabled: bool) -> Result<(), Failure> {
-        self.update(|stored| stored.seed_releases = enabled)
+        self.update(|stored| {
+            stored.seed_releases = enabled;
+            if !enabled { stored.seed_resume_at = 0; }
+        })
+    }
+
+    pub fn seed_limit_kib(&self) -> u32 {
+        self.stored.seed_limit_kib
+    }
+
+    pub fn set_seed_limit_kib(&mut self, kib: u32) -> Result<(), Failure> {
+        self.update(|stored| stored.seed_limit_kib = kib)
+    }
+
+    pub fn seed_resume_at(&self) -> u64 {
+        self.stored.seed_resume_at
+    }
+
+    pub fn set_seed_resume_at(&mut self, when: u64) -> Result<(), Failure> {
+        self.update(|stored| stored.seed_resume_at = when)
+    }
+
+    pub fn seed_pause_playing(&self) -> bool {
+        self.stored.seed_pause_playing
+    }
+
+    pub fn set_seed_pause_playing(&mut self, enabled: bool) -> Result<(), Failure> {
+        self.update(|stored| stored.seed_pause_playing = enabled)
     }
 
     pub fn set_theme(&mut self, theme: Theme) -> Result<(), Failure> {
@@ -339,6 +379,7 @@ impl Preferences {
             Theme::Light => "light",
             Theme::Dark => "dark",
             Theme::Christmas => "christmas",
+            Theme::NewYear => "new-year",
             Theme::Original => "original",
         };
         self.update(|stored| stored.theme = name.to_owned())
@@ -391,6 +432,22 @@ impl Preferences {
         self.update(|stored| stored.snow = on)
     }
 
+    pub fn fireworks(&self) -> bool {
+        self.stored.fireworks
+    }
+
+    pub fn set_fireworks(&mut self, on: bool) -> Result<(), Failure> {
+        self.update(|stored| stored.fireworks = on)
+    }
+
+    pub fn new_year_sound(&self) -> bool {
+        self.stored.new_year_sound
+    }
+
+    pub fn set_new_year_sound(&mut self, on: bool) -> Result<(), Failure> {
+        self.update(|stored| stored.new_year_sound = on)
+    }
+
     /// Whether the title's splash screen shows the Christmas logo: with the Christmas theme, unless turned off.
     pub fn christmas_splash(&self) -> bool {
         self.theme() == Theme::Christmas && self.stored.christmas_splash
@@ -427,6 +484,36 @@ impl Preferences {
             }
         })?;
         Ok(true)
+    }
+
+    /// Whether `new_year_day` would turn the theme on today, as this window last read the file.
+    pub fn new_year_due(&self, date: (i32, u32, u32)) -> bool {
+        matches!((date.1, date.2), (12, 31) | (1, 1)) && self.stored.new_year != greeted_year(date)
+    }
+
+    /// On December 31 or January 1, puts on the New Year theme once for that new year, as `christmas_day` does.
+    /// Whether it did.
+    pub fn new_year_day(&mut self, date: (i32, u32, u32)) -> Result<bool, Failure> {
+        if !self.new_year_due(date) {
+            return Ok(false);
+        }
+        let year = greeted_year(date);
+        self.update(|stored| {
+            if stored.new_year != year {
+                stored.new_year = year;
+                stored.theme = "new-year".to_owned();
+            }
+        })?;
+        Ok(true)
+    }
+
+    /// Whether the midnight show has yet to play for this new year.
+    pub fn show_due(&self, date: (i32, u32, u32)) -> bool {
+        self.stored.new_year_show != greeted_year(date)
+    }
+
+    pub fn show_seen(&mut self, date: (i32, u32, u32)) -> Result<(), Failure> {
+        self.update(|stored| stored.new_year_show = greeted_year(date))
     }
 
     /// One change, made to what the file holds now rather than to what this window read before, so a change from

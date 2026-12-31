@@ -1,6 +1,7 @@
 use super::{CompilePolicy, HeadroomRule};
-use crate::vk::ffi::{VK_DRIVER_ID_MESA_NVK, VK_DRIVER_ID_MESA_RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY};
+use crate::vk::ffi::{VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA, VK_DRIVER_ID_MESA_NVK, VK_DRIVER_ID_MESA_RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY};
 
+mod anv;
 pub(super) mod nvidia;
 mod nvk;
 pub(super) mod other;
@@ -11,6 +12,7 @@ enum Driver {
     Radv,
     Nvidia,
     Nvk,
+    Anv,
     Other,
 }
 
@@ -20,6 +22,7 @@ impl Driver {
             VK_DRIVER_ID_MESA_RADV => Self::Radv,
             VK_DRIVER_ID_NVIDIA_PROPRIETARY => Self::Nvidia,
             VK_DRIVER_ID_MESA_NVK => Self::Nvk,
+            VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA => Self::Anv,
             _ => Self::Other,
         }
     }
@@ -75,6 +78,7 @@ pub(super) const fn rules(driver_id: u32) -> &'static DriverRules {
         Driver::Radv => &radv::RULES,
         Driver::Nvidia => &nvidia::RULES,
         Driver::Nvk => &nvk::RULES,
+        Driver::Anv => &anv::RULES,
         Driver::Other => &other::RULES,
     }
 }

@@ -650,6 +650,7 @@ fn make_backend(why: &mut String) -> Option<VkBackend> {
         nvk_ir = shader_target.nvk_ir,
         texel_windows = shader_target.texel_windows,
         lane_ir = shader_target.lane_ir,
+        card_cells = shader_target.card_cells,
         module_identifiers = ctx.module_identifier_fn().is_some(),
         ?host_gfx,
         shader_target = crate::vk::host::describe_target(&shader_target),

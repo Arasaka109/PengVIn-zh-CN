@@ -93,6 +93,23 @@ pub enum Request {
     Offline,
 }
 
+impl Response {
+    pub(crate) fn page(
+        listings: Vec<Listing>,
+        more: bool,
+        findings: Vec<(i64, pengvin_mesh::guard::Finding)>,
+    ) -> Self {
+        if findings.is_empty() {
+            Self::Catalog { listings, more }
+        } else {
+            Self::Update {
+                listings,
+                more,
+                findings,
+            }
+        }
+    }
+}
 impl Request {
     fn negotiate(&mut self, selected: &[u8]) -> Result<u16> {
         let protocol = negotiated(selected)?;
@@ -137,6 +154,11 @@ impl Request {
     deny_unknown_fields
 )]
 pub enum Response {
+    Update {
+        findings: Vec<(i64, pengvin_mesh::guard::Finding)>,
+        listings: Vec<Listing>,
+        more: bool,
+    },
     Catalog {
         listings: Vec<Listing>,
         more: bool,
@@ -289,6 +311,8 @@ async fn received(stream: &mut RecvStream, delta: bool) -> Result<Response> {
 struct Submission {
     images: bool,
     packed: Vec<u8>,
+    /// For hosts before `SHADER_LISTS`.
+    unlisted: Option<Vec<u8>>,
     /// For hosts before `BRIDGE_BUILDS`, which don't know that stage.
     unbridged: Option<Vec<u8>>,
     summary: Option<Vec<u8>>,
@@ -297,6 +321,9 @@ struct Submission {
 
 impl Submission {
     fn new(mut execution: Execution) -> Result<Self> {
+        if execution.outcome != model::Outcome::Completed {
+            execution.shaders = None;
+        }
         if let Some(log) = &mut execution.build_log {
             *log = log.shared();
         }
@@ -311,11 +338,17 @@ impl Submission {
         };
         let packed = match pack(&execution) {
             Ok(bytes) => bytes,
+            Err(_) if execution.shaders.take().is_some() && let Ok(bytes) = pack(&execution) => bytes,
             Err(_) if execution.outcome == model::Outcome::Failed => {
                 execution.traces.clear();
                 pack(&execution)?
             }
             Err(error) => return Err(error),
+        };
+        let unlisted = if execution.shaders.take().is_some() {
+            Some(pack(&execution)?)
+        } else {
+            None
         };
         let unbridged = if let Some(stop) = &mut execution.stopped
             && stop.stage == model::Stage::BuildingBridge
@@ -347,6 +380,7 @@ impl Submission {
         Ok(Self {
             images,
             packed,
+            unlisted,
             unbridged,
             summary,
             legacy,
@@ -373,6 +407,11 @@ impl Submission {
             && let Some(unbridged) = &self.unbridged
         {
             return unbridged;
+        }
+        if protocol < model::SHADER_LISTS
+            && let Some(unlisted) = &self.unlisted
+        {
+            return unlisted;
         }
         &self.packed
     }

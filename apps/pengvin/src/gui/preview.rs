@@ -31,8 +31,9 @@ fn nouveau_dp_max_clock_khz(device: Option<u16>) -> u32 {
     match device {
         // GTX 16 and RTX 20 to 40: two heads with DSC, 1340 MHz each. That's enough for 4K 240 Hz.
         Some(0x1e00..=0x28ff) => 2_680_000,
-        // The bigger RTX 50: one head with DSC. Small ones may run the newer firmware, which is still without it.
-        Some(0x2b00..=0x2cff | 0x2f00..=0x2fff) => 2_147_000,
+        // The bigger RTX 50: what DP 1.4 carries with DSC, 25.92 Gbps less 3% at 8 1/8 bits per pixel, as in
+        // nouveau_dp_dsc.c. Small ones may run the newer firmware, which is still without it.
+        Some(0x2b00..=0x2cff | 0x2f00..=0x2fff) => 3_090_000,
         // No DSC: DP 1.4 HBR3 (25.92 Gbps) caps at 864 MHz at 10 bpc / HDR (and 1080 MHz at 8 bpc, which 4K 120 Hz at
         // ~1188 MHz also exceeds).
         _ => 864_000,
@@ -76,13 +77,13 @@ fn driver_switch_mode_warning(
     let hz = mode.refresh_hz.to_string();
     if over.len() == 1 {
         said(
-            en("{display} is set to {size} at {hz} Hz. The preview’s driver may lose signal at this refresh rate; lower it in your display settings before switching."),
+            en("{display} is set to {size} at {hz} Hz. PengVIn’s driver may lose signal at this refresh rate; lower it in your display settings before switching."),
             &[("display", display), ("size", &size), ("hz", &hz)],
         )
     } else {
         let extra = (over.len() - 1).to_string();
         said(
-            en("{display} ({size} at {hz} Hz) and {extra} other display(s) may lose signal on the preview’s driver at these refresh rates; lower them in your display settings before switching."),
+            en("{display} ({size} at {hz} Hz) and {extra} other display(s) may lose signal on PengVIn’s driver at these refresh rates; lower them in your display settings before switching."),
             &[("display", display), ("size", &size), ("hz", &hz), ("extra", &extra)],
         )
     }

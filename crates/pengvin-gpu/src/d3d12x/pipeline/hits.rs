@@ -84,6 +84,7 @@ struct Book {
 static BOOK: LazyLock<Mutex<Book>> = LazyLock::new(|| {
     Mutex::new(Book { members: HashMap::new(), families: HashMap::new(), waiting: Vec::new(), most: MOST_VARIANTS })
 });
+/// Programs that wait to be joined and that no running join has taken.
 static WAITING: AtomicUsize = AtomicUsize::new(0);
 static LAST: AtomicU64 = AtomicU64::new(0);
 static GATHERING: AtomicUsize = AtomicUsize::new(0);
@@ -91,6 +92,10 @@ static HELD: AtomicUsize = AtomicUsize::new(0);
 
 fn book() -> MutexGuard<'static, Book> {
     BOOK.lock().unwrap_or_else(|e| e.into_inner())
+}
+
+fn recount(book: &Book) {
+    WAITING.store(book.waiting.iter().filter(|member| !member.gathering.load(Relaxed)).count(), Relaxed);
 }
 
 fn told(program: &CompactCompute) -> Recipe<'_> {
@@ -268,7 +273,7 @@ fn wait(member: &Arc<Member>) {
         Ok(_) => {
             let mut book = book();
             book.waiting.push(Arc::clone(member));
-            WAITING.store(book.waiting.len(), Relaxed);
+            recount(&book);
             LAST.store(crate::frame::current(), Relaxed);
         }
         Err(why) => tracing::debug!(program = format_args!("{:08x}", member.id), %why, "shades its ray hits alone"),
@@ -393,6 +398,7 @@ fn picked() -> Option<Cluster> {
         members.push(member);
     }
     members[old..].iter().for_each(|member| member.gathering.store(true, Relaxed));
+    recount(&book);
     drop(book);
     Some(Cluster { members, old, sketch })
 }
@@ -419,7 +425,6 @@ fn group() {
             book.waiting.retain(|member| !family.members.contains(&member.key));
             let cell = OnceLock::from(Some(Arc::clone(&family)));
             book.families.insert(key, Arc::new(cell));
-            WAITING.store(book.waiting.len(), Relaxed);
             drop(book);
             compiler::joined_hits();
             seat(&family);
@@ -430,6 +435,7 @@ fn group() {
             tracing::info!(ids = ids(&members), programs = family.members.len(), of = members.len(), took = ?started.elapsed(), "ray hits of many materials share a shader");
         }
         Ok(None) => {
+            drop(book);
             tracing::info!(ids = ids(&members), took = ?started.elapsed(), "no more ray hits fit this shader");
             members[old..].iter().for_each(|member| member.passed.store(true, Relaxed));
         }
@@ -439,15 +445,17 @@ fn group() {
             if old == 0 {
                 book.most = (members.len() / 2).max(1);
             }
+            drop(book);
         }
         Err(why) => {
             tracing::warn!(ids = ids(&members), %why, "shades its ray hits alone");
             book.waiting.retain(|member| member.key != members[0].key);
-            WAITING.store(book.waiting.len(), Relaxed);
+            drop(book);
             members[0].forget();
         }
     }
     members[old..].iter().for_each(|member| member.gathering.store(false, Relaxed));
+    recount(&self::book());
 }
 
 fn gather(vk: &'static backend::VkBackend, cluster: &Cluster) -> Result<Option<(Key, Arc<Family>)>, String> {

@@ -218,118 +218,104 @@ impl NativeProgram {
     pub fn patched_code(&self) -> Vec<u8> {
         self.patched().into_owned()
     }
+}
 
-    /// Re-patch a container pixel shader's export sites with the `SPI_SHADER_COL_FORMAT` slot
-    /// (`1..=9`) chosen for each render target (`0..8`), leaving slot `0` at `32_ABGR` (`9`).
-    /// Returns the resulting `(SPI_SHADER_COL_FORMAT, CB_SHADER_MASK)` when at least one site
-    /// picked a target-matched slot.
-    pub fn apply_export_patches(
-        &self,
-        code: &mut [u8],
-        target_formats: &[u32; 8],
-        dual_source: bool,
-    ) -> Option<(u32, u32)> {
-        let StageIo::Ps { cb_shader_mask, patches, formats, .. } = &self.io else {
+/// The endings a container's pixel program has for each format its targets can have, of which one is
+/// written into the code for the targets it draws into.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportEndings {
+    /// What each patched export can end with, by target.
+    sites: Vec<ExportPatch>,
+    /// The target each export writes ([`ExportFormats::slots`]).
+    routes: [u8; MRTS],
+    /// Exports without endings of their own, bit k for `exp mrt<k>`: full width, and compressed.
+    full: u8,
+    compressed: u8,
+    /// The channels written to each target, where the program's stage data numbers them.
+    mask: u32,
+    routed: bool,
+}
+
+impl ExportEndings {
+    /// None for a program whose code already fits its targets.
+    pub fn of(program: &NativeProgram) -> Option<Self> {
+        let StageIo::Ps { cb_shader_mask, patches, formats, .. } = &program.io else {
             return None;
         };
         if patches.is_empty() {
             return None;
         }
-        let mut chosen = [0usize; MRTS];
-        let mut any = false;
-        for patch in patches {
-            let mrt = usize::from(patch.mrt);
-            if mrt >= MRTS {
-                continue;
-            }
-            let rt = if dual_source && patch.mrt < 2 {
-                0
-            } else if let Some(f) = formats {
-                f.slots[mrt].unwrap_or(patch.mrt)
-            } else {
-                patch.mrt
-            };
-            let wanted = target_formats.get(usize::from(rt)).copied().unwrap_or(0) as usize;
-            let slot = if wanted > 0 && wanted < 10 && patch.variants[wanted].iter().any(|&w| w != 0) {
-                any = true;
-                wanted
-            } else {
-                PATCH_FULL
-            };
-            let end = (patch.offset as usize).saturating_add(patch.variants[slot].len()).saturating_mul(4);
-            if end > code.len() {
-                return None;
-            }
-            chosen[mrt] = slot;
-        }
-        if !any {
-            return None;
-        }
-        let unpatched = if formats.is_none() {
-            let insts = crate::gfx10::decode(code).ok()?;
-            let mut extra = [(false, false); MRTS];
-            for i in &insts {
-                if i.encoding == crate::gfx10::Encoding::Exp
-                    && let crate::gfx10::Fields::Exp { target: t @ 0..=7, src, compr, .. } = i.fields(self.wave64)
-                    && src.iter().any(Option::is_some)
-                    && chosen[usize::from(t)] == 0
-                {
-                    extra[usize::from(t)] = (true, compr);
-                }
-            }
-            Some(extra)
+        let patched = patches.iter().fold(0u8, |m, p| m | 1 << p.mrt);
+        let (mut full, mut compressed) = (0u8, 0u8);
+        if let Some(f) = formats {
+            full = enabled_targets(f.col) & !patched;
         } else {
-            None
+            for i in crate::gfx10::decode(&program.code).ok()? {
+                if i.encoding == crate::gfx10::Encoding::Exp
+                    && let crate::gfx10::Fields::Exp { target: t @ 0..=7, src, compr, .. } = i.fields(program.wave64)
+                    && src.iter().any(Option::is_some)
+                    && patched & (1 << t) == 0
+                {
+                    let (to, other) = if compr { (&mut compressed, &mut full) } else { (&mut full, &mut compressed) };
+                    *to |= 1 << t;
+                    *other &= !(1 << t);
+                }
+            }
+        }
+        Some(Self {
+            sites: patches.clone(),
+            routes: std::array::from_fn(|k| formats.and_then(|f| f.slots[k]).unwrap_or(k as u8)),
+            full,
+            compressed,
+            mask: *cb_shader_mask,
+            routed: formats.is_some(),
+        })
+    }
+
+    /// The `(SPI_SHADER_COL_FORMAT, CB_SHADER_MASK)` for targets that want `target_formats` (0 for a
+    /// slot without a target). What is exported to no target is dropped, whatever its format: it
+    /// ends in FP16, as for the title's material targets, so that a program drawn into the first of
+    /// them alone is the one drawn into all six.
+    pub fn formats(&self, target_formats: &[u32; MRTS], dual_source: bool) -> (u32, u32) {
+        let wanted = |export: usize| {
+            let target = if dual_source && export < 2 { 0 } else { usize::from(self.routes[export]) };
+            match target_formats[target] {
+                0 => COL_FP16_ABGR,
+                format => format,
+            }
         };
-        let mut col = formats.map_or(0, |f| f.col);
-        let mut mask = if !dual_source && formats.is_some() { *cb_shader_mask } else { 0 };
-        for patch in patches {
-            let mrt = usize::from(patch.mrt);
-            if mrt >= MRTS {
-                continue;
-            }
-            let slot = chosen[mrt];
-            let start = patch.offset as usize * 4;
-            for (i, word) in patch.variants[slot].iter().enumerate() {
-                let at = start + 4 * i;
-                code[at..at + 4].copy_from_slice(&word.to_le_bytes());
-            }
-            let shift = 4 * u32::from(patch.mrt);
-            col = (col & !(0xf << shift)) | ((slot as u32) << shift);
-            if !dual_source && formats.is_none() {
-                let m = (*cb_shader_mask >> shift) & 0xf;
-                mask |= (if m != 0 { m } else { 0xf }) << shift;
+        let mut col = 0;
+        for site in &self.sites {
+            let k = usize::from(site.mrt);
+            let has = |format: u32| site.variants.get(format as usize).is_some_and(|v| v.iter().any(|&w| w != 0));
+            col |= Some(wanted(k)).filter(|&f| has(f)).unwrap_or(COL_32_ABGR) << (4 * k);
+        }
+        for k in 0..MRTS {
+            if self.full & (1 << k) != 0 {
+                col |= COL_32_ABGR << (4 * k);
+            } else if self.compressed & (1 << k) != 0 {
+                col |= Some(wanted(k)).filter(|f| (4..=8).contains(f)).unwrap_or(COL_FP16_ABGR) << (4 * k);
             }
         }
-        if let Some(extra) = unpatched {
-            for (t, (present, compr)) in extra.into_iter().enumerate() {
-                if !present {
-                    continue;
-                }
-                let shift = 4 * t as u32;
-                let rt = if dual_source && t < 2 { 0 } else { t };
-                let wanted = target_formats.get(rt).copied().unwrap_or(0);
-                let format = if compr {
-                    if (4..=8).contains(&wanted) { wanted } else { 4 }
-                } else {
-                    COL_32_ABGR
-                };
-                col |= format << shift;
-                if !dual_source {
-                    let m = (*cb_shader_mask >> shift) & 0xf;
-                    mask |= (if m != 0 { m } else { 0xf }) << shift;
-                }
+        if self.routed && !dual_source {
+            return (col, self.mask);
+        }
+        let mask = (0..MRTS).filter(|k| col >> (4 * k) & 0xf != 0).fold(0, |mask, k| {
+            let channels = self.mask >> (4 * k) & 0xf;
+            mask | (if dual_source || channels == 0 { 0xf } else { channels }) << (4 * k)
+        });
+        (col, mask)
+    }
+
+    /// Writes the endings `col` ([`Self::formats`]) names into the program's code.
+    pub fn write(&self, code: &mut [u8], col: u32) {
+        for site in &self.sites {
+            let ending = &site.variants[(col >> (4 * u32::from(site.mrt)) & 0xf) as usize];
+            let start = site.offset as usize * 4;
+            for (to, word) in code[start..start + 4 * ending.len()].as_chunks_mut::<4>().0.iter_mut().zip(ending) {
+                *to = word.to_le_bytes();
             }
         }
-        if dual_source {
-            for k in 0..MRTS {
-                let shift = 4 * k as u32;
-                if (col >> shift) & 0xf != 0 {
-                    mask |= 0xf << shift;
-                }
-            }
-        }
-        Some((col, mask))
     }
 }
 
@@ -442,6 +428,8 @@ pub struct ExportFormats {
 
 /// `SPI_SHADER_COL_FORMAT` `32_ABGR`: the full-width variant FSSM export patches are taken at.
 const COL_32_ABGR: u32 = 9;
+/// `FP16_ABGR`: what the title's material targets are written in.
+const COL_FP16_ABGR: u32 = 4;
 
 /// The colour targets `mask` (`CB_SHADER_MASK`) enables, bit k for target k.
 pub fn enabled_targets(mask: u32) -> u8 {

@@ -54,7 +54,7 @@ pengvin_core::switch!(QUEUES_IN_TURNS = "dev.gpu.queues_in_turns", Nvk, Launch,
 pub(super) const NVK_DEBUG: &str = "NVK_DEBUG";
 const NVK_TURNS: &str = "compute_turns";
 
-pub use pengvin_core::gpu::{AMD, Gpu, NVIDIA, gpus};
+pub use pengvin_core::gpu::{AMD, Gpu, INTEL, NVIDIA, gpus};
 use pengvin_core::config::en;
 use pengvin_core::mesa::Driver as MesaDriver;
 use pengvin_core::switch::{Host, Switch};
@@ -78,9 +78,17 @@ pub(crate) fn kernel_driver(gpu: &Gpu) -> Option<String> {
     Some(link.file_name()?.to_str()?.to_owned())
 }
 
+fn arc_b(gpu: &Gpu) -> bool {
+    gpu.device_id().is_some_and(|device| pengvin_core::gpu::arc_b(gpu.vendor, device))
+}
+
 pub(crate) fn runnable(gpu: &Gpu) -> bool {
     let driver = kernel_driver(gpu);
-    matches!((gpu.vendor, driver.as_deref()), (AMD, Some("amdgpu")) | (NVIDIA, Some("nvidia" | "nouveau")))
+    match (gpu.vendor, driver.as_deref()) {
+        (AMD, Some("amdgpu")) | (NVIDIA, Some("nvidia" | "nouveau")) => true,
+        (INTEL, Some("xe")) => arc_b(gpu),
+        _ => false,
+    }
 }
 
 /// The cards to pick from: those with a kernel driver the title can use, or all of them if none has one.
@@ -97,6 +105,18 @@ fn pick_gpu<'a>(settings: &Settings, gpus: &'a [Gpu], vendor: u32) -> Option<&'a
         settings.driver.gpu.is_none_or(|card| card.vendor == gpu.vendor && Some(card.device) == gpu.device_id())
     };
     candidates(gpus, |gpu| gpu.vendor == vendor && named(gpu)).into_iter().max_by_key(|gpu| gpu_rank(gpu))
+}
+
+/// The Arc B card of a PC without an AMD or NVIDIA card. Graphics inside a processor don't count as one.
+fn only_arc<'a>(settings: &Settings, gpus: &'a [Gpu]) -> Option<&'a Gpu> {
+    let arc = pick_gpu(settings, gpus, INTEL)
+        .filter(|gpu| runnable(gpu))?;
+    (!before_arc(gpus)).then_some(arc)
+}
+
+/// Whether the PC has an AMD or NVIDIA card, which is picked before an Arc card. Graphics inside a processor don't count.
+pub(crate) fn before_arc(gpus: &[Gpu]) -> bool {
+    gpus.iter().any(|gpu| gpu.vendor == NVIDIA || (gpu.vendor == AMD && !shares_ram(gpu)))
 }
 
 /// Names the card Auto would have picked by size alone, if it left it out for its kernel driver.
@@ -353,7 +373,8 @@ impl Driver {
         Some(format!("{why} This launch uses FSR."))
     }
 
-    fn card(&self, settings: &Settings, gpus: &[Gpu]) -> Option<(u32, u32)> {
+    /// The vendor and device of the card the title runs on.
+    pub(super) fn card(&self, settings: &Settings, gpus: &[Gpu]) -> Option<(u32, u32)> {
         if let Some(card) = settings.driver.gpu {
             return Some((card.vendor, card.device));
         }
@@ -411,6 +432,7 @@ impl Driver {
         match self.family {
             Family::Radv if *icd == settings.paths.radv_icd() => Some(MesaDriver::Radv),
             Family::Nvidia if *icd == settings.paths.nvk_icd() => Some(MesaDriver::Nvk),
+            Family::Intel if *icd == settings.paths.anv_icd() => Some(MesaDriver::Anv),
             _ => None,
         }
     }
@@ -420,6 +442,7 @@ impl Driver {
             Family::Radv => "radv",
             Family::Nvidia if self.mesa(settings) == Some(MesaDriver::Nvk) => "nvk",
             Family::Nvidia => "nvidia",
+            Family::Intel => "anv",
         }
     }
 
@@ -427,6 +450,7 @@ impl Driver {
         let vendor = match self.family {
             Family::Radv => AMD,
             Family::Nvidia => NVIDIA,
+            Family::Intel => INTEL,
         };
         pick_gpu(settings, gpus, vendor)
     }
@@ -449,6 +473,7 @@ impl Driver {
         };
         let has_nvidia = || gpus.iter().any(|gpu| gpu.vendor == NVIDIA) || nvidia_version().is_some();
         let patched = Some(settings.paths.radv_icd());
+        let intel = |reason: &str| named(Family::Intel, Some(settings.paths.anv_icd()), reason);
         let nvidia = |reason: &str| {
             let selected = pick_gpu(settings, gpus, NVIDIA);
             if selected.and_then(kernel_driver).as_deref() == Some("nouveau") {
@@ -468,7 +493,11 @@ impl Driver {
                 match settings.driver.gpu.map(|card| card.vendor) {
                     Some(NVIDIA) => return nvidia("driver.gpu"),
                     Some(AMD) => return named(Family::Radv, patched, "driver.gpu"),
+                    Some(INTEL) => return intel("driver.gpu"),
                     _ => {}
+                }
+                if only_arc(settings, gpus).is_some() {
+                    return intel("the only graphics card is an Intel Arc B");
                 }
                 let supported = |gpu: &Gpu| matches!(gpu.vendor, AMD | NVIDIA);
                 let cards = candidates(gpus, supported);
@@ -537,6 +566,9 @@ impl Driver {
             (_, Family::Nvidia) if self.mesa(settings).is_some() => {
                 format!("`{} setup` builds the missing NVK driver at {}", pengvin_core::paths::program(), icd.display())
             }
+            (_, Family::Intel) if self.mesa(settings).is_some() => {
+                format!("no patched ANV at {}: `{} setup` builds it", icd.display(), pengvin_core::paths::program())
+            }
             (_, Family::Radv) => format!("no patched RADV at {}: `{} setup` builds it", icd.display(), pengvin_core::paths::program()),
             _ => format!("no Vulkan driver manifest at {}", icd.display()),
         })
@@ -552,7 +584,7 @@ impl Driver {
             set("VK_LOADER_DEBUG", "error".to_owned());
         }
         let nvk = self.mesa(settings) == Some(MesaDriver::Nvk);
-        if self.family == Family::Radv || nvk {
+        if self.family != Family::Nvidia || nvk {
             set("MESA_SHADER_CACHE_DIR", settings.paths.mesa_cache().to_string_lossy().into_owned());
             set("MESA_SHADER_CACHE_MAX_SIZE", "32G".to_owned());
         }
@@ -566,6 +598,7 @@ impl Driver {
                     set("radv_fp8_emulation", "1".to_owned());
                 }
             }
+            Family::Intel => {}
             Family::Nvidia if nvk => {
                 let late = crate::settings::switched(settings, self, &LATE_BINDS);
                 let stops = !crate::settings::switched(settings, self, &COMPUTE_CHAINS);
@@ -626,7 +659,7 @@ impl Driver {
 
     pub fn cache(&self, settings: &Settings) -> PathBuf {
         match self.family {
-            Family::Radv => settings.paths.mesa_cache(),
+            Family::Radv | Family::Intel => settings.paths.mesa_cache(),
             Family::Nvidia if self.mesa(settings).is_some() => settings.paths.mesa_cache(),
             Family::Nvidia => settings.paths.nvidia_cache(),
         }
@@ -802,8 +835,6 @@ mod tests {
 
     #[test]
     fn auto_driver_prefers_larger_supported_gpu_over_boot_vga_igpu() {
-        use pengvin_core::gpu::INTEL;
-
         const MIB: u64 = 1 << 20;
         const GIB: u64 = 1 << 30;
         let apu_dir = tempfile::tempdir().unwrap();

@@ -118,12 +118,20 @@ impl Paths {
         self.deps.join(MesaDriver::Nvk.icd())
     }
 
+    pub fn anv(&self) -> PathBuf {
+        self.deps.join(MesaDriver::Anv.install_dir())
+    }
+
+    pub fn anv_icd(&self) -> PathBuf {
+        self.deps.join(MesaDriver::Anv.icd())
+    }
+
     pub fn xess(&self) -> PathBuf {
         self.deps.join("xess")
     }
 
     pub fn apex_package(&self) -> PathBuf {
-        self.deps.join("apex-nr/V.B20")
+        self.deps.join("apex-nr/0.2.0")
     }
 
     pub fn apex_nr(&self) -> PathBuf {
@@ -177,13 +185,13 @@ pengvin_core::section! {
         #[title = "CPU Affinity"]
         #[help = "Split keeps title threads on separate cores. All cores lets Linux decide."]
         pub affinity: Affinity = Affinity::Split,
-        #[title = "Docked Power"]
-        #[help = "Lets the Xbox Ally X use 45 W while it is plugged in. Needs CPU priority."]
-        pub docked_power: bool = false,
         #[help = "First person as the fourth step of the View button's camera, and an entry of the camera menu."]
         pub first_person: bool = true,
         #[help = "Higher frame rate in crowded streets. Distant and hidden people, traffic and sound update less often."]
         pub fast_simulation: bool = false,
+        #[title = "Crowds and Traffic"]
+        #[help = "Fewer people and cars raise FPS when your processor is the limit."]
+        pub population: pengvin_game::population::Population = pengvin_game::population::Population::default(),
         #[help = "Steady rain everywhere in wet weather outside missions. Off, the title decides where it rains."]
         pub free_roam_rain: bool = false,
         #[title = "Phone Extras"]
@@ -381,6 +389,9 @@ pengvin_core::section! {
         pub window_glass_distance: GlassDistance = GlassDistance::default(),
         #[title = "Ray Reconstruction"]
         pub ray_reconstruction: dlss::Reconstruction = dlss::Reconstruction::Off,
+        #[title = "Ray Reconstruction"]
+        #[help = "Reduces ray tracing noise on supported GPUs."]
+        pub apex_ray_reconstruction: bool = false,
         #[title = "Multiplier"]
         #[help = "Shown frames per rendered frame. FSR: 2x only."]
         pub frame_generation_frames: dlssg::Shown = dlssg::Shown::default(),
@@ -398,6 +409,9 @@ pengvin_core::section! {
         #[title = "Softer Highlights"]
         #[help = "Less glare on sunlit sand, walls and clouds."]
         pub softer_highlights: bool = false,
+        #[title = "Smooth Power Cables"]
+        #[help = "Less frayed power cables, but darker and heavier."]
+        pub smooth_power_cables: bool = false,
         #[title = "Water Filter"]
         #[help = "Less grain in water reflections."]
         pub water_filter: bool = true,
@@ -900,12 +914,13 @@ impl Display {
     }
 
     pub fn can_regenerate(&self) -> bool {
-        self.ray_tracing_mode() != RayTracing::Minimal && (self.upscaler != Upscaler::Dlss || self.ray_reconstruction.active().is_none())
+        self.ray_tracing_mode() != RayTracing::Minimal && !self.reconstructs()
     }
 
-    /// Whether DLSS Ray Reconstruction takes the traced light.
+    /// Whether DLSS or Apex NR Ray Reconstruction takes the traced light.
     pub fn reconstructs(&self) -> bool {
-        self.upscaler == Upscaler::Dlss && self.ray_reconstruction.active().is_some()
+        (self.upscaler == Upscaler::Dlss && self.ray_reconstruction.active().is_some())
+            || (self.upscaler == Upscaler::ApexNr && self.apex_ray_reconstruction)
     }
 
     pub fn traces_reflections(&self) -> bool {
@@ -1288,6 +1303,7 @@ pengvin_core::choices!(open Vulkan {
 pub enum Family {
     Radv,
     Nvidia,
+    Intel,
 }
 
 impl Serialize for Vulkan {
@@ -1321,7 +1337,7 @@ impl<'de> Deserialize<'de> for Vulkan {
             Named(String),
             Manifest(Manifest),
         }
-        let expected = "\"auto\", \"radv\", \"host\", \"nvk\", or { icd = \"/path/to/icd.json\", family = \"radv\" | \"nvidia\" }";
+        let expected = "\"auto\", \"radv\", \"host\", \"nvk\", or { icd = \"/path/to/icd.json\", family = \"radv\" | \"nvidia\" | \"intel\" }";
         let raw = Raw::deserialize(deserializer).ok();
         // An untagged enum's own error only says that no variant matched.
         match raw.ok_or_else(|| serde::de::Error::custom(format!("expected {expected}")))? {
@@ -3042,15 +3058,25 @@ impl Settings {
     }
 
     pub fn raw_reflections(&self) -> bool {
-        self.reconstructs_rays() || self.prepares_ray_regeneration() || self.live_upscaling() && crate::setup::dlss_models(self, true).iter().any(|model| model.ray())
+        self.reconstructs_rays()
+            || self.prepares_ray_regeneration()
+            || self.live_upscaling()
+                && (self.verified_apex_nr()
+                    || crate::setup::dlss_models(self, true).iter().any(|model| model.ray()))
     }
 
     pub fn verified_xess(&self) -> bool {
         crate::setup::Step::Xess.installed(self)
     }
 
+    pub fn verified_apex_nr(&self) -> bool {
+        crate::setup::Step::ApexNr.installed(self)
+    }
+
     fn prepare_apex(&self) -> bool {
-        self.display.frame_generation == FrameGeneration::ApexNr || (self.live_upscaling() && crate::setup::Step::ApexNr.installed(self))
+        self.display.frame_generation == FrameGeneration::ApexNr
+            || self.display.upscaler == Upscaler::ApexNr
+            || (self.live_upscaling() && crate::setup::Step::ApexNr.installed(self))
     }
 
     fn prepare_xefg(&self) -> bool {
@@ -3201,6 +3227,8 @@ pub(crate) fn switch_host(settings: &Settings, driver: &crate::run::driver::Driv
         Host::Nvidia
     } else if driver.family == Family::Nvidia {
         Host::Nvk
+    } else if driver.family == Family::Intel {
+        Host::Intel
     } else {
         Host::Other
     }
@@ -3285,6 +3313,7 @@ pub fn install_title(settings: &Settings, decided: &Decided, measurement: bool) 
             world: s.dev.keys.world.as_ref().map(|world| world.keys.clone()),
         },
     });
+    pengvin_game::population::set_population(s.title.population);
     pengvin_game::pad_effects::set_adaptive_triggers(s.input.adaptive_triggers);
     pengvin_game::pad_effects::set_trigger_strength(s.input.trigger_strength);
     pengvin_game::pad_effects::set_throttle_notch(s.input.throttle_notch);

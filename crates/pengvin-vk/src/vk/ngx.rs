@@ -941,6 +941,7 @@ impl Create {
             RAY_RECONSTRUCTION
         } else {
             p.set_i32(c"DLSS.Enable.Output.Subrects", 1);
+            p.set_i32(c"FreeMemOnReleaseFeature", 1);
             SUPER_SAMPLING
         }
     }
@@ -1031,6 +1032,7 @@ impl Device {
 pub struct Reconstruction {
     pub materials: [NgxImageViewInfoVk; 3],
     pub hit_distance: Option<NgxImageViewInfoVk>,
+    pub depth: Option<NgxImageViewInfoVk>,
     pub guide_bytes: u64,
     pub view: [[f32; 4]; 4],
     pub projection: [[f32; 4]; 4],

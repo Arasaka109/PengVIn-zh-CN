@@ -2059,6 +2059,12 @@ impl IndexedDescriptors {
         ] {
             for (image_type, layers, samples, flags) in shapes {
                 let (layers, flags) = if r32 { (1, 0) } else { (layers, flags) };
+                // ANV has no multisampled storage images.
+                let usage = if samples > 1 && ctx.driver_id == crate::vk::ffi::VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA {
+                    (usage & !VK_IMAGE_USAGE_STORAGE_BIT) | VK_IMAGE_USAGE_SAMPLED_BIT
+                } else {
+                    usage
+                };
                 images.push(DedicatedImage::placeholder(ctx, image_type, layers, samples, format, flags, usage)?);
             }
         }

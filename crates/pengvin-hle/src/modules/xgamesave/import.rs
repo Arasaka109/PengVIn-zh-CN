@@ -1,11 +1,15 @@
 use super::benchmark::profile_root;
-use super::{Source, commit, container_dir, current, load, version_number};
+use super::{
+    MAIN_NAME, NAMES, Source, commit, container_dir, current, decode, file_name, load, name_in,
+    names_in, playthrough_name, playthroughs, playthroughs_in, renamed, story_save, usable,
+    version_number, write_whole,
+};
 use std::collections::{BTreeMap, VecDeque};
 use std::path::{Path, PathBuf};
 use std::time::SystemTime;
 use std::{fs, io};
 
-const DEPTH: usize = 10;
+const DEPTH: usize = 13;
 const FOLDERS: usize = 20_000;
 const KEPT: &str = "saves-before-import";
 
@@ -76,10 +80,49 @@ fn newest(dir: &Path) -> Option<Found> {
     })
 }
 
-fn found(from: &Path, title: u32, config: &str, own: Option<&Path>) -> Vec<Found> {
+fn place(dir: &Path, playthroughs: &Path) -> Option<PathBuf> {
+    let mut parts = dir.iter();
+    if !parts.any(|p| p.eq_ignore_ascii_case(playthroughs)) {
+        return Some(PathBuf::new());
+    }
+    let below: Vec<&str> = parts.map(|p| p.to_str()).collect::<Option<_>>()?;
+    let playthrough =
+        |name: &str| decode(name).and_then(|name| playthrough_name(&name).map(file_name));
+    let later_page = |page: &str| {
+        page.parse::<u32>()
+            .ok()
+            .filter(|page| *page > 1)
+            .map(|page| page.to_string())
+    };
+    let below: PathBuf = match below[..] {
+        [name] => playthrough(name)?.into(),
+        [".main-pages", page] => [".main-pages".to_owned(), later_page(page)?]
+            .iter()
+            .collect(),
+        [name, ".pages", page] => [playthrough(name)?, ".pages".to_owned(), later_page(page)?]
+            .iter()
+            .collect(),
+        _ => return None,
+    };
+    Some(playthroughs.join(below))
+}
+
+fn found(
+    from: &Path,
+    title: u32,
+    config: &str,
+    own: Option<&Path>,
+    newest_by_name: &mut BTreeMap<(PathBuf, String), Found>,
+) {
     let title = format!("{title:08X}");
-    let mut newest_by_name: BTreeMap<String, Found> = BTreeMap::new();
+    let playthroughs = playthroughs(Path::new(config));
     let mut queue = VecDeque::from([(from.to_owned(), 0)]);
+    if from
+        .file_name()
+        .is_some_and(|name| name.eq_ignore_ascii_case(config))
+    {
+        queue.push_back((super::playthroughs(from), 0));
+    }
     let mut seen = 0;
     while let Some((dir, depth)) = queue.pop_front() {
         seen += 1;
@@ -90,13 +133,20 @@ fn found(from: &Path, title: u32, config: &str, own: Option<&Path>) -> Vec<Found
             continue;
         }
         let name = dir.file_name().and_then(|n| n.to_str()).unwrap_or_default();
+        if depth > 0 && name == KEPT {
+            continue;
+        }
         if container_folder(name)
             && let Some(save) = newest(&dir)
         {
-            match newest_by_name.get(&save.name) {
+            let Some(place) = dir.parent().and_then(|dir| place(dir, &playthroughs)) else {
+                continue;
+            };
+            let key = (place, save.name.clone());
+            match newest_by_name.get(&key) {
                 Some(kept) if kept.modified >= save.modified => {}
                 _ => {
-                    newest_by_name.insert(save.name.clone(), save);
+                    newest_by_name.insert(key, save);
                 }
             }
             continue;
@@ -116,18 +166,16 @@ fn found(from: &Path, title: u32, config: &str, own: Option<&Path>) -> Vec<Found
             if !path.is_dir() {
                 continue;
             }
+            let name = entry.file_name();
             if user
-                && !entry
-                    .file_name()
-                    .to_str()
-                    .is_some_and(|n| n.eq_ignore_ascii_case(config))
+                && !name.eq_ignore_ascii_case(config)
+                && !name.eq_ignore_ascii_case(&playthroughs)
             {
                 continue;
             }
             queue.push_back((path, depth + 1));
         }
     }
-    newest_by_name.into_values().collect()
 }
 
 fn same(save: &Found, blobs: &[Vec<u8>], here: &super::Version) -> bool {
@@ -252,10 +300,67 @@ fn install(root: &Path, kept: &Path, save: &Found) -> io::Result<Outcome> {
     })
 }
 
+fn names_file(dir: &Path, place: &Path) -> PathBuf {
+    if place.as_os_str().is_empty() {
+        names_in(dir, dir)
+    } else {
+        dir.join(NAMES)
+    }
+}
+
+fn bring_name(
+    home: &Path,
+    kept: &Path,
+    place: &Path,
+    save: &Found,
+    outcome: &Outcome,
+) -> io::Result<()> {
+    let read = |file: &Path| match fs::read_to_string(file) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(String::new()),
+        read => read,
+    };
+    let from = save.version.ancestors().nth(2).unwrap_or(&save.version);
+    let file = names_file(home, place);
+    let names = read(&file)?;
+    let old = name_in(&names, &save.name);
+    if let (Outcome::Imported { replaced: true }, Some(old)) = (outcome, &old) {
+        let file = names_file(kept, place);
+        write_whole(&file, &renamed(&read(&file)?, &save.name, old))?;
+    }
+    let keeps = matches!(outcome, Outcome::Unchanged) && old.is_some();
+    let new = fs::read_to_string(names_file(from, place))
+        .ok()
+        .and_then(|names| name_in(&names, &save.name))
+        .filter(|name| usable(name).is_some());
+    if !keeps && new != old {
+        let new = new.unwrap_or_default();
+        write_whole(&file, &renamed(&names, &save.name, &new))?;
+    }
+    if place.as_os_str().is_empty() {
+        bring_main_name(home, from)?;
+    }
+    Ok(())
+}
+
+fn bring_main_name(root: &Path, from: &Path) -> io::Result<()> {
+    let file = playthroughs(root).join(MAIN_NAME);
+    let Ok(name) = fs::read_to_string(playthroughs(from).join(MAIN_NAME)) else {
+        return Ok(());
+    };
+    let Some(name) = playthrough_name(&name) else {
+        return Ok(());
+    };
+    let taken = |p: &super::Playthrough| p.name.eq_ignore_ascii_case(name);
+    if file.exists() || playthroughs_in(root).iter().any(taken) {
+        return Ok(());
+    }
+    write_whole(&file, name)
+}
+
 pub fn import_saves(
     game: &Path,
     saves: &Path,
-    from: &Path,
+    from: &[PathBuf],
     stamp: &str,
 ) -> io::Result<ImportedSaves> {
     let title = crate::runtime::Title::from_dir(game).id;
@@ -278,8 +383,29 @@ pub fn import_saves(
     let kept = title_dir.join(KEPT).join(stamp);
     let mut out = ImportedSaves::default();
     let _saves = super::saves_lock();
-    for save in found(from, title, &config, own.as_deref()) {
-        match install(&root, &kept, &save) {
+    let mut newest_by_name = BTreeMap::new();
+    for folder in from {
+        found(folder, title, &config, own.as_deref(), &mut newest_by_name);
+    }
+    for ((place, _), save) in newest_by_name {
+        let home = if place.as_os_str().is_empty() {
+            root.clone()
+        } else {
+            root.with_file_name(&place)
+        };
+        let backup = kept.join(if place.as_os_str().is_empty() {
+            Path::new(&config)
+        } else {
+            &place
+        });
+        let outcome = install(&home, &backup, &save);
+        if let Ok(outcome) = &outcome
+            && story_save(&save.name)
+            && let Err(e) = bring_name(&home, &backup, &place, &save, outcome)
+        {
+            tracing::warn!(container = save.name, from = %save.version.display(), %e, "an imported save's name was not brought along");
+        }
+        match outcome {
             Ok(Outcome::Imported { replaced }) => {
                 out.imported += 1;
                 if replaced {

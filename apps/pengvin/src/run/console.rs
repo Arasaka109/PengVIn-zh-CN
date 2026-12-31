@@ -171,6 +171,37 @@ pub fn enabled() -> bool {
         || dev.console_overlay
         || dev.console_script.is_some()
         || !dev.console_binds.is_empty()
+        || super::benchmark_mod::asked()
+}
+
+/// Runs one command on the title's thread and waits for its reply, for a caller in this process.
+pub(super) fn ask(command: &str) -> Result<String, Error> {
+    let (response, _guard) = server()?.queue.submit(bare(command), monotonic() + WAIT);
+    text(command, response)
+}
+
+/// Runs one command on this thread, before the title starts.
+pub(super) fn run_now(command: &str) -> Result<String, Error> {
+    text(command, server()?.registry.begin(bare(command), || ()))
+}
+
+fn server() -> Result<&'static Server, Error> {
+    SERVER.get().ok_or_else(|| Error::new("closed", "The console is not open"))
+}
+
+fn bare(command: &str) -> Request {
+    Request { version: VERSION, command: command.to_owned(), args: vec![] }
+}
+
+fn text(command: &str, response: Dispatch) -> Result<String, Error> {
+    let Dispatch::Now(reply) = response else {
+        return Err(Error::new("async_command", format!("{command} does not reply at once")));
+    };
+    match (reply.error, reply.result) {
+        (Some(error), _) => Err(error),
+        (None, Some(serde_json::Value::String(text))) => Ok(text),
+        (None, result) => Err(Error::new("invalid_mod_reply", format!("{command} replied {}", json!(result)))),
+    }
 }
 
 pub fn poll(ready: impl FnOnce() -> bool) {
@@ -251,6 +282,7 @@ pub fn start(mut registry: Registry) -> Result<()> {
         launch: AtomicBool::new(dev.console_script.is_some()),
         working: AtomicBool::new(false),
     });
+    super::benchmark_mod::start().context("starting the mod's benchmark")?;
     if !dev.console_socket {
         return Ok(());
     }
