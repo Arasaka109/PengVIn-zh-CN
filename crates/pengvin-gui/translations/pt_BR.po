@@ -13320,3 +13320,72 @@ msgstr "Passo {step} de 5"
 #: apps/pengvin-installer/src/main.rs
 msgid "Finding the latest release"
 msgstr "Procurando a versão mais recente"
+
+msgid "Peer-to-peer research"
+msgstr "Pesquisa P2P"
+
+msgid "Only authorized researchers can read the encrypted reports shared between PCs."
+msgstr "Só pesquisadores autorizados podem ler os relatórios criptografados compartilhados entre PCs."
+
+msgid "Your previous reports stay on the original network."
+msgstr "Seus relatórios anteriores ficam na rede original."
+
+msgid "Share with researchers"
+msgstr "Compartilhar com pesquisadores"
+
+msgid "Store encrypted reports for others"
+msgstr "Guardar relatórios criptografados de outros PCs"
+
+msgid "Uses up to 1 GiB for shared files."
+msgstr "Os arquivos compartilhados ocupam até 1 GiB."
+
+msgid "Copy public ID"
+msgstr "Copiar ID público"
+
+msgid "Researchers"
+msgstr "Pesquisadores"
+
+msgid "Expires {date}"
+msgstr "Expira em {date}"
+
+msgid "Revoke access"
+msgstr "Revogar acesso"
+
+msgid "Revoke access to new data?"
+msgstr "Revogar acesso aos próximos dados?"
+
+msgid "Researcher's public ID"
+msgstr "ID público do pesquisador"
+
+msgid "Paste public ID"
+msgstr "Cole o ID público"
+
+msgid "This researcher can run code on participating PCs and read new measurements, crash reports and attachments."
+msgstr "Este pesquisador poderá executar código nos PCs participantes e ler novas medições, relatórios de falha e anexos."
+
+msgid "Grant access for 30 days"
+msgstr "Conceder acesso por 30 dias"
+
+msgid "Finish the current activity before switching networks."
+msgstr "Conclua a atividade atual antes de trocar de rede."
+
+msgid "This researcher already has access."
+msgstr "Este pesquisador já tem acesso."
+
+msgid "Invalid public ID."
+msgstr "ID público inválido."
+
+msgid "Shared"
+msgstr "Compartilhado"
+
+msgid "Waiting for another PC to save an encrypted copy."
+msgstr "Aguardando outro PC salvar uma cópia criptografada."
+
+msgid "Some reports are waiting for a peer."
+msgstr "Alguns relatórios aguardam outro PC."
+
+msgid "The experiment author did not confirm a slot."
+msgstr "O autor do experimento não confirmou uma vaga."
+
+msgid "Research network is off."
+msgstr "A rede de pesquisa está desligada."

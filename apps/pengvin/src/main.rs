@@ -111,6 +111,7 @@ Exit codes: 10 a tool failed, 12 missing requirement, 14 another update holds th
     #[command(about = "Manage PengVIn releases.")]
     #[cfg(feature = "launcher")]
     Dist(pengvin_dist::cli::Cli),
+    Mesh(pengvin_mesh::cli::Cli),
     /// What a run recorded with --profiling: with no command, the recordings there are.
     #[cfg(feature = "profiling")]
     Profiling(profiling::Cli),
@@ -472,6 +473,10 @@ fn dispatch(command: Command) -> Result<ExitCode> {
                     install::Updated::Already(commit) => println!("update: commit {commit} is the newest, and it is installed"),
                 });
             return Ok(installed(updated));
+        }
+        Command::Mesh(cli) => {
+            pengvin_mesh::cli::run(cli)?;
+            return Ok(ExitCode::SUCCESS);
         }
         #[cfg(feature = "launcher")]
         Command::Dist(cli) => {

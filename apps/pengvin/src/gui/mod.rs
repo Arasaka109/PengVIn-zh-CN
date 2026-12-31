@@ -18,6 +18,7 @@ mod photos;
 mod preview;
 mod priority;
 mod privacy;
+mod research;
 mod reports;
 mod recall;
 mod replay;
@@ -246,6 +247,7 @@ struct App {
     experiment_shaders: std::cell::RefCell<shaders::Preparation>,
     experiments: RefCell<Option<Arc<experiments::Session>>>,
     studio_data: RefCell<experiments::Studio>,
+    research: RefCell<Option<pengvin_mesh::network::Service>>,
     settings: Rc<VecModel<SettingItem>>,
     /// Rows of a settings page that just opened and aren't on screen yet.
     later_rows: RefCell<std::collections::VecDeque<SettingItem>>,
@@ -3359,6 +3361,7 @@ impl App {
         self.wire_welcome();
         self.wire_mods();
         self.wire_privacy();
+        self.wire_research();
         self.wire_reports();
         let app = self.app();
         let me = self.clone();
@@ -4653,6 +4656,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
         experiment_shaders: Default::default(),
         experiments: RefCell::new(None),
         studio_data: Default::default(),
+        research: Default::default(),
         settings: Rc::new(VecModel::default()),
     });
     APP.with(|slot| *slot.borrow_mut() = Some(app.clone()));

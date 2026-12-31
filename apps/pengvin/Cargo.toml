@@ -12,6 +12,7 @@ schemars = "1"
 rusqlite = { version = "0.43", features = ["bundled", "fallible_uint"] }
 zstd = { version = "0.13", default-features = false }
 pengvin-link = { workspace = true, features = ["ring"] }
+pengvin-mesh.workspace = true
 tokio = { version = "1", features = ["rt", "net", "time", "macros", "fs"] }
 base64 = "0.22"
 pengvin-core.workspace = true
