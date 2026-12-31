@@ -11,6 +11,30 @@ fn line(s: &str) -> String {
         }
         "DLSS Ray Reconstruction already does this." => "DLSS 光线重建已经包含此效果。".into(),
         "Changes apply on the next launch." => "更改将在下次启动时生效。".into(),
+        "Frame generation is paused here." => "帧生成在此处暂停。".into(),
+        "NO" => "否".into(),
+        "PRESET" => "预设".into(),
+        "RAY TRACING QUALITY" => "光线追踪质量".into(),
+        "TEXTURES" => "纹理".into(),
+        "WORLD" => "世界".into(),
+        "CHARACTERS AND EFFECTS" => "角色和特效".into(),
+        "WATER" => "水面".into(),
+        "IMAGE AND PERFORMANCE" => "画面与性能".into(),
+        "ADVANCED" => "高级".into(),
+        "ACHIEVEMENTS" => "成就".into(),
+        "CAMERA AND HUD" => "视角与 HUD".into(),
+        "CONTROLLER" => "手柄".into(),
+        "CONTROLLER BUTTONS" => "手柄按键".into(),
+        "CONTROLS" => "控制".into(),
+        "DETAIL" => "细节".into(),
+        "EFFECTS" => "特效".into(),
+        "LIGHTING" => "光照".into(),
+        "MOUSE" => "鼠标".into(),
+        "NEURAL RENDERING" => "神经渲染".into(),
+        "PICTURE" => "画面".into(),
+        "SHADERS" => "着色器".into(),
+        "SHADOWS" => "阴影".into(),
+        "WINDOW" => "窗口".into(),
         "Third-Person FOV on Foot" => "步行第三人称视野".into(),
         "Third-Person FOV in Vehicles" => "载具第三人称视野".into(),
         "First-Person FOV on Foot" => "步行第一人称视野".into(),
@@ -433,6 +457,20 @@ fn line(s: &str) -> String {
                 if let Some(value) = s.strip_prefix(prefix).and_then(|v| v.strip_suffix('.')) {
                     return format!("{zh}{}。", fallback(value));
                 }
+            }
+            if let Some(value) = s.strip_suffix(" *") {
+                return format!("{} *", line(value));
+            }
+            // 十字键、菜单键、视图键有译名；其余按键写作“A 键”。
+            let button_name = |b: &str| {
+                let zh = line(b);
+                if zh == b { format!(" {b} 键") } else { zh }
+            };
+            if let Some(button) = s.strip_suffix(" does nothing.") {
+                return format!("{}不执行任何操作。", button_name(button).trim_start());
+            }
+            if let Some((button, to)) = s.strip_suffix('.').and_then(|v| v.split_once(" works as ")) {
+                return format!("{}用作{}。", button_name(button).trim_start(), button_name(to));
             }
             if let Some(name) = s.strip_prefix("Requires ").and_then(|v| v.strip_suffix('.')) {
                 if let Some(name) = name.strip_suffix(" set to Custom") {
