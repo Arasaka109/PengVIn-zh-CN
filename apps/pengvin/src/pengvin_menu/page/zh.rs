@@ -500,11 +500,16 @@ fn line(s: &str) -> String {
             {
                 return format!("自定义 {}", line(preset));
             }
+            // 十字键、菜单键、视图键有译名；其余按键写作“A 键”。
+            let button_name = |b: &str| {
+                let zh = line(b);
+                if zh == b { format!(" {b} 键") } else { zh }
+            };
             if let Some(button) = s.strip_suffix(" does nothing.") {
-                return format!("{button} 键不执行任何操作。");
+                return format!("{}不执行任何操作。", button_name(button).trim_start());
             }
             if let Some((button, to)) = s.strip_suffix('.').and_then(|v| v.split_once(" works as ")) {
-                return format!("{button} 键用作 {to} 键。");
+                return format!("{}用作{}。", button_name(button).trim_start(), button_name(to));
             }
             if let Some(value) = s.strip_suffix(" (experimental)") {
                 return format!("{}（实验性）", line(value));
