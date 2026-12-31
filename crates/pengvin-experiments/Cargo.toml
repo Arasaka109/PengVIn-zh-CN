@@ -9,6 +9,7 @@ publish.workspace = true
 [dependencies]
 pengvin-core.workspace = true
 pengvin-link = { workspace = true, features = ["ring"] }
+pengvin-mesh.workspace = true
 sha1.workspace = true
 anyhow.workspace = true
 blake3.workspace = true

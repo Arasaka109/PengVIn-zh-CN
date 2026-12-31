@@ -121,14 +121,31 @@ impl Preferences {
     }
 }
 
+pub(super) fn research_enabled() -> bool {
+    super::cli::development().is_none() && pengvin_mesh::Home::project().enabled()
+}
+
+fn database() -> &'static str {
+    if research_enabled() {
+        "research.sqlite"
+    } else {
+        "reports.sqlite"
+    }
+}
+
+pub(super) fn distributed(db: &Connection) -> bool {
+    db.path()
+        .is_some_and(|name| std::path::Path::new(name).ends_with("research.sqlite"))
+}
+
 pub(super) fn exists() -> bool {
-    home().join("reports.sqlite").is_file()
+    home().join(database()).is_file()
 }
 
 pub(super) fn open() -> Result<Connection> {
     let path = home();
     private(&path)?;
-    let mut db = Connection::open(path.join("reports.sqlite"))?;
+    let mut db = Connection::open(path.join(database()))?;
     db.busy_timeout(Duration::from_millis(250))?;
     db.execute_batch("PRAGMA foreign_keys=ON; PRAGMA secure_delete=ON; PRAGMA temp_store=MEMORY;")?;
     if db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? != 3 {
@@ -155,6 +172,9 @@ pub(super) fn open() -> Result<Connection> {
                 "UPDATE reports SET attempted_at=?1 WHERE attempted=1 AND target=?2",
                 params![now(), CHANNEL],
             )?;
+        }
+        if distributed(&tx) {
+            tx.execute_batch("CREATE TABLE IF NOT EXISTS mesh_replies(id TEXT PRIMARY KEY,report TEXT NOT NULL REFERENCES reports(id) ON DELETE CASCADE);")?;
         }
         tx.pragma_update(None, "user_version", 3)?;
         tx.commit()?;
@@ -199,6 +219,16 @@ pub(super) fn configure(choice: Option<(Consent, u64)>) -> Result<()> {
     let unnamed = named && !p.effective().mods;
     for kind in ["performance", "stability"] {
         if !p.allows(kind) || unnamed && kind == "stability" {
+            if distributed(&tx) {
+                let mut q=tx.prepare("SELECT id FROM reports WHERE kind=? AND status IN ('recording','queued','failed')")?;
+                let ids = q
+                    .query_map([kind], |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let store = pengvin_mesh::Home::project().open()?;
+                for id in ids {
+                    store.withdraw_all(&id)?;
+                }
+            }
             tx.execute("DELETE FROM reports WHERE kind=?1 AND attempted=0 AND status IN ('recording','queued','failed')", [kind])?;
             tx.execute(
                 "UPDATE reports SET status='unconfirmed',failure='' WHERE kind=?1 AND status IN ('queued','failed')",
@@ -398,7 +428,7 @@ pub(super) fn recover(db: &Connection) -> Result<()> {
 }
 
 pub(super) fn snapshot() -> Result<Snapshot> {
-    if !home().join("reports.sqlite").try_exists()? {
+    if !home().join(database()).try_exists()? {
         return Ok(Snapshot {
             invite: true,
             fields: shared_fields(None),
@@ -531,6 +561,20 @@ pub(super) fn erase(id: Option<&str>) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if id.is_none() {
         prefs(&tx)?.save(&tx)?;
+    }
+    if distributed(&tx) {
+        let mut q = tx.prepare("SELECT id FROM reports WHERE (?1 IS NULL OR id=?1)")?;
+        let ids = q
+            .query_map([id], |r| r.get::<_, String>(0))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        drop(q);
+        let store = pengvin_mesh::Home::project().open()?;
+        for id in ids {
+            store.withdraw_all(&id)?;
+        }
+        tx.execute("DELETE FROM reports WHERE (?1 IS NULL OR id=?1)", [id])?;
+        tx.commit()?;
+        return Ok(());
     }
     tx.execute(
         "DELETE FROM reports WHERE (?1 IS NULL OR id=?1) AND (attempted=0 OR target!=?2)",

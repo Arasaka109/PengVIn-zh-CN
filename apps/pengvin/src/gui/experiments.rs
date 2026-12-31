@@ -1966,7 +1966,7 @@ impl App {
         let mut state = self.state.borrow_mut();
         if !state.experiments_version_mismatch
             || !state.preferences.auto_update()
-            || !matches!(state.preferences.update_source().host, crate::install::Host::Radicle)
+            || !matches!(state.preferences.update_source().host, crate::install::Host::BitTorrent)
             || state.activity != super::Activity::Idle
             || state.notices.check == super::Check::Checking
             || state.experiments_mismatch_checked_at.is_some_and(|at| at.elapsed() < RECHECK)
@@ -2121,6 +2121,20 @@ impl App {
         }
         session.send(value);
     }
+    pub(super) fn clear_studio(&self) {
+        let ui = self.ui.global::<Dashboard>();
+        self.studio_data.replace(Default::default());
+        ui.set_available(false);
+        ui.set_busy(false);
+        ui.set_queue(Default::default());
+        ui.set_machines(Default::default());
+        ui.set_online(0);
+        ui.set_running(0);
+        ui.set_error(Default::default());
+        let nav = self.experiment_nav();
+        nav.invoke_reset();
+        nav.set_tab(0);
+    }
     fn request_studio(&self, request: Action) -> bool {
         let ui = self.ui.global::<Dashboard>();
         if ui.get_busy() || self.privacy().get_blocked() {
@@ -2128,7 +2142,12 @@ impl App {
         }
         let mut data = self.studio_data.borrow_mut();
         if data.subscription.is_none() {
-            match Subscription::open(|change| post(move |app| app.studio_change(change))) {
+            let research = pengvin_mesh::Home::project().online();
+            match Subscription::open(move |change| post(move |app| {
+                if !app.privacy().get_blocked() && research == pengvin_mesh::Home::project().online() {
+                    app.studio_change(change);
+                }
+            })) {
                 Ok(Some(subscription)) => data.subscription = Some(subscription),
                 Ok(None) => return false,
                 Err(error) => {
@@ -2153,6 +2172,7 @@ impl App {
         let ui = self.ui.global::<Dashboard>();
         ui.set_busy(false);
         let data = match change {
+            Change::AccessLost => return self.clear_studio(),
             Change::Dashboard(data) => data,
             Change::Error(message) => {
                 self.cancel_studio_read();

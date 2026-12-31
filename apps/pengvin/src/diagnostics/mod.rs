@@ -448,5 +448,5 @@ pub fn follow_up(id: &str, text: &str) -> Result<(), String> {
 }
 
 pub fn refresh(delivery: Delivery) -> Result<(), String> {
-    transport::drain(delivery).map_err(|error| error.to_string())
+    transport::drain(delivery, false).map_err(|error| error.to_string())
 }

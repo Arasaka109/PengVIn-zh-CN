@@ -12,6 +12,7 @@ pub enum Action {
 }
 
 pub enum Change {
+    AccessLost,
     Dashboard(Value),
     Detail(String, Value),
     Error(String),
@@ -24,14 +25,68 @@ impl Subscription {
     }
     pub fn open(notify: impl Fn(Change) + Send + 'static) -> Result<Option<Self>> {
         let path = storage::root().join("host");
-        if !path.join("host-id").is_file() {
+        let research = pengvin_mesh::Home::project().online();
+        if research && !crate::lab::Lab::open()?.authorized()? {
             return Ok(None);
         }
-        studio_authorized(&path)?;
+        if !research && !path.join("host-id").is_file() {
+            return Ok(None);
+        }
+        if !research {
+            studio_authorized(&path)?;
+        }
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("experiments-studio".into())
             .spawn(move || {
+                if research {
+                    let result = (|| -> Result<()> {
+                        let lab = crate::lab::Lab::open()?;
+                        let mut revision = None;
+                        let mut deadline = std::time::Instant::now();
+                        loop {
+                            let action = match rx.recv_timeout(Duration::from_secs(1)) {
+                                Ok(a) => Some(a),
+                                Err(mpsc::RecvTimeoutError::Timeout) => None,
+                                Err(_) => return Ok(()),
+                            };
+                            if !pengvin_mesh::Home::project().online() || !lab.authorized()? {
+                                notify(Change::AccessLost);
+                                return Ok(());
+                            }
+                            let update = (|| -> Result<()> {
+                                let version = lab.version()?;
+                                match action {
+                                    None if revision == Some(version)
+                                        && std::time::Instant::now() < deadline =>
+                                    {
+                                        return Ok(());
+                                    }
+                                    Some(Action::Detail(key)) => {
+                                        notify(Change::Detail(key.clone(), lab.run_detail(&key)?))
+                                    }
+                                    Some(Action::Close(id)) => lab.close(id)?,
+                                    Some(Action::Priority(id, level)) => lab.priority(id, level)?,
+                                    Some(Action::Move(id, before)) => {
+                                        lab.move_before(id, before)?
+                                    }
+                                    _ => (),
+                                }
+                                notify(Change::Dashboard(lab.studio()?));
+                                revision = Some(version);
+                                deadline = std::time::Instant::now() + Duration::from_secs(15);
+                                Ok(())
+                            })();
+                            if let Err(e) = update {
+                                notify(Change::Error(e.to_string()));
+                            }
+                        }
+                    })();
+                    if let Err(e) = result {
+                        notify(Change::Error(e.to_string()));
+                    }
+                    return;
+                }
                 let mut host = match Host::open(&path) {
                     Ok(host) => host,
                     Err(error) => {

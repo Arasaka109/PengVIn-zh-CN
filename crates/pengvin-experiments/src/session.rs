@@ -5,7 +5,8 @@ use crate::{
     executor::{Checkpoint, Executor, Source, Work},
     model::{Capabilities, Execution, Failure, Hardware, Lease, Offer, Outcome, Passes, Record, Stopped},
     sandbox, source, storage,
-    wire::{Client, Request, Response},
+    client::Client,
+    wire::{Request, Response},
 };
 use anyhow::{Context, Result, ensure};
 use rusqlite::{Connection, params};
@@ -173,10 +174,15 @@ struct History {
     db: Connection,
 }
 impl History {
-    fn open() -> Result<Self> {
+    fn open(host: &str) -> Result<Self> {
         let path = storage::root();
         storage::folder(&path)?;
-        let db = Connection::open(path.join("runs.sqlite"))?;
+        let research = host == pengvin_mesh::Home::project().root.to_string();
+        let db = Connection::open(path.join(if research {
+            "research-runs.sqlite"
+        } else {
+            "runs.sqlite"
+        }))?;
         db.execute_batch("PRAGMA journal_mode=WAL;
             CREATE TABLE IF NOT EXISTS running(host TEXT PRIMARY KEY, id TEXT NOT NULL, at INTEGER NOT NULL, data BLOB NOT NULL);
             CREATE TABLE IF NOT EXISTS records(id TEXT PRIMARY KEY, host TEXT NOT NULL, at INTEGER NOT NULL, data BLOB NOT NULL, pending INTEGER NOT NULL, completed INTEGER);
@@ -399,10 +405,12 @@ fn start(
             &caps.hardware,
             &worker,
         )?);
-        let mut history = History::open()?;
         let host = client.id();
+        let mut history = History::open(&host)?;
         let lease = client.reserve(&offer, caps, &mut rx).await?;
-        if lease.offer.experiment.authorize(lease.offer.id).is_err()
+        if client
+            .check(lease.offer.id, &lease.offer.experiment)
+            .is_err()
             || lease.offer.id != offer.id
             || !same(&offer.experiment, &lease.offer.experiment)?
             || offer.deltas != lease.offer.deltas
@@ -438,8 +446,10 @@ fn start(
                         progress,
                     })
                 };
-                let Ok(response) = send(progress).await else {
-                    continue;
+                let response = match send(progress).await {
+                    Ok(r) => r,
+                    Err(_) if matches!(client, Client::Research(_)) => Response::Expired,
+                    Err(_) => continue,
                 };
                 last = Some(elapsed);
                 if matches!(response, Response::Expired) {
@@ -572,8 +582,8 @@ fn spawn_release(client: Client, lease: String) -> tokio::task::JoinHandle<()> {
 async fn uploads(pending: Vec<Record>, client: &Client) -> Vec<(String, i64)> {
     let mut completed = Vec::new();
     for record in pending {
-        let id = record.lease.id;
-        match client.submit(id.clone(), record.execution).await {
+        let id = record.lease.id.clone();
+        match client.submit(record).await {
             Ok(Response::Accepted) => completed.push((id, 0)),
             Ok(Response::Expired) => completed.push((id, 2)),
             _ => continue,
@@ -693,7 +703,7 @@ async fn list(
             if offers.len() == 1024 {
                 break;
             }
-            row.experiment.authorize(row.id)?;
+            browser.check(row.id, &row.experiment)?;
             if unavailable.contains(&(row.id, row.experiment.revision()))
                 || !caps.matches(&row)
             {
@@ -713,7 +723,7 @@ async fn list(
                 continue;
             };
             // Automatic asks the server which ones this PC may run.
-            let reserved = !automatic && offer.experiment.reserved(own.as_deref())?;
+            let reserved = !automatic && browser.reserved(&offer.experiment, own.as_deref())?;
             if reserved {
                 stays.insert(offer.id);
             }
@@ -800,7 +810,7 @@ async fn list(
     })
 }
 async fn preview(client: &Client, offer: &Offer) -> Result<Vec<String>> {
-    offer.experiment.authorize(offer.id)?;
+    client.check(offer.id, &offer.experiment)?;
     let blobs = Download {
         client,
         experiment: offer.id,
@@ -1368,7 +1378,12 @@ impl Handle {
         profile: Option<String>,
         notify: impl Fn(Event) + Send + Sync + 'static,
     ) -> Result<Self> {
-        let host = crate::official()?;
+        let research = pengvin_mesh::Home::project();
+        let host = if research.online() {
+            research.root
+        } else {
+            crate::official()?
+        };
         let (tx, input) = mpsc::unbounded_channel();
         let emit: Emit = Arc::new(move |event| {
             notify(event);
@@ -1410,7 +1425,7 @@ async fn run(
     )?;
     let access = unsafe { tokio::io::unix::AsyncFd::register(changes) }?;
     pengvin_link::Access::experiments()?;
-    let history = History::open()?;
+    let history = History::open(&host.to_string())?;
     history.claim(&host.to_string())?;
     history.emit(&emit)?;
     let (reports, mut progress_events) = mpsc::unbounded_channel();

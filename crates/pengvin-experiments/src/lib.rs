@@ -2,6 +2,9 @@ use pengvin_core::bench_stats;
 use pengvin_core::mesa::{Driver, part_for};
 mod bridge;
 mod cache;
+mod client;
+mod lab;
+mod mesh;
 mod compiler;
 mod confinement;
 mod display;
@@ -55,6 +58,8 @@ pub struct Services {
 }
 #[derive(Args)]
 pub struct Cli {
+    #[arg(long, global = true, conflicts_with = "state_dir")]
+    mesh: bool,
     #[arg(long, global = true)]
     state_dir: Option<PathBuf>,
     #[arg(long, global = true)]
@@ -845,6 +850,7 @@ fn require_runtime(inputs: &[serde_json::Value]) -> Result<()> {
     Ok(())
 }
 async fn create(
+    research: bool,
     path: &Path,
     repo: &Path,
     services: Services,
@@ -1005,8 +1011,7 @@ async fn create(
         let tmp = tempfile::tempdir()?;
         let (exp, inputs) = spec.prepare(repo, &bases, tmp.path())?;
         let available = every(&inputs, "measurement_runtime");
-        let matches = host::Host::open(path)?
-            .machines()?
+        let matches = machines(research, path)?
             .into_iter()
             .filter(|m| {
                 available
@@ -1086,6 +1091,12 @@ async fn create(
             result.outcome == model::Outcome::Completed,
             "{}", result.failure_message().unwrap_or("benchmark did not complete")
         );
+    } else if research {
+        let blobs = tempfile::tempdir()?;
+        let (exp, inputs) = spec.prepare(repo, &bases, blobs.path())?;
+        require_runtime(&inputs)?;
+        let id = mesh::publish(exp, blobs.path(), inputs)?;
+        println!("{}", mesh::number(&id));
     } else {
         let host = host::Host::open(path)?;
         let (exp, inputs) = spec.prepare(repo, &bases, &host.blobs)?;
@@ -1095,6 +1106,7 @@ async fn create(
     Ok(())
 }
 pub fn run(cli: Cli, services: Services) -> Result<()> {
+    let research = cli.mesh;
     let path = cli
         .state_dir
         .unwrap_or_else(|| storage::root().join("host"));
@@ -1110,6 +1122,7 @@ pub fn run(cli: Cli, services: Services) -> Result<()> {
         port,
     } = cli.command
     {
+        ensure!(!research, "Use mesh serve for the research network");
         pengvin_link::Access::check()?;
         storage::folder(&path)?;
         let key: iroh::SecretKey = match key_file {
@@ -1132,13 +1145,14 @@ pub fn run(cli: Cli, services: Services) -> Result<()> {
         return runtime()?.block_on(host::serve(path, key, diagnostics, port));
     }
     let repo = cli.checkout.unwrap_or(std::env::current_dir()?);
-    runtime()?.block_on(dispatch(cli.command, path, repo, services))
+    runtime()?.block_on(dispatch(cli.command, path, repo, services, research))
 }
 async fn dispatch(
     command: Command,
     path: PathBuf,
     repo: PathBuf,
     services: Services,
+    research: bool,
 ) -> Result<()> {
     match command {
         Command::Host { .. } => unreachable!(),
@@ -1148,7 +1162,7 @@ async fn dispatch(
             } else {
                 Spec::options(source, None, &options)
             };
-            create(&path, &repo, services, spec, options).await
+            create(research, &path, &repo, services, spec, options).await
         }
         Command::Ab {
             baseline,
@@ -1156,7 +1170,7 @@ async fn dispatch(
             options,
         } => {
             let spec = Spec::options(baseline, Some(candidate), &options);
-            create(&path, &repo, services, spec, options).await
+            create(research, &path, &repo, services, spec, options).await
         }
         Command::Pr {
             number,
@@ -1166,8 +1180,42 @@ async fn dispatch(
             let mut spec = Spec::options(baseline.clone(), Some(baseline), &options);
             spec.pr = Some(number);
             spec.variants[1].merge = Some(format!("refs/pull/{number}/head"));
-            create(&path, &repo, services, spec, options).await
+            create(research, &path, &repo, services, spec, options).await
         }
+        Command::PairNvk { id, max_ram_gb } if research => {
+            println!(
+                "{}",
+                mesh::number(&lab::Lab::open()?.pair_nvk(id, max_ram_gb)?)
+            );
+            Ok(())
+        }
+        Command::Repeat { id, abba } if research => {
+            println!("{}", mesh::number(&lab::Lab::open()?.repeat(id, abba)?));
+            Ok(())
+        }
+        Command::Plan { id } if research => export(&lab::Lab::open()?.plan(id)?),
+        Command::Queue if research => export(&lab::Lab::open()?.queue()?),
+        Command::Results {
+            id,
+            participant,
+            detailed,
+            images,
+        } if research => lab::Lab::open()?.export_results(
+            id,
+            participant.as_deref(),
+            detailed,
+            images.as_deref(),
+        ),
+        Command::Move { id, before } if research => lab::Lab::open()?.move_before(id, before),
+        Command::Close { id } if research => lab::Lab::open()?.close(id),
+        Command::Priority { id, priority } if research => lab::Lab::open()?.priority(
+            id,
+            match priority {
+                Priority::Low => -1,
+                Priority::Normal => 0,
+                Priority::High => 1,
+            },
+        ),
         Command::PairNvk { id, max_ram_gb } => {
             println!("{}", host::Host::open(&path)?.pair_nvk(id, max_ram_gb)?);
             Ok(())
@@ -1200,7 +1248,7 @@ async fn dispatch(
         Command::Protocol => export(&model::PROTOCOL),
         Command::Queue => export(&host::Host::open(&path)?.queue()?),
         Command::Machines { full } => {
-            let machines = host::Host::open(&path)?.machines()?;
+            let machines = machines(research, &path)?;
             if full {
                 return export(&machines);
             }
@@ -1241,4 +1289,24 @@ async fn dispatch(
         Command::Move { id, before } => host::Host::open(&path)?.move_before(id, before),
         Command::Close { id } => host::Host::open(&path)?.close(id),
     }
+}
+
+fn machines(research: bool, path: &Path) -> Result<Vec<host::Machine>> {
+    if !research {
+        return host::Host::open(path)?.machines();
+    }
+    Ok(lab::Lab::open()?
+        .machines()?
+        .into_iter()
+        .filter(|m| m.online)
+        .map(|m| host::Machine {
+            id: m.id,
+            capabilities: m.capabilities,
+            experiment: m.experiment,
+            progress: m.progress,
+            compatible: m.compatible,
+            seen: m.seen as i64,
+            online: m.online,
+        })
+        .collect())
 }

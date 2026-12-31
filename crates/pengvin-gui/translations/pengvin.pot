@@ -1234,6 +1234,14 @@ msgid "{date} · {subject}. Older builds may not support channel switching."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Help seed PengVIn"
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Others can download PengVIn from your PC while the launcher is open."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "{time} elapsed"
 msgstr ""
 
@@ -1306,11 +1314,15 @@ msgid "Update source"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Only change this if you know what you’re doing."
+msgid "Other players can see your IP address during downloads and uploads."
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Updates from here aren’t signed. Only use this if you know what you’re doing."
+msgid "PengVIn can’t verify updates from this source."
+msgstr ""
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Default"
 msgstr ""
 
 #: crates/pengvin-gui/ui/app.slint
@@ -3114,6 +3126,62 @@ msgid "Not recorded"
 msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
+msgid "Peer-to-peer research"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Only authorized researchers can read the encrypted reports shared between PCs."
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Your previous reports stay on the original network."
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Store encrypted reports for others"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Uses up to 1 GiB for shared files."
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Copy public ID"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Researchers"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Expires {date}"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Revoke access"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Revoke access to new data?"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Researcher's public ID"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Paste public ID"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "This researcher can run code on participating PCs and read new measurements, crash reports and attachments."
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Grant access for 30 days"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
 msgid "Block Iroh connections"
 msgstr ""
 
@@ -3127,6 +3195,10 @@ msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
 msgid "Sharing paused"
+msgstr ""
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Share with researchers"
 msgstr ""
 
 #: crates/pengvin-gui/ui/privacy.slint
@@ -3934,10 +4006,6 @@ msgid "Setting up Rust"
 msgstr ""
 
 #: apps/pengvin-installer/installer.slint
-msgid "Setting up Radicle"
-msgstr ""
-
-#: apps/pengvin-installer/installer.slint
 msgid "Downloading PengVIn"
 msgstr ""
 
@@ -3946,7 +4014,7 @@ msgid "Building PengVIn"
 msgstr ""
 
 #: apps/pengvin-installer/installer.slint
-msgid "The stable release will be built on this computer and added to your applications."
+msgid "Installation can take several minutes."
 msgstr ""
 
 #: apps/pengvin-installer/installer.slint
@@ -3959,22 +4027,6 @@ msgstr ""
 
 #: apps/pengvin-installer/installer.slint
 msgid "Your system may ask for permission to install missing packages."
-msgstr ""
-
-#: apps/pengvin-installer/installer.slint
-msgid "The build uses the Rust version selected by PengVIn."
-msgstr ""
-
-#: apps/pengvin-installer/installer.slint
-msgid "Radicle will keep the signed source available for updates."
-msgstr ""
-
-#: apps/pengvin-installer/installer.slint
-msgid "PengVIn checks the maintainer’s signature before building the downloaded source."
-msgstr ""
-
-#: apps/pengvin-installer/installer.slint
-msgid "The first build can take several minutes. You can leave this window in the background."
 msgstr ""
 
 #: apps/pengvin-installer/installer.slint
@@ -3998,19 +4050,11 @@ msgid "Build and install"
 msgstr ""
 
 #: apps/pengvin-installer/installer.slint
-msgid "Identity and node ready"
-msgstr ""
-
-#: apps/pengvin-installer/installer.slint
-msgid "Signature verified"
-msgstr ""
-
-#: apps/pengvin-installer/installer.slint
 msgid "Added to applications"
 msgstr ""
 
 #: apps/pengvin-installer/installer.slint
-msgid "Install PengVIn adds the missing system packages with your password."
+msgid "You may need your password to install missing packages."
 msgstr ""
 
 #: apps/pengvin-installer/installer.slint
@@ -4022,43 +4066,11 @@ msgid "Run this in a terminal, then check again."
 msgstr ""
 
 #: apps/pengvin-installer/installer.slint
-msgid "Local build"
+msgid "Other players can see your IP address during installation and updates."
 msgstr ""
 
 #: apps/pengvin-installer/installer.slint
-msgid "Installing the build tools and compiling PengVIn can take several minutes."
-msgstr ""
-
-#: apps/pengvin-installer/installer.slint
-msgid "Signed updates"
-msgstr ""
-
-#: apps/pengvin-installer/installer.slint
-msgid "The launcher gets future releases directly from Radicle."
-msgstr ""
-
-#: apps/pengvin-installer/installer.slint
-msgid "Peer connections"
-msgstr ""
-
-#: apps/pengvin-installer/installer.slint
-msgid "Radicle will use your existing identity. Peers can see your IP address."
-msgstr ""
-
-#: apps/pengvin-installer/installer.slint
-msgid "Radicle will create a random alias on this computer. Peers can see your IP address."
-msgstr ""
-
-#: apps/pengvin-installer/installer.slint
-msgid "Radicle peers see your existing identity and IP address."
-msgstr ""
-
-#: apps/pengvin-installer/installer.slint
-msgid "Radicle peers see a new random alias and your IP address."
-msgstr ""
-
-#: apps/pengvin-installer/installer.slint
-msgid "Step {step} of 6"
+msgid "Step {step} of 5"
 msgstr ""
 
 #: apps/pengvin-installer/installer.slint
@@ -7046,10 +7058,6 @@ msgid "Not set"
 msgstr ""
 
 #: apps/pengvin/src/gui/experiments.rs
-msgid "Default"
-msgstr ""
-
-#: apps/pengvin/src/gui/experiments.rs
 msgid "Reference"
 msgstr ""
 
@@ -7779,10 +7787,6 @@ msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
 msgid "Installing…"
-msgstr ""
-
-#: apps/pengvin/src/gui/mod.rs
-msgid "Syncing with Radicle"
 msgstr ""
 
 #: apps/pengvin/src/gui/mod.rs
@@ -8526,6 +8530,10 @@ msgid "Delivery unconfirmed"
 msgstr ""
 
 #: apps/pengvin/src/gui/privacy.rs
+msgid "Shared"
+msgstr ""
+
+#: apps/pengvin/src/gui/privacy.rs
 msgid "Sent"
 msgstr ""
 
@@ -8607,6 +8615,10 @@ msgstr ""
 
 #: apps/pengvin/src/gui/privacy.rs
 msgid "The server is busy. PengVIn will try again."
+msgstr ""
+
+#: apps/pengvin/src/gui/privacy.rs
+msgid "Waiting for another PC to save an encrypted copy."
 msgstr ""
 
 #: apps/pengvin/src/gui/privacy.rs
@@ -9153,6 +9165,10 @@ msgstr ""
 msgid "Details added to the report"
 msgstr ""
 
+#: apps/pengvin/src/gui/research.rs
+msgid "Invalid public ID."
+msgstr ""
+
 #: apps/pengvin/src/gui/shaders.rs
 msgid "Shader preparation stopped early. See Diagnostics for details."
 msgstr ""
@@ -9390,23 +9406,11 @@ msgid "Couldn’t export settings: {error}"
 msgstr ""
 
 #: apps/pengvin/src/gui/updates.rs
-msgid "Checking the signed release"
+msgid "Checking the local copy"
 msgstr ""
 
 #: apps/pengvin/src/gui/updates.rs
-msgid "Fetching the latest signed release"
-msgstr ""
-
-#: apps/pengvin/src/gui/updates.rs
-msgid "Verifying the release"
-msgstr ""
-
-#: apps/pengvin/src/gui/updates.rs
-msgid "Checking the signed source and local changes"
-msgstr ""
-
-#: apps/pengvin/src/gui/updates.rs
-msgid "Preparing the local build"
+msgid "Checking files"
 msgstr ""
 
 #: apps/pengvin/src/gui/updates.rs
@@ -9414,15 +9418,7 @@ msgid "Installing PengVIn"
 msgstr ""
 
 #: apps/pengvin/src/gui/updates.rs
-msgid "Switching to the new build"
-msgstr ""
-
-#: apps/pengvin/src/gui/updates.rs
 msgid "Checking the installation"
-msgstr ""
-
-#: apps/pengvin/src/gui/updates.rs
-msgid "Matching the installed build to the signed release"
 msgstr ""
 
 #: apps/pengvin/src/gui/updates.rs
@@ -13074,23 +13070,7 @@ msgid "Checking the toolchain"
 msgstr ""
 
 #: apps/pengvin-installer/src/main.rs
-msgid "Checking the local node"
-msgstr ""
-
-#: apps/pengvin-installer/src/main.rs
-msgid "Fetching from Radicle"
-msgstr ""
-
-#: apps/pengvin-installer/src/main.rs
-msgid "Fetching over HTTPS"
-msgstr ""
-
-#: apps/pengvin-installer/src/main.rs
-msgid "Checking the local copy"
-msgstr ""
-
-#: apps/pengvin-installer/src/main.rs
-msgid "Checking the signed source"
+msgid "Finding the latest release"
 msgstr ""
 
 #: apps/pengvin-installer/src/main.rs
@@ -13102,7 +13082,7 @@ msgid "Installing the launcher"
 msgstr ""
 
 #: apps/pengvin-installer/src/main.rs
-msgid "Unpacking source"
+msgid "Unpacking files"
 msgstr ""
 
 #: apps/pengvin-installer/src/main.rs
@@ -14171,18 +14151,6 @@ msgstr ""
 
 #: apps/pengvin-installer/setup.sh
 msgid "Rust {version} could not be installed."
-msgstr ""
-
-#: apps/pengvin-installer/setup.sh
-msgid "Could not unpack Radicle."
-msgstr ""
-
-#: apps/pengvin-installer/setup.sh
-msgid "Run rad auth to unlock your existing identity, then try again."
-msgstr ""
-
-#: apps/pengvin-installer/setup.sh
-msgid "Could not create a Radicle identity."
 msgstr ""
 
 #: apps/pengvin-installer/setup.sh

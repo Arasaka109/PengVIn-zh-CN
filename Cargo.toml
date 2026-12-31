@@ -28,6 +28,8 @@ publish = false
 iced-x86 = { version = "1.22.0", default-features = false, features = ["std", "decoder", "instr_info", "fast_fmt"] }
 # Internal crates
 pengvin-link = { path = "crates/pengvin-link", default-features = false }
+pengvin-mesh = { path = "crates/pengvin-mesh" }
+pengvin-dist = { path = "crates/pengvin-dist" }
 pengvin-experiments = { path = "crates/pengvin-experiments" }
 pengvin-canvas = { path = "crates/pengvin-canvas" }
 pengvin-core = { path = "crates/pengvin-core" }
@@ -148,6 +150,9 @@ debug = 0
 # so `--release` builds the compiled Slint UI (matching `main`). All engine,
 # runtime, HUD, input, shader, title-job, installer, and stream-pager crates
 # (including `pengvin`) stay at opt-level = 3 via the release default.
+[profile.release.package.pengvin-dist]
+opt-level = 0
+debug = 0
 [profile.release.package.pengvin-experiments]
 opt-level = 0
 debug = 0
@@ -269,6 +274,24 @@ opt-level = 0
 opt-level = 0
 codegen-units = 64
 [profile.release.package.iroh-relay]
+opt-level = 0
+[profile.release.package.librqbit]
+opt-level = 0
+[profile.release.package.librqbit-bencode]
+opt-level = 0
+[profile.release.package.librqbit-core]
+opt-level = 0
+[profile.release.package.librqbit-dht]
+opt-level = 0
+[profile.release.package.librqbit-peer-protocol]
+opt-level = 0
+[profile.release.package.librqbit-tracker-comms]
+opt-level = 0
+[profile.release.package.librqbit-upnp]
+opt-level = 0
+[profile.release.package.librqbit-utp]
+opt-level = 0
+[profile.release.package.mainline]
 opt-level = 0
 [profile.release.package.moxcms]
 opt-level = 0
@@ -473,6 +496,25 @@ opt-level = 1
 opt-level = 1
 [profile.quick.package.rico]
 opt-level = 1
+
+[profile.installer]
+inherits = "dev"
+opt-level = "z"
+lto = true
+codegen-units = 1
+incremental = false
+debug = false
+debug-assertions = false
+overflow-checks = false
+panic = "abort"
+strip = "symbols"
+
+[profile.installer.package."*"]
+opt-level = "z"
+
+[profile.installer.build-override]
+opt-level = 0
+codegen-units = 16
 
 [profile.priority]
 inherits = "release"

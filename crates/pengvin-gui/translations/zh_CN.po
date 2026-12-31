@@ -1202,12 +1202,12 @@ msgid "Update source"
 msgstr "更新源"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Only change this if you know what you’re doing."
-msgstr "除非你清楚自己在做什么，否则不要修改此项。"
+msgid "Other players can see your IP address during downloads and uploads."
+msgstr "下载和上传时，其他玩家可以看到你的 IP 地址。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Updates from here aren’t signed. Only use this if you know what you’re doing."
-msgstr "来自这里的更新没有签名。除非你清楚自己在做什么，否则不要使用。"
+msgid "PengVIn can’t verify updates from this source."
+msgstr "PengVIn 无法验证此来源的更新。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Custom"
@@ -3706,10 +3706,6 @@ msgid "Setting up Rust"
 msgstr "正在设置 Rust"
 
 #: apps/pengvin-installer/installer.slint
-msgid "Setting up Radicle"
-msgstr "正在设置 Radicle"
-
-#: apps/pengvin-installer/installer.slint
 msgid "Downloading PengVIn"
 msgstr "正在下载 PengVIn"
 
@@ -3718,8 +3714,8 @@ msgid "Building PengVIn"
 msgstr "正在构建 PengVIn"
 
 #: apps/pengvin-installer/installer.slint
-msgid "The stable release will be built on this computer and added to your applications."
-msgstr "稳定版将在此计算机上构建，并添加到你的应用程序中。"
+msgid "Installation can take several minutes."
+msgstr "安装可能需要几分钟。"
 
 #: apps/pengvin-installer/installer.slint
 msgid "Open PengVIn here or from your applications menu."
@@ -3732,22 +3728,6 @@ msgstr "你可以重复使用已下载的文件。"
 #: apps/pengvin-installer/installer.slint
 msgid "Your system may ask for permission to install missing packages."
 msgstr "系统可能会请求安装缺失软件包的权限。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "The build uses the Rust version selected by PengVIn."
-msgstr "构建将使用 PengVIn 选定的 Rust 版本。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Radicle will keep the signed source available for updates."
-msgstr "Radicle 会保留已签名的源代码以供更新。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "PengVIn checks the maintainer’s signature before building the downloaded source."
-msgstr "PengVIn 会在构建下载的源代码前检查维护者的签名。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "The first build can take several minutes. You can leave this window in the background."
-msgstr "首次构建可能需要几分钟。你可以将此窗口置于后台。"
 
 #: apps/pengvin-installer/installer.slint
 msgid "Installer"
@@ -3770,20 +3750,12 @@ msgid "Build and install"
 msgstr "构建并安装"
 
 #: apps/pengvin-installer/installer.slint
-msgid "Identity and node ready"
-msgstr "身份和节点已就绪"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Signature verified"
-msgstr "签名已验证"
-
-#: apps/pengvin-installer/installer.slint
 msgid "Added to applications"
 msgstr "已添加到应用程序"
 
 #: apps/pengvin-installer/installer.slint
-msgid "Install PengVIn adds the missing system packages with your password."
-msgstr "“安装 PengVIn”会使用你的密码添加缺失的系统软件包。"
+msgid "You may need your password to install missing packages."
+msgstr "安装缺少的软件包时可能需要输入密码。"
 
 #: apps/pengvin-installer/installer.slint
 msgid "Run it yourself"
@@ -3792,46 +3764,6 @@ msgstr "手动运行"
 #: apps/pengvin-installer/installer.slint
 msgid "Run this in a terminal, then check again."
 msgstr "在终端中运行此命令，然后重新检查。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Local build"
-msgstr "本地构建"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Installing the build tools and compiling PengVIn can take several minutes."
-msgstr "安装构建工具并编译 PengVIn 可能需要几分钟。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Signed updates"
-msgstr "签名更新"
-
-#: apps/pengvin-installer/installer.slint
-msgid "The launcher gets future releases directly from Radicle."
-msgstr "启动器将直接从 Radicle 获取后续版本。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Peer connections"
-msgstr "对等连接"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Radicle will use your existing identity. Peers can see your IP address."
-msgstr "Radicle 将使用你现有的身份。对等节点可以看到你的 IP 地址。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Radicle will create a random alias on this computer. Peers can see your IP address."
-msgstr "Radicle 将在此计算机上创建一个随机别名。对等节点可以看到你的 IP 地址。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Radicle peers see your existing identity and IP address."
-msgstr "Radicle 对等节点可以看到你现有的身份和 IP 地址。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Radicle peers see a new random alias and your IP address."
-msgstr "Radicle 对等节点可以看到一个新的随机别名和你的 IP 地址。"
-
-#: apps/pengvin-installer/installer.slint
-msgid "Step {step} of 6"
-msgstr "第 {step} 步，共 6 步"
 
 #: apps/pengvin-installer/installer.slint
 msgid "Open PengVIn"
@@ -6410,10 +6342,6 @@ msgid "Installing…"
 msgstr "正在安装…"
 
 #: apps/pengvin/src/gui/mod.rs
-msgid "Syncing with Radicle"
-msgstr "正在与 Radicle 同步"
-
-#: apps/pengvin/src/gui/mod.rs
 msgid "Starting benchmark…"
 msgstr "正在启动基准测试…"
 
@@ -7954,40 +7882,12 @@ msgid "Couldn’t export settings: {error}"
 msgstr "无法导出设置：{error}"
 
 #: apps/pengvin/src/gui/updates.rs
-msgid "Checking the signed release"
-msgstr "正在检查签名版本"
-
-#: apps/pengvin/src/gui/updates.rs
-msgid "Fetching the latest signed release"
-msgstr "正在获取最新签名版本"
-
-#: apps/pengvin/src/gui/updates.rs
-msgid "Verifying the release"
-msgstr "正在验证版本"
-
-#: apps/pengvin/src/gui/updates.rs
-msgid "Checking the signed source and local changes"
-msgstr "正在检查签名源码和本地更改"
-
-#: apps/pengvin/src/gui/updates.rs
-msgid "Preparing the local build"
-msgstr "正在准备本地构建"
-
-#: apps/pengvin/src/gui/updates.rs
 msgid "Installing PengVIn"
 msgstr "正在安装 PengVIn"
 
 #: apps/pengvin/src/gui/updates.rs
-msgid "Switching to the new build"
-msgstr "正在切换到新构建版本"
-
-#: apps/pengvin/src/gui/updates.rs
 msgid "Checking the installation"
 msgstr "正在检查安装"
-
-#: apps/pengvin/src/gui/updates.rs
-msgid "Matching the installed build to the signed release"
-msgstr "正在将已安装的构建版本与签名版本对齐"
 
 #: apps/pengvin/src/gui/updates.rs
 msgid "{done} of {total} tasks"
@@ -11138,24 +11038,12 @@ msgid "Checking the toolchain"
 msgstr "正在检查工具链"
 
 #: apps/pengvin-installer/src/main.rs
-msgid "Checking the local node"
-msgstr "正在检查本地节点"
-
-#: apps/pengvin-installer/src/main.rs
-msgid "Fetching from Radicle"
-msgstr "正在从 Radicle 获取"
-
-#: apps/pengvin-installer/src/main.rs
-msgid "Fetching over HTTPS"
-msgstr "正在通过 HTTPS 获取"
-
-#: apps/pengvin-installer/src/main.rs
 msgid "Checking the local copy"
 msgstr "正在检查本地副本"
 
 #: apps/pengvin-installer/src/main.rs
-msgid "Checking the signed source"
-msgstr "正在检查已签名的源代码"
+msgid "Checking files"
+msgstr "正在检查文件"
 
 #: apps/pengvin-installer/src/main.rs
 msgid "Preparing the build"
@@ -11166,8 +11054,8 @@ msgid "Installing the launcher"
 msgstr "正在安装启动器"
 
 #: apps/pengvin-installer/src/main.rs
-msgid "Unpacking source"
-msgstr "正在解包源代码"
+msgid "Unpacking files"
+msgstr "正在解压文件"
 
 #: apps/pengvin-installer/src/main.rs
 msgid "Compiling {name}"
@@ -12174,18 +12062,6 @@ msgid "Rust {version} could not be installed."
 msgstr "无法安装 Rust {version}。"
 
 #: apps/pengvin-installer/setup.sh
-msgid "Could not unpack Radicle."
-msgstr "无法解压 Radicle。"
-
-#: apps/pengvin-installer/setup.sh
-msgid "Run rad auth to unlock your existing identity, then try again."
-msgstr "请运行 rad auth 解锁你现有的身份，然后重试。"
-
-#: apps/pengvin-installer/setup.sh
-msgid "Could not create a Radicle identity."
-msgstr "无法创建 Radicle 身份。"
-
-#: apps/pengvin-installer/setup.sh
 msgid "Radicle could not start. Run rad auth if your key is locked."
 msgstr "Radicle 无法启动。如果你的密钥已锁定，请运行 rad auth。"
 
@@ -12338,6 +12214,26 @@ msgstr "独立存档"
 #: apps/pengvin/src/settings.rs
 msgid "Memory reserved for other applications while shaders compile before the title starts, as for a benchmark or an experiment, e.g. 2G."
 msgstr "游戏启动前编译着色器时（如基准测试或实验）为其他应用保留的内存，例如 2G。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Help seed PengVIn"
+msgstr "为 PengVIn 做种"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Others can download PengVIn from your PC while the launcher is open."
+msgstr "启动器运行时，其他人可以从你的电脑下载 PengVIn。"
+
+#: apps/pengvin-installer/installer.slint
+msgid "Other players can see your IP address during installation and updates."
+msgstr "安装和更新时，其他玩家可以看到你的 IP 地址。"
+
+#: apps/pengvin-installer/installer.slint
+msgid "Step {step} of 5"
+msgstr "第 {step} 步，共 5 步"
+
+#: apps/pengvin-installer/src/main.rs
+msgid "Finding the latest release"
+msgstr "正在查找最新版本"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Set to Auto"
@@ -14635,3 +14531,799 @@ msgstr "正在进行更新。请在更新结束后重试。"
 #: apps/pengvin/src/gui/mods/update.rs
 msgid "The catalog is not loaded."
 msgstr "模组目录尚未加载。"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Peer-to-peer research"
+msgstr "点对点研究"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Only authorized researchers can read the encrypted reports shared between PCs."
+msgstr "只有获得授权的研究员才能读取电脑之间共享的加密报告。"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Your previous reports stay on the original network."
+msgstr "你之前的报告仍留在原来的网络上。"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Store encrypted reports for others"
+msgstr "为他人存放加密报告"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Uses up to 1 GiB for shared files."
+msgstr "共享文件最多占用 1 GiB。"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Copy public ID"
+msgstr "复制公开 ID"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Researchers"
+msgstr "研究员"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Expires {date}"
+msgstr "{date} 到期"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Revoke access"
+msgstr "撤销访问权限"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Revoke access to new data?"
+msgstr "撤销对新数据的访问权限？"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Researcher's public ID"
+msgstr "研究员的公开 ID"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Paste public ID"
+msgstr "粘贴公开 ID"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "This researcher can run code on participating PCs and read new measurements, crash reports and attachments."
+msgstr "该研究员可以在参与研究的电脑上运行代码，并读取新的测量数据、崩溃报告和附件。"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Grant access for 30 days"
+msgstr "授予 30 天访问权限"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Share with researchers"
+msgstr "与研究员共享"
+
+#: apps/pengvin/src/gui/privacy.rs
+msgid "Shared"
+msgstr "已共享"
+
+#: apps/pengvin/src/gui/privacy.rs
+msgid "Waiting for another PC to save an encrypted copy."
+msgstr "正在等待另一台电脑保存加密副本。"
+
+#: apps/pengvin/src/gui/research.rs
+msgid "Invalid public ID."
+msgstr "公开 ID 无效。"
+
+#: apps/pengvin/src/run/record.rs:143
+msgid "Wayland failed: set Window System to Auto."
+msgstr "Wayland 启动失败：请将「窗口系统」设为「自动」。"
+
+#: apps/pengvin/src/run/record.rs:144
+msgid "X11 failed: set Window System to Auto."
+msgstr "X11 启动失败：请将「窗口系统」设为「自动」。"
+
+#: apps/pengvin/src/run/record.rs:145
+msgid "Could not connect to Wayland or X11."
+msgstr "无法连接到 Wayland 或 X11。"
+
+#: apps/pengvin/src/settings.rs:947
+msgid "Choose FSR, DLSS or XeSS to supply depth and motion vectors."
+msgstr "请选择 FSR、DLSS 或 XeSS 来提供深度和运动矢量。"
+
+#: apps/pengvin/src/run/mod.rs:298
+msgid "The benchmark needs a story autosave or the benchmark save."
+msgstr "基准测试需要一个剧情模式自动存档或基准测试存档。"
+
+#: apps/pengvin/src/run/plan.rs:894
+msgid "VISE loads from the Mods page, not from LD_PRELOAD."
+msgstr "VISE 请从「模组」页加载，不要用 LD_PRELOAD。"
+
+#: apps/pengvin/src/run/spec.rs:131
+msgid "Restart PengVIn because its executable is no longer available."
+msgstr "PengVIn 的可执行文件已不存在，请重启 PengVIn。"
+
+#: apps/pengvin/src/setup/mod.rs:545
+msgid "Installation cancelled"
+msgstr "安装已取消"
+
+#: apps/pengvin/src/settings.rs:1968
+msgid "Choose a key bindings file up to 1 MB."
+msgstr "请选择不超过 1 MB 的按键绑定文件。"
+
+#: crates/rico/src/keyboard_events.rs:644
+msgid "No key bindings found."
+msgstr "未找到任何按键绑定。"
+
+#: apps/pengvin/src/mod_browser.rs:1298
+msgid "download URL must use HTTPS"
+msgstr "下载地址必须使用 HTTPS"
+
+#: apps/pengvin/src/mod_browser.rs:2448
+msgid "invalid mod library size"
+msgstr "模组库文件大小无效"
+
+#: apps/pengvin/src/mod_browser.rs:2454
+msgid "prebuilt library must be a Linux x86-64 shared object"
+msgstr "预编译库必须是 Linux x86-64 共享库"
+
+#: apps/pengvin/src/mod_browser.rs:2466
+msgid "prebuilt library does not export a PengVIn mod entry point"
+msgstr "预编译库没有导出 PengVIn 模组入口"
+
+#: apps/pengvin/src/mod_browser.rs:2493
+msgid "prebuilt archive contains invalid path"
+msgstr "预编译压缩包包含无效路径"
+
+#: apps/pengvin/src/mod_browser.rs:2506
+msgid "prebuilt archive is empty"
+msgstr "预编译压缩包是空的"
+
+#: apps/pengvin/src/mod_browser.rs:2522
+msgid "prebuilt archive contains disallowed symlink entry"
+msgstr "预编译压缩包含有不允许的符号链接"
+
+#: apps/pengvin/src/mod_browser.rs:2523
+msgid "prebuilt archive contains disallowed hardlink entry"
+msgstr "预编译压缩包含有不允许的硬链接"
+
+#: apps/pengvin/src/mod_browser.rs:2550
+msgid "prebuilt .zip archive contains disallowed symlink entry"
+msgstr "预编译 .zip 压缩包含有不允许的符号链接"
+
+#: apps/pengvin/src/mod_browser.rs:2552
+msgid "prebuilt .zip archive contains disallowed special file entry"
+msgstr "预编译 .zip 压缩包含有不允许的特殊文件"
+
+#: apps/pengvin/src/gui/mods/kerosene.rs:378
+msgid "This language is not in Kerosene's folder."
+msgstr "Kerosene 文件夹中没有这个语言。"
+
+#: apps/pengvin/src/gui/mods/kerosene.rs:386
+msgid "Kerosene can't open its menu with this key."
+msgstr "Kerosene 无法用这个按键打开菜单。"
+
+#: apps/pengvin/src/gui/mods/kerosene.rs:395
+msgid "Kerosene can't open its menu with this pair."
+msgstr "Kerosene 无法用这个组合键打开菜单。"
+
+#: apps/pengvin/src/gui/mods/kerosene.rs:392
+msgid "Not a pad button."
+msgstr "这不是手柄按键。"
+
+#: apps/pengvin/src/gui/mods/kerosene.rs:393
+msgid "A pair has two buttons."
+msgstr "组合键由两个按键组成。"
+
+#: apps/pengvin/src/space.rs:131
+msgid "Close the title, then try again."
+msgstr "请关闭游戏后重试。"
+
+#: crates/pengvin-experiments/src/cache.rs:178
+msgid "An experiment is using the cache."
+msgstr "有实验正在使用缓存。"
+
+#: apps/pengvin/src/openxbl.rs:97
+msgid "Enter an OpenXBL API key."
+msgstr "请输入 OpenXBL API 密钥。"
+
+#: apps/pengvin/src/openxbl.rs:100
+msgid "OpenXBL API key contains invalid control characters."
+msgstr "OpenXBL API 密钥包含无效的控制字符。"
+
+#: apps/pengvin/src/openxbl.rs:136
+msgid "Invalid OpenXBL request URL."
+msgstr "OpenXBL 请求网址无效。"
+
+#: apps/pengvin/src/openxbl.rs:190
+msgid "OpenXBL rejected that API key."
+msgstr "OpenXBL 拒绝了该 API 密钥。"
+
+#: apps/pengvin/src/openxbl.rs:191
+msgid "Title not found on OpenXBL."
+msgstr "OpenXBL 上找不到该游戏。"
+
+#: apps/pengvin/src/openxbl.rs:192
+msgid "OpenXBL rate limit reached; try again shortly."
+msgstr "已达到 OpenXBL 请求频率上限，请稍后重试。"
+
+#: apps/pengvin/src/openxbl.rs:309
+msgid "Unexpected OpenXBL response format."
+msgstr "OpenXBL 返回的数据格式异常。"
+
+#: apps/pengvin/src/install.rs:287
+msgid "The update folder changed."
+msgstr "更新目录已发生变化。"
+
+#: apps/pengvin/src/install.rs:320
+msgid "Missing build ID"
+msgstr "缺少构建 ID"
+
+#: apps/pengvin/src/install.rs:511
+msgid "Add the update address first"
+msgstr "请先添加更新地址"
+
+#: apps/pengvin/src/install.rs:518
+msgid "Add the fetch command first"
+msgstr "请先添加获取命令"
+
+#: apps/pengvin/src/install.rs:625
+msgid "No installed build found"
+msgstr "未找到已安装的构建版本"
+
+#: apps/pengvin/src/install.rs:727
+msgid "Another update is running"
+msgstr "另一个更新正在进行"
+
+#: apps/pengvin/src/install.rs:729
+msgid "Could not update the source checkout"
+msgstr "无法更新源码副本"
+
+#: apps/pengvin/src/install.rs:730
+msgid "Could not install the release"
+msgstr "无法安装该发布版本"
+
+#: apps/pengvin/src/install.rs:737
+msgid "The installed build does not match the selected commit"
+msgstr "已安装的构建版本与所选提交不一致"
+
+#: apps/pengvin/src/frame_work.rs:119
+msgid "Counting CPU instructions requires Valgrind with Cachegrind."
+msgstr "统计 CPU 指令数需要带 Cachegrind 的 Valgrind。"
+
+#: crates/pengvin-experiments/src/session.rs:637
+msgid "The experiments server and this launcher use different versions."
+msgstr "实验服务器与此启动器的版本不一致。"
+
+#: crates/pengvin-experiments/src/session.rs:660
+msgid "No source snapshot is available for experiments."
+msgstr "没有可用于实验的源码快照。"
+
+#: crates/pengvin-experiments/src/session.rs:689
+msgid "Experiments unavailable."
+msgstr "实验功能不可用。"
+
+#: crates/pengvin-experiments/src/session.rs:712
+msgid "Experiments for this card need a newer PengVIn version."
+msgstr "此显卡的实验需要更新版本的 PengVIn。"
+
+#: crates/pengvin-experiments/src/session.rs:1026
+msgid "Experiment no longer available."
+msgstr "该实验已不可用。"
+
+#: crates/pengvin-experiments/src/session.rs:1069
+msgid "An experiment is already running."
+msgstr "已有实验正在运行。"
+
+#: crates/pengvin-experiments/src/session.rs:1312
+msgid "Another activity is running."
+msgstr "另一项任务正在进行。"
+
+#: crates/pengvin-experiments/src/session.rs:1057
+msgid "Confirm the title’s terms before starting a run."
+msgstr "开始运行前，请先确认游戏条款。"
+
+#: crates/pengvin-experiments/src/session.rs:1329
+msgid "Invalid automatic run duration."
+msgstr "自动运行时长无效。"
+
+#: crates/pengvin-experiments/src/session.rs:1011
+msgid "Automatic runs stopped after three consecutive failures."
+msgstr "连续失败三次，已停止自动运行。"
+
+#: crates/pengvin-experiments/src/session.rs:1170
+msgid "Automatic runs stopped after a GPU failure."
+msgstr "GPU 出现故障，已停止自动运行。"
+
+#: crates/pengvin-experiments/src/session.rs:391
+msgid "Graphics card changed. Review the experiment again."
+msgstr "显卡已更换，请重新查看该实验。"
+
+#: crates/pengvin-experiments/src/session.rs:143
+msgid "Could not save the screenshot review choice"
+msgstr "无法保存截图审核选项"
+
+#: crates/pengvin-experiments/src/session.rs:211
+msgid "PengVIn closed before the run finished"
+msgstr "PengVIn 在运行完成前已关闭"
+
+#: crates/pengvin-experiments/src/signing.rs:51
+msgid "Experiment signing key unavailable"
+msgstr "无法获取实验签名密钥"
+
+#: crates/pengvin-experiments/src/signing.rs:56
+msgid "Unknown experiment signing key"
+msgstr "未知的实验签名密钥"
+
+#: crates/pengvin-experiments/src/signing.rs:73
+msgid "Unsigned experiment"
+msgstr "实验未签名"
+
+#: crates/pengvin-experiments/src/signing.rs:103
+msgid "Experiment expired or unsigned"
+msgstr "实验已过期或未签名"
+
+#: crates/pengvin-experiments/src/save.rs:22
+msgid "Could not save the confirmation"
+msgstr "无法保存确认信息"
+
+#: crates/pengvin-experiments/src/save.rs:64
+msgid "The benchmark save is missing or damaged."
+msgstr "基准测试存档缺失或已损坏。"
+
+#: crates/pengvin-experiments/src/wire.rs:440
+msgid "This experiment isn’t open to this PC."
+msgstr "该实验未对此电脑开放。"
+
+#: crates/pengvin-experiments/src/wire.rs:442
+msgid "The server has no run of this experiment for this PC right now."
+msgstr "服务器目前没有可供此电脑运行的该实验任务。"
+
+#: crates/pengvin-experiments/src/wire.rs:252
+msgid "The download reached its 90-second limit"
+msgstr "下载超过 90 秒时限"
+
+#: crates/pengvin-experiments/src/wire.rs:263
+msgid "The connection dropped during download"
+msgstr "下载过程中连接中断"
+
+#: crates/pengvin-experiments/src/wire.rs:264
+msgid "The download exceeded its size limit"
+msgstr "下载内容超过大小限制"
+
+#: crates/pengvin-experiments/src/display.rs:46
+msgid "Experiments need a Wayland session."
+msgstr "实验需要 Wayland 会话。"
+
+#: crates/pengvin-experiments/src/display.rs:51
+msgid "PengVIn couldn't connect to the Wayland display."
+msgstr "PengVIn 无法连接到 Wayland 显示服务。"
+
+#: crates/pengvin-experiments/src/display.rs:53
+msgid "PengVIn couldn't open an isolated Wayland display."
+msgstr "PengVIn 无法打开隔离的 Wayland 显示环境。"
+
+#: crates/pengvin-experiments/src/sandbox.rs:71
+msgid "This experiment needs the local Mesa checkout and build tools."
+msgstr "该实验需要本地 Mesa 源码副本和编译工具。"
+
+#: crates/pengvin-experiments/src/sandbox.rs:351
+msgid "The experiment setup check timed out."
+msgstr "实验环境检查超时。"
+
+#: crates/pengvin-experiments/src/sandbox.rs:354
+msgid "PengVIn couldn't find bwrap on PATH."
+msgstr "PengVIn 在 PATH 中找不到 bwrap。"
+
+#: crates/pengvin-experiments/src/sandbox.rs:356
+msgid "PengVIn doesn't have permission to run bubblewrap."
+msgstr "PengVIn 没有运行 bubblewrap 的权限。"
+
+#: crates/pengvin-experiments/src/sandbox.rs:358
+msgid "PengVIn couldn't start bubblewrap."
+msgstr "PengVIn 无法启动 bubblewrap。"
+
+#: crates/pengvin-experiments/src/sandbox.rs:365
+msgid "The experiment sandbox couldn't run glslangValidator or glslang."
+msgstr "实验沙盒无法运行 glslangValidator 或 glslang。"
+
+#: crates/pengvin-experiments/src/sandbox.rs:366
+msgid "The experiment sandbox couldn't run the C compiler (cc)."
+msgstr "实验沙盒无法运行 C 编译器（cc）。"
+
+#: crates/pengvin-experiments/src/sandbox.rs:367
+msgid "The experiment sandbox couldn't run strip from binutils."
+msgstr "实验沙盒无法运行 binutils 的 strip。"
+
+#: crates/pengvin-experiments/src/sandbox.rs:368
+msgid "The experiment sandbox couldn't run Git."
+msgstr "实验沙盒无法运行 Git。"
+
+#: crates/pengvin-experiments/src/sandbox.rs:369
+msgid "The experiment sandbox couldn't run tar."
+msgstr "实验沙盒无法运行 tar。"
+
+#: crates/pengvin-experiments/src/sandbox.rs:370
+msgid "Bubblewrap couldn't start the experiment sandbox."
+msgstr "Bubblewrap 无法启动实验沙盒。"
+
+#: crates/pengvin-experiments/src/sandbox.rs:378
+msgid "Couldn't check the Rust version."
+msgstr "无法检查 Rust 版本。"
+
+#: crates/pengvin-experiments/src/sandbox.rs:563
+msgid "Not enough free memory for this experiment."
+msgstr "可用内存不足，无法运行该实验。"
+
+#: crates/pengvin-experiments/src/model.rs:1170
+msgid "Source unavailable"
+msgstr "源码不可用"
+
+#: crates/pengvin-experiments/src/model.rs:1172
+msgid "Graphics driver build failed"
+msgstr "显卡驱动构建失败"
+
+#: crates/pengvin-experiments/src/model.rs:1173
+msgid "Shader preparation failed"
+msgstr "着色器预编译失败"
+
+#: crates/pengvin-experiments/src/model.rs:1174
+msgid "Benchmark failed"
+msgstr "基准测试失败"
+
+#: crates/pengvin-experiments/src/model.rs:1175
+msgid "Route or capture incomplete"
+msgstr "路线或采集不完整"
+
+#: crates/pengvin-experiments/src/model.rs:1176
+msgid "Settings differed between passes"
+msgstr "各轮之间的设置不一致"
+
+#: crates/pengvin-experiments/src/model.rs:1401
+msgid "Could not prepare the source for the build"
+msgstr "无法为构建准备源码"
+
+#: crates/pengvin-experiments/src/model.rs:1406
+msgid "The title ended itself after an error"
+msgstr "游戏出错后自行退出"
+
+#: crates/pengvin-experiments/src/model.rs:1407
+msgid "The benchmark process was killed"
+msgstr "基准测试进程被终止"
+
+#: crates/pengvin-experiments/src/model.rs:1408
+msgid "The benchmark was interrupted"
+msgstr "基准测试被中断"
+
+#: crates/pengvin-experiments/src/model.rs:1409
+msgid "The title never reached gameplay"
+msgstr "游戏始终未进入游玩画面"
+
+#: crates/pengvin-experiments/src/model.rs:1410
+msgid "The title stopped presenting frames"
+msgstr "游戏停止输出画面"
+
+#: crates/pengvin-experiments/src/model.rs:1411
+msgid "The benchmark ended without a report"
+msgstr "基准测试结束但没有生成报告"
+
+#: crates/pengvin-experiments/src/model.rs:1413
+msgid "The graphics device was lost"
+msgstr "显卡设备丢失"
+
+#: crates/pengvin-experiments/src/model.rs:1414
+msgid "The benchmark reached its time limit"
+msgstr "基准测试达到时间上限"
+
+#: crates/pengvin-experiments/src/model.rs:1415
+msgid "The route was interrupted"
+msgstr "路线被中断"
+
+#: crates/pengvin-experiments/src/model.rs:1416
+msgid "The benchmark data was incomplete"
+msgstr "基准测试数据不完整"
+
+#: crates/pengvin-experiments/src/model.rs:1417
+msgid "The benchmark process failed"
+msgstr "基准测试进程失败"
+
+#: crates/pengvin-experiments/src/evidence.rs:74
+msgid "The benchmark report could not be read"
+msgstr "无法读取基准测试报告"
+
+#: crates/pengvin-experiments/src/evidence.rs:75
+msgid "The benchmark report was malformed"
+msgstr "基准测试报告格式错误"
+
+#: crates/pengvin-experiments/src/evidence.rs:76
+msgid "The report had an invalid run ID"
+msgstr "报告中的运行 ID 无效"
+
+#: crates/pengvin-experiments/src/evidence.rs:77
+msgid "The report used an unsupported format"
+msgstr "报告使用了不支持的格式"
+
+#: crates/pengvin-experiments/src/evidence.rs:78
+msgid "The report came from a different build"
+msgstr "报告来自其他构建版本"
+
+#: crates/pengvin-experiments/src/evidence.rs:79
+msgid "Frame generation was enabled"
+msgstr "帧生成处于开启状态"
+
+#: crates/pengvin-experiments/src/evidence.rs:80
+msgid "Frame generation status was unavailable"
+msgstr "无法获知帧生成状态"
+
+#: crates/pengvin-experiments/src/evidence.rs:81
+msgid "Frame statistics could not be calculated"
+msgstr "无法计算帧统计数据"
+
+#: crates/pengvin-experiments/src/evidence.rs:82
+msgid "The reported display settings were invalid"
+msgstr "报告的显示设置无效"
+
+#: crates/pengvin-experiments/src/evidence.rs:778
+msgid "Warmup reached its time limit"
+msgstr "预热达到时间上限"
+
+#: crates/pengvin-experiments/src/evidence.rs:784
+msgid "Warmup did not finish"
+msgstr "预热未完成"
+
+#: crates/pengvin-experiments/src/evidence.rs:789
+msgid "Shader compilation failed"
+msgstr "着色器编译失败"
+
+#: crates/pengvin-experiments/src/executor.rs:377
+msgid "The selected card's kernel driver changed"
+msgstr "所选显卡的内核驱动已更换"
+
+#: crates/pengvin-experiments/src/executor.rs:471
+msgid "Could not create the build cache"
+msgstr "无法创建构建缓存"
+
+#: crates/pengvin-experiments/src/executor.rs:494
+msgid "Could not download the source changes"
+msgstr "无法下载源码改动"
+
+#: crates/pengvin-experiments/src/executor.rs:499
+msgid "The installed source is no longer available"
+msgstr "已安装的源码已不可用"
+
+#: crates/pengvin-experiments/src/executor.rs:501
+msgid "Could not create a temporary build folder"
+msgstr "无法创建临时构建目录"
+
+#: crates/pengvin-experiments/src/executor.rs:504
+msgid "Could not unpack the source changes"
+msgstr "无法解包源码改动"
+
+#: crates/pengvin-experiments/src/executor.rs:506
+msgid "Could not prepare the source sandbox"
+msgstr "无法准备源码沙盒"
+
+#: crates/pengvin-experiments/src/executor.rs:509
+msgid "Could not apply the source changes"
+msgstr "无法应用源码改动"
+
+#: crates/pengvin-experiments/src/executor.rs:599
+msgid "Could not download what AMD Ray Regeneration is built from"
+msgstr "无法下载构建 AMD Ray Regeneration 所需的文件"
+
+#: crates/pengvin-experiments/src/executor.rs:680
+msgid "The experiment plan is invalid"
+msgstr "实验计划无效"
+
+#: crates/pengvin-experiments/src/executor.rs:692
+msgid "Could not create the experiment state folder"
+msgstr "无法创建实验状态目录"
+
+#: crates/pengvin-experiments/src/executor.rs:694
+msgid "Could not lock the title for the experiment"
+msgstr "无法为实验锁定游戏"
+
+#: crates/pengvin-experiments/src/executor.rs:695
+msgid "The title is already running"
+msgstr "游戏已在运行"
+
+#: crates/pengvin-experiments/src/executor.rs:697
+msgid "Could not lock the experiment cache"
+msgstr "无法锁定实验缓存"
+
+#: crates/pengvin-experiments/src/executor.rs:698
+msgid "Another experiment is already running"
+msgstr "另一个实验已在运行"
+
+#: crates/pengvin-experiments/src/executor.rs:725
+msgid "Could not download the benchmark save"
+msgstr "无法下载基准测试存档"
+
+#: crates/pengvin-experiments/src/executor.rs:727
+msgid "Could not verify or store the benchmark save"
+msgstr "无法校验或保存基准测试存档"
+
+#: crates/pengvin-experiments/src/executor.rs:734
+msgid "Could not create a temporary experiment folder"
+msgstr "无法创建临时实验目录"
+
+#: crates/pengvin-experiments/src/executor.rs:991
+msgid "Could not prepare the isolated benchmark profile"
+msgstr "无法准备隔离的基准测试配置方案"
+
+#: crates/pengvin-experiments/src/executor.rs:840
+msgid "The probe ended without reporting a measurement"
+msgstr "探测进程结束但未报告测量结果"
+
+#: crates/pengvin-experiments/src/executor.rs:960
+msgid "A cold run reused a previous shader cache"
+msgstr "冷启动运行复用了旧的着色器缓存"
+
+#: crates/pengvin-experiments/src/executor.rs:1331
+msgid "Invalid measurement header"
+msgstr "测量数据头无效"
+
+#: crates/pengvin-experiments/src/executor.rs:1387
+msgid "The process ended before starting the measurement"
+msgstr "进程在开始测量前就结束了"
+
+#: crates/pengvin-experiments/src/executor.rs:1515
+msgid "The shader process ended without a preparation report"
+msgstr "着色器进程结束但没有生成预编译报告"
+
+#: crates/pengvin-experiments/src/executor.rs:1182
+msgid "The recording exceeded the frame limit"
+msgstr "录制超过帧数上限"
+
+#: crates/pengvin-experiments/src/executor.rs:1184
+msgid "The benchmark did not finish recording the measurement"
+msgstr "基准测试未完成测量数据的记录"
+
+#: crates/pengvin-experiments/src/executor.rs:1186
+msgid "The title did not report its startup time"
+msgstr "游戏未报告启动耗时"
+
+#: crates/pengvin-experiments/src/executor.rs:1188
+msgid "The benchmark did not capture all requested images"
+msgstr "基准测试未截取到全部所需图像"
+
+#: crates/pengvin-experiments/src/quality.rs:84
+msgid "The route has no measured segment"
+msgstr "路线中没有测量区段"
+
+#: crates/pengvin-experiments/src/quality.rs:93
+msgid "The gameplay camera was not verified"
+msgstr "游玩镜头未通过校验"
+
+#: crates/pengvin-experiments/src/quality.rs:103
+msgid "The gameplay route is incomplete"
+msgstr "游玩路线不完整"
+
+#: crates/pengvin-experiments/src/quality.rs:134
+msgid "The player did not reach the requested location"
+msgstr "玩家未到达指定地点"
+
+#: crates/pengvin-experiments/src/quality.rs:140
+msgid "The camera moved between passes"
+msgstr "各轮之间镜头发生了移动"
+
+#: crates/pengvin-experiments/src/quality.rs:173
+msgid "The camera stayed still during the route"
+msgstr "路线中镜头始终未移动"
+
+#: crates/pengvin-experiments/src/quality.rs:195
+msgid "The display resolution was missing or changed between passes"
+msgstr "显示分辨率缺失，或在各轮之间发生变化"
+
+#: crates/pengvin-experiments/src/quality.rs:203
+msgid "The device, driver or route changed between passes"
+msgstr "各轮之间设备、驱动或路线发生了变化"
+
+#: crates/pengvin-experiments/src/quality.rs:207
+msgid "The route finished with incomplete data"
+msgstr "路线完成但数据不完整"
+
+#: crates/pengvin-experiments/src/quality.rs:210
+msgid "The route did not finish"
+msgstr "路线未完成"
+
+#: crates/pengvin-experiments/src/quality.rs:217
+msgid "The resolution changed during the route"
+msgstr "路线进行中分辨率发生变化"
+
+#: crates/pengvin-experiments/src/quality.rs:235
+msgid "The measured route is missing its start or end"
+msgstr "测量路线缺少起点或终点"
+
+#: crates/pengvin-experiments/src/quality.rs:242
+msgid "The route finished without frame times"
+msgstr "路线完成但没有帧时间数据"
+
+#: crates/pengvin-experiments/src/quality.rs:261
+msgid "No GPU samples were recorded for the selected shaders"
+msgstr "未记录到所选着色器的 GPU 采样"
+
+#: crates/pengvin-experiments/src/quality.rs:269
+msgid "The requested upscaler was not active"
+msgstr "指定的超分辨率未生效"
+
+#: crates/pengvin-experiments/src/quality.rs:272
+msgid "Frame generation differed from the request"
+msgstr "帧生成状态与要求不符"
+
+#: crates/pengvin-experiments/src/quality.rs:275
+msgid "The title did not report its display settings"
+msgstr "游戏未报告显示设置"
+
+#: crates/pengvin-experiments/src/quality.rs:312
+msgid "Shader preparation was incomplete"
+msgstr "着色器预编译不完整"
+
+#: crates/pengvin-experiments/src/quality.rs:329
+msgid "Camera checks differed between passes"
+msgstr "各轮之间的镜头检查结果不一致"
+
+#: apps/pengvin/src/install.rs
+msgid "Invalid release ID"
+msgstr "版本 ID 无效"
+
+#: apps/pengvin/src/install.rs
+msgid "Could not download the update"
+msgstr "无法下载更新"
+
+#: apps/pengvin/src/gui/research.rs
+msgid "Finish the current activity before switching networks."
+msgstr "切换网络前，请先结束当前任务。"
+
+#: apps/pengvin/src/diagnostics/transport.rs
+msgid "Research network is off."
+msgstr "研究网络已关闭。"
+
+#: crates/pengvin-experiments/src/mesh.rs
+msgid "Research network is off"
+msgstr "研究网络已关闭"
+
+#: apps/pengvin/src/gui/research.rs
+msgid "This researcher already has access."
+msgstr "该研究员已有访问权限。"
+
+#: apps/pengvin/src/diagnostics/transport.rs
+msgid "Some reports are waiting for a peer."
+msgstr "部分报告正在等待其他电脑接收。"
+
+#: crates/pengvin-experiments/src/mesh.rs
+msgid "Study is no longer available"
+msgstr "该研究已不可用"
+
+#: crates/pengvin-mesh/src/task.rs
+msgid "This study needs approval to run code"
+msgstr "该研究需要获得批准才能运行代码"
+
+#: crates/pengvin-mesh/src/task.rs
+msgid "No seat available"
+msgstr "没有可用名额"
+
+#: crates/pengvin-experiments/src/mesh.rs
+msgid "Study was stopped or permission expired"
+msgstr "研究已停止或授权已过期"
+
+#: crates/pengvin-experiments/src/mesh.rs
+msgid "Study is full"
+msgstr "研究名额已满"
+
+#: crates/pengvin-experiments/src/mesh.rs
+msgid "This PC does not match the study"
+msgstr "此电脑不符合该研究的要求"
+
+#: crates/pengvin-mesh/src/network/sync.rs
+msgid "Peer unavailable"
+msgstr "无法连接对等节点"
+
+#: crates/pengvin-mesh/src/network/sync.rs
+msgid "Transfer timed out"
+msgstr "传输超时"
+
+#: crates/pengvin-mesh/src/network/sync.rs
+msgid "Exchange interrupted"
+msgstr "数据交换中断"
+
+#: crates/pengvin-mesh/src/network/sync.rs
+msgid "More updates are waiting"
+msgstr "还有更多更新等待接收"
+
+#: crates/pengvin-mesh/src/access.rs
+msgid "Permission not granted"
+msgstr "未获授权"
+
+#: crates/pengvin-mesh/src/private.rs
+msgid "No active readers for this report"
+msgstr "没有人有权读取此报告"

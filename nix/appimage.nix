@@ -20,12 +20,13 @@ let
   '';
   installer = rustPlatform.buildRustPackage {
     pname = "pengvin-installer";
-    version = (pkgs.lib.importTOML ../Cargo.toml).workspace.package.version;
+    version = (pkgs.lib.importTOML ../apps/pengvin-installer/Cargo.toml).package.version;
     src = source;
     inherit cargoDeps;
+    buildType = "installer";
     cargoBuildFlags = [ "-p" "pengvin-installer" ];
     doCheck = false;
-    env.RUSTFLAGS = "-C target-cpu=x86-64 -L native=${math}";
+    env.RUSTFLAGS = "-C target-cpu=x86-64 -C force-unwind-tables=no -C link-arg=-Wl,-z,pack-relative-relocs -L native=${math}";
     nativeBuildInputs = [ pkgs.pkg-config ];
     buildInputs = [ pkgs.fontconfig ];
   };
@@ -49,5 +50,5 @@ pkgs.runCommand "pengvin-installer-appimage"
   }
   ''
     bash ${source}/scripts/installer-appimage.sh ${installer}/bin/pengvin-installer \
-      "$out/PengVIn-Installer-x86_64.AppImage" ${runtime} ${license} ${pkgs.lib.escapeShellArgs libraries}
+      "$out/PengVIn.AppImage" ${runtime} ${license} ${pkgs.lib.escapeShellArgs libraries}
   ''
