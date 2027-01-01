@@ -11,8 +11,9 @@ fn line(s: &str) -> String {
         "Requires 3x, or Paced FSR 2x in the PengVIn launcher." => {
             "需要 3x，或先在 PengVIn 启动器中开启“均匀节奏 FSR 2×”。".into()
         }
-        "DLSS Ray Reconstruction already does this." => "DLSS 光线重建已包含此效果。".into(),
-        "Not used with DLSS Ray Reconstruction." => "使用 DLSS 光线重建时不生效。".into(),
+        "Ray Reconstruction already does this." => "光线重建已包含此效果。".into(),
+        "Not used with Ray Reconstruction." => "使用光线重建时不生效。".into(),
+        "Requires Apex NR." => "需要开启 Apex NR。".into(),
         "Requires AMD Ray Regeneration with full-resolution reflections." => "需要开启 AMD 光线再生并使用全分辨率反射。".into(),
         "Frame generation is paused here." => "帧生成在此处暂停。".into(),
         "NO" => "否".into(),

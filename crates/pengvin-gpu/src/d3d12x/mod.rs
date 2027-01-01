@@ -22,7 +22,7 @@ pub mod marks;
 pub(crate) mod capture;
 mod c2;
 pub use c2::{SunMaps, configure_sun_maps};
-mod cables;
+pub mod cables;
 pub mod cloud_detail;
 pub mod command_stats;
 pub(crate) mod compiler;
@@ -76,6 +76,8 @@ pub use sample_mask::clean_detail_changes;
 mod screen_look;
 pub(crate) mod screens;
 pub mod sky;
+#[cfg(feature = "frame-work")]
+pub mod chain;
 pub(crate) mod streamed_textures;
 pub(crate) mod host_textures;
 pub mod streamed;

@@ -10,6 +10,7 @@ use crate::object::This;
 use crate::vk::NativeImage;
 use crate::vk::ffi::*;
 
+pub mod apex;
 pub mod camera;
 mod car_paint;
 pub mod capture;
@@ -185,6 +186,7 @@ pub struct Upscale {
     pub transparency: Option<Image>,
     pub output: Image,
     inputs: Option<[Arc<NativeImage>; 3]>,
+    repaired: [Option<Arc<crate::vk::dlssg::OwnImage>>; 2],
     destination: Option<Arc<NativeImage>>,
     output_view: VkImageView,
 }
@@ -389,7 +391,11 @@ pub fn upscale(
     };
     let output = image(&written, ffx, FFX_USAGE_UAV);
     let fsr4 = provider == crate::upscaler::Provider::Fsr4;
-    let lights = steady::Lights::of(&color_source, exposure_source.as_ref(), fsr4);
+    let sanitize_inputs = matches!(
+        provider,
+        crate::upscaler::Provider::Fsr4 | crate::upscaler::Provider::ApexNr
+    );
+    let lights = steady::Lights::of(&color_source, exposure_source.as_ref(), sanitize_inputs);
     let list = list.cast::<crate::object::Object>() as This;
     let graphics = list::on_graphics_queue(list);
     list::record_foreign(list, *b"UPSC", provider as u32, |cmd| {
@@ -412,13 +418,14 @@ pub fn upscale(
             transparency,
             output,
             inputs: Some([color_source, motion_source, depth_source]),
+            repaired: [None, None],
             destination: Some(destination),
             output_view,
         };
         let hooked = run_pre_upscale_hooks(&args);
         // Captures and frame generation still take the title's own.
         let (color, motion) = (args.color, args.motion);
-        if fsr4 {
+        if sanitize_inputs {
             sanitize::record(&mut args, graphics, color_repaired && !hooked);
         }
         let ran = run(&args);

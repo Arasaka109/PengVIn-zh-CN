@@ -157,4 +157,8 @@ impl ConsoleSide for D3d12x {
     fn title_froze(&self) {
         super::title_froze();
     }
+
+    fn close_splash(&self) {
+        crate::splash::close_at_once();
+    }
 }

@@ -2,6 +2,7 @@ mod access;
 pub mod analytics;
 pub mod cli;
 mod event;
+pub mod guard;
 pub mod network;
 mod private;
 mod store;

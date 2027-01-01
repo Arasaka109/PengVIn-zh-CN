@@ -11,7 +11,7 @@ use pengvin_game::pad_effects::BenchmarkControl;
 use pengvin_vk::hud::{BenchmarkLayer, Curtain, Labels, Report, ResultsExport};
 use pengvin_probe::Mutex;
 
-use super::{Ped, Scene, World, call, flag, lock, put, rush_hour, stamp, turn_to, vector};
+use super::{Ped, Scene, World, call, f, flag, lock, put, rush_hour, stamp, turn_to, unpack, vector, virage};
 use crate::script_hook::{LOCK_ENTER, LOCK_LEAVE, Native, Natives, SCRIPT_LOCK};
 use crate::settings::{SessionView, settings};
 
@@ -737,6 +737,7 @@ enum Phase {
     Load { since: Instant, intro_since: Option<Instant>, ready_at: Option<Instant> },
     Fly(Flying),
     Drive(Box<rush_hour::Run>),
+    Track(Box<virage::Run>),
     Results,
     ExitRequested,
     RestoreRequested,
@@ -767,13 +768,17 @@ pub enum BenchmarkRunOutcome {
     NoPresentProgress { accepted_presents: u64 },
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BenchmarkFlightEvent {
     SegmentStarted { segment: BenchmarkSegment },
     SegmentEnded { segment: BenchmarkSegment },
     CameraRetaken,
     /// `failure` when Rush hour went wrong by itself, not when the player opened the menu.
     RouteAborted { failure: Option<Failure> },
+    /// A VIrage track's `scenario.jsonl` event.
+    Scenario(pengvin_core::virage::ScenarioEvent),
+    /// A row of its camera telemetry.
+    CameraSample(pengvin_core::virage::CameraRow),
     RunEnded { outcome: BenchmarkRunOutcome },
 }
 
@@ -792,7 +797,7 @@ pub struct BenchmarkFlightHooks {
     pub flush: fn(),
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, Copy, PartialEq)]
 pub enum BenchmarkSessionEvent {
     RunStarted,
     Flight(BenchmarkFlightEvent),
@@ -1204,6 +1209,7 @@ pub(super) fn benchmark_conditions(n: &impl World, ped: Ped) {
 enum Course {
     RushHour,
     Camera { file: String, areas: Vec<Area> },
+    Track { file: String, passes: Vec<pengvin_core::virage::Pass> },
 }
 
 impl Course {
@@ -1214,6 +1220,7 @@ impl Course {
                 let (to, pose) = benchmark_start(&areas[0]).expect("a certified warmup start");
                 (to, pose.heading.to_radians())
             }
+            Self::Track { .. } => unreachable!("a track moves the player itself"),
         }
     }
 }
@@ -1231,7 +1238,17 @@ fn benchmark_route(session: SessionView, launch: bool) -> Result<BenchmarkRoute,
     if session.session_id.trim().is_empty() {
         return Err("the benchmark session has no ID".into());
     }
-    let (course, hash, window) = if launch && !session.route_path.as_os_str().is_empty() {
+    // A run again in a track's title flies the track again: there is no story to drive in.
+    let track = (launch || virage::boot::installed()) && pengvin_core::virage::is_track(&session.route_path);
+    let (course, hash, window) = if track {
+        let file = session.route_path.display().to_string();
+        let passes = pengvin_core::virage::load(&session.route_path)?;
+        pengvin_core::virage::unsupported(&passes)?;
+        let hash = passes[0].track_sha256.clone();
+        // The window opens at the first flight and closes once the last pass is over (`virage::Run::time`).
+        let window = Measurement { start: 0.0, end: 1.0, has_markers: true };
+        (Course::Track { file, passes }, hash, window)
+    } else if launch && !session.route_path.as_os_str().is_empty() {
         let file = session.route_path.display().to_string();
         let source = std::fs::read_to_string(&session.route_path)
             .map_err(|why| format!("reading benchmark route {file}: {why}"))?;
@@ -1350,7 +1367,10 @@ impl Benchmark {
         match event {
             BenchmarkFlightEvent::SegmentStarted { segment } => pengvin_core::cuts::lap::flying(Some(segment)),
             BenchmarkFlightEvent::RouteAborted { .. } | BenchmarkFlightEvent::RunEnded { .. } => pengvin_core::cuts::lap::flying(None),
-            BenchmarkFlightEvent::SegmentEnded { .. } | BenchmarkFlightEvent::CameraRetaken => {}
+            BenchmarkFlightEvent::SegmentEnded { .. }
+            | BenchmarkFlightEvent::CameraRetaken
+            | BenchmarkFlightEvent::Scenario(_)
+            | BenchmarkFlightEvent::CameraSample(_) => {}
         }
         (self.hooks.event)(at_ns, event);
         self.record(at_ns, BenchmarkSessionEvent::Flight(event));
@@ -1735,6 +1755,12 @@ pub(crate) fn asked() -> Option<Flight> {
     }
 }
 
+impl Flight {
+    pub(crate) fn is_track(&self) -> bool {
+        matches!(self.course, Course::Track { .. })
+    }
+}
+
 pub(crate) fn abort_setup() {
     if let Some(&hooks) = BENCHMARK_HOOKS.get() {
         hooks.emit(BenchmarkFlightEvent::RouteAborted { failure: None });
@@ -1753,6 +1779,7 @@ pub(crate) fn start(flight: Flight) {
             areas.len(),
             total(areas)
         ),
+        Course::Track { file, passes } => tracing::info!("VIrage track {file}: {} passes", passes.len()),
     }
     let mut slot = lock(&FLIGHT);
     if let Phase::BenchmarkStart { since, .. } = flight.phase
@@ -2030,9 +2057,7 @@ impl Flight {
     }
 
     fn abort_for(&mut self, failure: Option<Failure>) -> Option<BenchmarkExit> {
-        if self.benchmark.is_none() && matches!(self.course, Course::RushHour) {
-            super::lost("Rush hour could not reach the starting point");
-        }
+        self.unstarted("it was stopped");
         if let Some(b) = &self.benchmark {
             // What was measured until the route stopped still counts, as a run that stopped early.
             if let BenchmarkPhase::Measured { .. } = b.phase {
@@ -2045,7 +2070,15 @@ impl Flight {
         self.finish(BenchmarkEnd::Interrupted)
     }
 
+    /// Ends a Rush hour run outside a benchmark, which has nobody else to say `why`. The first reason counts.
+    fn unstarted(&self, why: &str) {
+        if self.benchmark.is_none() && matches!(self.course, Course::RushHour) {
+            super::lost(format_args!("Rush hour could not reach the starting point: {why}"));
+        }
+    }
+
     fn startup_timed_out(&mut self) -> Option<BenchmarkExit> {
+        self.unstarted("the title was not ready in time");
         if let Some(b) = &self.benchmark {
             b.record(b.hooks.now(), BenchmarkSessionEvent::StartupTimedOut);
         }
@@ -2060,6 +2093,13 @@ impl Flight {
             Phase::BenchmarkStart { since, ready_since } => {
                 if let Some(benchmark) = &mut self.benchmark {
                     benchmark.start_run(self.origin, self.launch);
+                }
+                if let Course::Track { passes, .. } = &self.course {
+                    // No startup screens and no save: the run waits for the world itself.
+                    stop_benchmark_menu_accept();
+                    let run = virage::Run::new(passes.clone(), Instant::now(), boot_limit());
+                    self.phase = Phase::Track(Box::new(run));
+                    return None;
                 }
                 let gameplay =
                     pengvin_win32::window::focused() && benchmark_gameplay_ready(ped_exists, n);
@@ -2132,6 +2172,13 @@ impl Flight {
                         );
                     }
                     halt(n);
+                    self.unstarted(if !ped_exists {
+                        "the player went away"
+                    } else if rico::keyboard_events::capture().menu {
+                        "the title opened its menu"
+                    } else {
+                        "the place did not load in time"
+                    });
                     return self.abort();
                 }
                 let waited = trip.waited + 1;
@@ -2143,6 +2190,7 @@ impl Flight {
                             xy(p),
                             stamp(frame)
                         );
+                        self.unstarted("the player did not arrive");
                         return self.abort();
                     }
                     Arrival::There { at: p, was_active, acknowledged } => {
@@ -2243,6 +2291,7 @@ impl Flight {
                     }
                     Err(why) => {
                         tracing::error!(%why, "benchmark warmup streaming failed");
+                        self.unstarted(if rico::keyboard_events::capture().menu { "the title opened its menu" } else { why });
                         return self.abort();
                     }
                 }
@@ -2314,6 +2363,37 @@ impl Flight {
                     self.finish_restore(applied);
                 } else if since.elapsed() >= CAMERA_EXCHANGE_LIMIT {
                     self.finish_restore(false);
+                }
+            }
+            Phase::Track(run) => {
+                let live = Live { n, title: &title, said: Default::default() };
+                let step = run.step(Instant::now(), n, &live);
+                let said = live.said.take();
+                let Some(b) = &mut self.benchmark else { return None };
+                if step == Ok(Some(virage::Step::Ready)) {
+                    b.emit_now(warmup_started());
+                }
+                // A mark goes in after the window opens and, at the last finish, before it closes.
+                let marked = said.iter().any(|event| {
+                    matches!(event, BenchmarkFlightEvent::Scenario(e) if e.kind.mark().is_some())
+                });
+                let time = if marked { 0.0 } else { run.time() };
+                b.advance(time, b.hooks.now(), false, pengvin_win32::window::focused());
+                for event in said {
+                    b.emit_now(event);
+                }
+                match step {
+                    Ok(Some(virage::Step::Done)) => {
+                        let Some(closed) = b.close() else {
+                            return self.abort();
+                        };
+                        return self.finish(closed);
+                    }
+                    Ok(_) => {}
+                    Err(why) => {
+                        tracing::error!(why = why.name(), "VIrage track interrupted");
+                        return self.abort();
+                    }
                 }
             }
             Phase::Drive(run) => match run.tick(n, ped_exists && !in_menu) {
@@ -2610,6 +2690,100 @@ impl Flight {
             retakes: 0,
             logged: now,
         })
+    }
+}
+
+/// The global holding the game-mode object; its +0x40 (current) and +0x48 (requested) mode.
+const GAME_MODE: usize = 0xAAE_3B70;
+const STORY_MODES: [u32; 2] = [0x5B5E_EFFE, 0xFF2E_93E0];
+
+/// What a VIrage track asks of the live title.
+struct Live<'a, 'n> {
+    n: &'a Natives<'n>,
+    title: &'a Title,
+    /// What the tick reported, emitted once the measured window is where it belongs.
+    said: std::cell::RefCell<Vec<BenchmarkFlightEvent>>,
+}
+
+impl virage::Stage for Live<'_, '_> {
+    fn in_story(&self) -> bool {
+        // SAFETY: a pointer in the title's `.data`, null until the object exists.
+        unsafe {
+            let object = ((self.title.0 + GAME_MODE) as *const usize).read_volatile();
+            if object == 0 {
+                return false;
+            }
+            let current = ((object + 0x40) as *const u32).read_volatile();
+            let requested = ((object + 0x48) as *const u32).read_volatile();
+            current == requested && STORY_MODES.contains(&current)
+        }
+    }
+    fn playing(&self) -> bool {
+        flag(self.n, Native::IsPlayerPlaying, &[0])
+    }
+    fn faded_in(&self) -> bool {
+        flag(self.n, Native::IsScreenFadedIn, &[])
+    }
+    fn put(&self, ped: Ped, at: [f32; 3]) {
+        put(self.n, ped, at);
+    }
+    fn weather_readback(&self) -> u32 {
+        call(self.n, Native::GetWeather, &[], 1)[0] as u32
+    }
+    fn scenario(&self, event: pengvin_core::virage::ScenarioEvent) {
+        self.said.borrow_mut().push(BenchmarkFlightEvent::Scenario(event));
+    }
+    fn camera(&self, row: pengvin_core::virage::CameraRow) {
+        self.said.borrow_mut().push(BenchmarkFlightEvent::CameraSample(row));
+    }
+    fn densities(&self, pedestrians: Option<f32>, vehicles: Option<f32>) {
+        for (native, density) in [
+            (Native::SetPedDensityThisFrame, pedestrians),
+            (Native::SetVehicleDensityThisFrame, vehicles),
+        ] {
+            if let Some(density) = density {
+                call(self.n, native, &[f(density)], 0);
+            }
+        }
+    }
+    fn weather(&self, hash: u32) {
+        // VIrage's arguments, which differ from `World::set_weather` in the last one.
+        call(self.n, Native::SetWeatherType, &[u64::from(hash), 1, 1, 0, 0, 0, 1], 0);
+    }
+    fn open_camera(&self) -> Result<virage::Camera, String> {
+        let director = self.title.director();
+        if director < 0x10000 {
+            return Err(format!("no script camera director ({director:#x})"));
+        }
+        let id = self.title.create(director);
+        if id < 0 {
+            return Err("the title made no script camera".into());
+        }
+        camera_call(self.n, Native::SetCamFov, id, &[f(virage::FIELD_OF_VIEW)], 0);
+        camera_call(self.n, Native::SetCamActive, id, &[1], 0);
+        HELD_BACK.store(0, Ordering::Relaxed);
+        GUARDED.store(director, Ordering::Release);
+        self.title.render(director, true);
+        Ok(virage::Camera { id, director })
+    }
+    fn place(&self, camera: virage::Camera, at: [f32; 3], pitch: f32, heading: f32) {
+        camera_call(self.n, Native::SetCamCoord, camera.id, &vector(at), 0);
+        let rot = vector([pitch, 0.0, heading]);
+        camera_call(self.n, Native::SetCamRot, camera.id, &[rot[0], rot[1], 2, 0], 0);
+    }
+    fn focus(&self, at: [f32; 3], velocity: [f32; 3]) {
+        self.title.focus(at, velocity);
+    }
+    fn rendered(&self) -> ([f32; 3], f32) {
+        let at = unpack(call(self.n, Native::GetFinalRenderedCamCoord, &[], 2));
+        let rot = unpack(call(self.n, Native::GetFinalRenderedCamRot, &[2], 2));
+        (at, rot[2])
+    }
+    fn close_camera(&self, camera: virage::Camera) {
+        disarm();
+        self.title.render(camera.director, false);
+        self.title.destroy(camera.director, camera.id);
+        self.title.clear_focus();
     }
 }
 

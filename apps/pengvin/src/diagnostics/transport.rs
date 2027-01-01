@@ -133,7 +133,18 @@ pub(super) fn drain(delivery: Delivery, standalone: bool) -> Result<()> {
         return Ok(());
     }
     super::lost::settle();
-    let mut db = storage::open()?;
+    if let Delivery::Retry(id) = &delivery {
+        return drain_from(storage::original(id)?, &delivery, standalone);
+    }
+    let mut result = Ok(());
+    for source in storage::sources() {
+        result = result
+            .and(storage::open_source(source).and_then(|db| drain_from(db, &delivery, standalone)));
+    }
+    result
+}
+
+fn drain_from(mut db: Connection, delivery: &Delivery, standalone: bool) -> Result<()> {
     let tx = db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if running() {
         return Ok(());
@@ -143,7 +154,7 @@ pub(super) fn drain(delivery: Delivery, standalone: bool) -> Result<()> {
         tx.commit()?;
         return Ok(());
     }
-    if let Delivery::Retry(id) = &delivery {
+    if let Delivery::Retry(id) = delivery {
         let prefs = storage::prefs(&tx)?;
         let (kind, deleting): (String, bool) = tx.query_row(
             "SELECT kind,status='deleting' FROM reports WHERE id=?1 AND target=?2 AND status NOT IN ('local','unconfirmed','recording','sent')
@@ -151,7 +162,9 @@ pub(super) fn drain(delivery: Delivery, standalone: bool) -> Result<()> {
             params![id, CHANNEL], |r| Ok((r.get(0)?, r.get(1)?)),
         ).optional()?.context("This report is no longer waiting to send.")?;
         ensure!(
-            deleting || prefs.allows(&kind),
+            deleting
+                || (kind == "bug" || storage::distributed(&tx) == storage::research_enabled())
+                    && prefs.allows(&kind),
             "Sharing is off for this report."
         );
         tx.execute(
@@ -161,12 +174,18 @@ pub(super) fn drain(delivery: Delivery, standalone: bool) -> Result<()> {
     }
     let jobs = delivery.jobs(&tx)?;
     tx.commit()?;
+    if jobs.is_empty() && !storage::distributed(&db) {
+        return Ok(());
+    }
     if storage::distributed(&db) {
         let home = Home::project();
-        ensure!(home.online(), "Research network is off.");
+        if !home.online() && !matches!(delivery, Delivery::Retry(_)) {
+            return Ok(());
+        }
+        ensure!(home.online(), "Enable sharing to send this report.");
         let store = home.open()?;
         store.prune()?;
-        let status = delivery == Delivery::Status;
+        let status = *delivery == Delivery::Status;
         let deferred = if standalone {
             let rt = pengvin_mesh::cli::runtime()?;
             let connection = rt.block_on(pengvin_mesh::network::Mailbox::open(home, None));
@@ -178,7 +197,7 @@ pub(super) fn drain(delivery: Delivery, standalone: bool) -> Result<()> {
                     sent?;
                     deferred && process(&mut db, &store, &jobs, status)?
                 }
-                Err(_) if delivery == Delivery::Due => first?,
+                Err(_) if *delivery == Delivery::Due => first?,
                 Err(error) => {
                     first?;
                     return Err(error);
@@ -188,12 +207,9 @@ pub(super) fn drain(delivery: Delivery, standalone: bool) -> Result<()> {
             process(&mut db, &store, &jobs, status)?
         };
         ensure!(
-            !deferred || delivery == Delivery::Due,
+            !deferred || *delivery == Delivery::Due,
             "Some reports are waiting for a peer."
         );
-        return Ok(());
-    }
-    if jobs.is_empty() {
         return Ok(());
     }
     let rt = tokio::runtime::Builder::new_current_thread()
@@ -201,7 +217,7 @@ pub(super) fn drain(delivery: Delivery, standalone: bool) -> Result<()> {
         .build()?;
     let result = rt.block_on(async {
         let mut session = Session::default();
-        let result = deliver(&mut db, jobs, delivery == Delivery::Status, &mut session).await;
+        let result = deliver(&mut db, jobs, *delivery == Delivery::Status, &mut session).await;
         session.close().await;
         result
     });
@@ -252,8 +268,23 @@ pub fn retry_in() -> Option<Duration> {
     if !storage::exists() || running() || Access::current() == Access::Blocked {
         return None;
     }
-    let db = storage::open().ok()?;
-    let consent = storage::prefs(&db).ok()?.effective();
+    storage::sources()
+        .filter_map(|source| {
+            if source && !Home::project().online() {
+                return None;
+            }
+            retry_from(storage::open_source(source).ok()?)
+        })
+        .min()
+}
+
+#[cfg(feature = "launcher")]
+fn retry_from(db: Connection) -> Option<Duration> {
+    let consent = if storage::distributed(&db) == storage::research_enabled() {
+        storage::prefs(&db).ok()?.effective()
+    } else {
+        Default::default()
+    };
     let sql = format!("SELECT min(retry) FROM reports WHERE {READY}
         AND (status='deleting' OR kind='bug' OR (kind='performance' AND ?2) OR (kind='stability' AND ?3))");
     let retry = db
@@ -297,6 +328,9 @@ impl Job {
         }
         if self.status == "deleting" {
             return Ok(true);
+        }
+        if self.kind != "bug" && storage::distributed(db) != storage::research_enabled() {
+            return Ok(false);
         }
         let prefs = storage::prefs(db)?;
         Ok(prefs.allows(&self.kind))
@@ -863,8 +897,7 @@ pub fn deliver_after_exit() {
     use std::process::{Command, Stdio};
     if storage::exists()
         && Access::current() != Access::Blocked
-        && let Ok(db) = storage::open()
-        && pending(&db).unwrap_or(false)
+        && storage::sources().any(|source| storage::open_source(source).and_then(|db| pending(&db)).unwrap_or(false))
         && let Ok(exe) = std::env::current_exe()
     {
         let _ = Command::new(exe)

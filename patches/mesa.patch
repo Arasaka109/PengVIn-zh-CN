@@ -23054,6 +23054,1441 @@ diff --git a/src/compiler/spirv/vtn_private.h b/src/compiler/spirv/vtn_private.h
  bool vtn_handle_amd_shader_ballot_instruction(struct vtn_builder *b, SpvOp ext_opcode,
                                                const uint32_t *w, unsigned count);
  
+diff --git a/src/intel/compiler/brw/brw_nir.c b/src/intel/compiler/brw/brw_nir.c
+--- a/src/intel/compiler/brw/brw_nir.c
++++ b/src/intel/compiler/brw/brw_nir.c
+@@ -3879,11 +3879,22 @@ brw_postprocess_nir_opts(brw_pass_tracker *pt)
+       .lower_boolean_shuffle = jay,
+    };
+ 
+-   if (OPT(nir_opt_uniform_atomics, false))
++   /* TODO: Unify this with the logic in jay_prog_data somehow */
++   const bool uses_helpers =
++      pt->nir->info.stage == MESA_SHADER_FRAGMENT &&
++      (pt->nir->info.fs.needs_coarse_quad_helper_invocations ||
++       pt->nir->info.uses_wide_subgroup_intrinsics ||
++       pt->nir->info.maximally_reconverges ||
++       !jay);
++
++   if (OPT(nir_opt_uniform_atomics, !uses_helpers)) {
+       OPT(nir_lower_subgroups, &subgroups_options);
++   }
+ 
+-   if (pt->key->divergent_atomics_flags)
+-      OPT(brw_nir_opt_divergent_atomics, pt->key->divergent_atomics_flags, false);
++   if (pt->key->divergent_atomics_flags) {
++      OPT(brw_nir_opt_divergent_atomics, pt->key->divergent_atomics_flags,
++          !uses_helpers);
++   }
+ 
+    /* nir_opt_uniform_subgroup can create some operations (e.g.,
+     * load_subgroup_lt_mask) that need to be lowered again.
+diff --git a/src/intel/compiler/jay/jay_from_nir.c b/src/intel/compiler/jay/jay_from_nir.c
+--- a/src/intel/compiler/jay/jay_from_nir.c
++++ b/src/intel/compiler/jay/jay_from_nir.c
+@@ -354,6 +354,13 @@ lower_bf(jay_builder *b, jay_inst *I)
+ static inline void
+ optimize_ballot(struct nir_to_jay_state *nj, jay_inst *I, nir_def *def)
+ {
++   /* A uniform compare is NoMask and broadcasts its result to every lane, so it
++    * also sets the bits of the lanes that are not active. Zeroing the flag
++    * first does not help there. The ballot has to AND with the active lanes.
++    */
++   if (I->uniform)
++      return;
++
+    nir_foreach_use(src, def) {
+       nir_instr *use = nir_src_use_instr(src);
+       if (use->type == nir_instr_type_intrinsic &&
+@@ -2505,15 +2512,20 @@ jay_emit_intrinsic(struct nir_to_jay_state *nj, nir_intrinsic_instr *intr)
+       break;
+ 
+    case nir_intrinsic_demote:
+-      jay_DEMOTE_u32(b, jay_null(), jay_null());
++      if (s->helpers_tracked) {
++         jay_DEMOTE_u32(b, jay_null(), jay_null());
++      }
+       break;
+    case nir_intrinsic_demote_if:
+-      jay_DEMOTE(b, JAY_TYPE_U1, nj_src(intr->src[0]), 0)->conditional_mod =
+-         GEN_CONDITION_NE;
++      if (s->helpers_tracked) {
++         jay_DEMOTE(b, JAY_TYPE_U1, nj_src(intr->src[0]), 0)->conditional_mod =
++            GEN_CONDITION_NE;
++      }
+       break;
+ 
+    case nir_intrinsic_load_helper_invocation:
+    case nir_intrinsic_is_helper_invocation:
++      assert(s->helpers_tracked);
+       jay_IS_HELPER(b, dst);
+       break;
+ 
+@@ -4039,18 +4051,108 @@ jay_emit_eot(struct nir_to_jay_state *nj)
+    const struct intel_device_info *devinfo = b->shader->devinfo;
+ 
+    /* Jump target for HALT */
+-   if (nj->needs_final_halt) {
+-      if (nj->s->stage == MESA_SHADER_FRAGMENT) {
+-         assert(nj->s->helpers_tracked);
+-      } else {
+-         jay_HALT_TARGET(&nj->bld);
+-      }
++   if (nj->needs_final_halt && !nj->s->helpers_tracked) {
++      jay_HALT_TARGET(&nj->bld);
+    }
+ 
+-   if (mesa_shader_stage_is_compute(nj->nir->info.stage) ||
+-       mesa_shader_stage_is_rt(nj->nir->info.stage) ||
+-       nj->nir->info.stage == MESA_SHADER_MESH ||
+-       nj->nir->info.stage == MESA_SHADER_TASK) {
++   if (nj->nir->info.stage == MESA_SHADER_FRAGMENT) {
++      /* There should already be an EOT in pretty much any shader, so we don't
++       * want to double up on EOT writes everywhere.
++       */
++      jay_inst *I = jay_last_inst(jay_last_source_block(nj->f));
++      bool needs_eot = !(I && I->op == JAY_OPCODE_SEND && jay_send_eot(I));
++
++      /* In cases where we don't track helpers separately from control flow,
++       * we still need a jump target for when all lanes get demoted and EOT
++       * the thread without a RT write.
++       */
++      bool needs_halt = nj->needs_final_halt && !nj->s->helpers_tracked;
++
++      if (needs_eot || needs_halt) {
++         unsigned width = MIN2(b->shader->dispatch_width,
++                               reg_unit(b->shader->devinfo) * 16);
++         unsigned op =
++            width == 32 ?
++               XE2_DATAPORT_RENDER_TARGET_WRITE_SIMD32_SINGLE_SOURCE :
++            width == 16 ?
++               BRW_DATAPORT_RENDER_TARGET_WRITE_SIMD16_SINGLE_SOURCE :
++               BRW_DATAPORT_RENDER_TARGET_WRITE_SIMD8_SINGLE_SOURCE_SUBSPAN01;
++         uint64_t desc =
++            brw_fb_write_desc(b->shader->devinfo, 0, op, true,
++                              b->shader->prog_data->fs.coarse_pixel_dispatch);
++         uint64_t ex_desc = (1 << 20) /* null rt */;
++         unsigned gprs = 4;
++         unsigned ugprs = 0;
++
++         struct brw_fs_prog_data *prog_data = &b->shader->prog_data->fs;
++
++         /* We seem to hang unless the payload size matches the state that was
++          * programmed in 3DSTATE_PS_EXTRA.
++          */
++         gprs += (prog_data->computed_depth_mode ? 1 : 0);
++         ugprs += (prog_data->computed_stencil ? 1 : 0) +
++                  (prog_data->uses_omask       ? 1 : 0);
++
++         if (prog_data->computed_stencil && prog_data->uses_omask) {
++            /* match demand with the existing RT writes */
++            ugprs += gprs * jay_grf_per_gpr_at_width(b->shader, width);
++            gprs = 0;
++         }
++
++         ugprs *= jay_ugpr_per_grf(b->shader);
++
++         if (devinfo->ver >= 20) {
++            ex_desc |=
++               (prog_data->computed_stencil    ? (1 << 14) : 0) |
++               (prog_data->computed_depth_mode ? (1 << 13) : 0) |
++               (prog_data->uses_omask          ? (1 << 12) : 0);
++         }
++
++         jay_def pred = jay_null();
++         
++         if (!nj->s->helpers_tracked) {
++            /* There's no flag register being initialized to predicate the
++             * instruction, we have to prepare one ourselves.
++             */
++            pred = jay_alloc_def(b, FLAG, 1);
++            jay_MOV(b, pred, 0);
++         }
++
++         unsigned srcs = 0;
++         jay_def dummy_pld[2];
++
++         if (gprs) {
++            dummy_pld[srcs++] = jay_alloc_def(b, GPR, gprs);
++         }
++
++         if (ugprs) {
++            dummy_pld[srcs++] = jay_alloc_def(b, UGPR, ugprs);
++         }
++
++         for (unsigned i = 0; i < srcs; ++i) {
++            jay_UNDEF(b, dummy_pld[i]);
++         }
++
++         /* Like every render target write, the one that ends the thread
++          * waits for the threads before it on the same pixels (SENDC, as
++          * brw sends all of them). A plain SEND lets the thread retire
++          * ahead of them, which hangs the render engine on Xe3.
++          */
++         jay_CHECK_TDR(b);
++         jay_inst *send =
++            jay_SEND(b, .sfid = GEN_SFID_RENDER_CACHE,
++                     .msg_desc = desc | (ex_desc << 32), .nr_srcs = srcs,
++                     .srcs = dummy_pld, .type = JAY_TYPE_U32, .eot = true,
++                     .skip_helpers = jay_is_null(pred), .simd_width = width);
++
++         if (!jay_is_null(pred)) {
++            send = jay_add_predicate(b, send, pred, jay_null());
++         }
++      }
++   } else if (mesa_shader_stage_is_compute(nj->nir->info.stage) ||
++              mesa_shader_stage_is_rt(nj->nir->info.stage) ||
++              nj->nir->info.stage == MESA_SHADER_MESH ||
++              nj->nir->info.stage == MESA_SHADER_TASK) {
+       jay_def u0 = nj->payload.u0;
+ 
+       /* Vectorized copy into the EOT register. Not necessary for correctness
+diff --git a/src/intel/compiler/jay/jay_ir.h b/src/intel/compiler/jay/jay_ir.h
+--- a/src/intel/compiler/jay/jay_ir.h
++++ b/src/intel/compiler/jay/jay_ir.h
+@@ -1291,18 +1291,6 @@ jay_op_is_control_flow(enum jay_opcode op)
+    return op >= JAY_OPCODE_BRD && op <= JAY_OPCODE_HALT;
+ }
+ 
+-/**
+- * Returns the control flow instruction at the end of a block or NULL.
+- */
+-static inline jay_inst *
+-jay_block_ending_jump(jay_block *block)
+-{
+-   jay_inst *last = list_is_empty(&block->instructions) ?
+-                       NULL :
+-                       list_last_entry(&block->instructions, jay_inst, link);
+-   return last && jay_op_is_control_flow(last->op) ? last : NULL;
+-}
+-
+ static inline struct util_dynarray *
+ jay_predecessors(jay_block *blk, enum jay_file file)
+ {
+@@ -1531,6 +1519,25 @@ jay_last_inst(jay_block *block)
+       return list_last_entry(&block->instructions, jay_inst, link);
+ }
+ 
++/**
++ * Returns the control flow instruction at the end of a block or NULL.
++ */
++static inline jay_inst *
++jay_block_ending_jump(jay_block *block)
++{
++   jay_inst *last = NULL;
++
++   jay_foreach_inst_in_block_rev(block, I) {
++      if (!jay_op_is_control_flow(I->op)) {
++         break;
++      }
++
++      last = I;
++   }
++
++   return last;
++}
++
+ static inline jay_block *
+ jay_next_block(jay_block *block)
+ {
+diff --git a/src/intel/compiler/jay/jay_lower_helpers.c b/src/intel/compiler/jay/jay_lower_helpers.c
+--- a/src/intel/compiler/jay/jay_lower_helpers.c
++++ b/src/intel/compiler/jay/jay_lower_helpers.c
+@@ -16,6 +16,9 @@ struct ctx {
+    jay_def helper_flag;
+    bool halted, uses_terminate;
+    unsigned instr_left;
++
++   /* Number of IFs and loops around the current instruction */
++   unsigned cf_depth;
+ };
+ 
+ /*
+@@ -98,6 +101,8 @@ setup_exit_block(jay_builder *b, struct ctx *ctx)
+       uint64_t desc = brw_fb_write_desc(b->shader->devinfo, 0, op, true, false);
+       uint64_t ex_desc = (1 << 20) /* null rt */;
+ 
++      /* A SENDC, like every render target write (see jay_emit_eot) */
++      jay_CHECK_TDR(b);
+       send = jay_SEND(b, .sfid = GEN_SFID_RENDER_CACHE,
+                       .msg_desc = desc | (ex_desc << 32), .nr_srcs = 1,
+                       .srcs = &dummy, .type = JAY_TYPE_U32, .eot = true,
+@@ -113,6 +118,17 @@ process_block(struct ctx *ctx, jay_builder *b, jay_block *block)
+    jay_foreach_inst_in_block_safe_rev(block, I) {
+       b->cursor = jay_before_inst(I);
+ 
++      /* We walk backwards, so the end of a construct opens it */
++      if (I->op == JAY_OPCODE_ENDIF ||
++          I->op == JAY_OPCODE_WHILE ||
++          I->op == JAY_OPCODE_LOOP_ONCE ||
++          I->op == JAY_OPCODE_LOOP_ONCE_HALT) {
++         ctx->cf_depth++;
++      } else if (I->op == JAY_OPCODE_IF) {
++         assert(ctx->cf_depth > 0);
++         ctx->cf_depth--;
++      }
++
+       if (I->op == JAY_OPCODE_HALT) {
+          ctx->halted = ctx->uses_terminate = true;
+       } else if (I->op == JAY_OPCODE_DEMOTE) {
+@@ -140,8 +156,17 @@ process_block(struct ctx *ctx, jay_builder *b, jay_block *block)
+           * here. Strictly there's a corner case here if all non-helpers are
+           * terminated but lanes spawned as helpers are not terminated, but
+           * this is probably reasonable as a tradeoff.
++          *
++          * Only halt outside of control flow. Inside an IF or a loop, only the
++          * lanes of that branch take the HALT and the thread goes on at the
++          * JIP, the next join point, for the others. That edge is in no CFG:
++          * it skips the uniform (NoMask) instructions in the rest of the
++          * branch, among them the copies register allocation relies on, so
++          * the code after the join reads the wrong UGPRs. Main dropped the
++          * reconverging HALT for this reason in 040087be371.
+           */
+-         if (ctx->instr_left > 6 && !ctx->uses_terminate) {
++         if (ctx->instr_left > 6 && !ctx->uses_terminate &&
++             ctx->cf_depth == 0) {
+             jay_inst *halt = jay_HALT(b, true);
+             halt = jay_add_predicate(b, halt, ctx->helper_flag, jay_null());
+             ctx->halted = true;
+@@ -184,6 +209,11 @@ process_block(struct ctx *ctx, jay_builder *b, jay_block *block)
+ 
+       ++ctx->instr_left;
+    }
++
++   if (block->physical_loop_header) {
++      assert(ctx->cf_depth > 0);
++      ctx->cf_depth--;
++   }
+ }
+ 
+ void
+@@ -206,6 +236,8 @@ jay_lower_helpers(jay_shader *shader)
+       process_block(&ctx, &b, block);
+    }
+ 
++   assert(ctx.cf_depth == 0);
++
+    b.cursor = jay_after_block(jay_last_block(entry));
+    if (ctx.halted) {
+       jay_HALT_TARGET(&b);
+diff --git a/src/intel/compiler/jay/jay_nir.c b/src/intel/compiler/jay/jay_nir.c
+--- a/src/intel/compiler/jay/jay_nir.c
++++ b/src/intel/compiler/jay/jay_nir.c
+@@ -247,6 +247,17 @@ jay_nir_lower_simd(nir_builder *b, nir_intrinsic_instr *intr, void *simd_)
+           * indirect register file access.
+           */
+          nir_def *index = nir_iand_imm(b, intr->src[1].ssa, simd_width - 1);
++         if (intr->intrinsic == nir_intrinsic_read_invocation) {
++            /* read_invocation allows the index to be dynamically uniform
++             * rather than statically convergent (results are undefined if
++             * the index differs across active invocations).  But the result
++             * is always treated as convergent.  Shuffles, on the other hand,
++             * produce a divergent value if their index is divergent.
++             *
++             * Uniformize the index so that our result remains convergent.
++             */
++            index = nir_as_uniform(b, index);
++         }
+          nir_def *offset_B = nir_imul_imm(b, index, 4);
+          nir_def_replace(&intr->def, nir_shuffle_intel(b, 1, data, offset_B));
+       }
+@@ -1251,21 +1262,27 @@ jay_process_nir_for_simd(const struct intel_device_info *devinfo,
+    if (nir->info.stage == MESA_SHADER_FRAGMENT) {
+       /* Certain features require tracking helpers for correctness */
+       nir_shader_gather_info(nir, nir_shader_get_entrypoint(nir));
+-      *track_helpers |= nir->info.fs.uses_discard || nir->info.writes_memory;
+-      *track_helpers |= BITSET_TEST(nir->info.system_values_read,
+-                                    SYSTEM_VALUE_HELPER_INVOCATION);
+ 
+-      /* ...but this is more subtle. nir_opt_load_skip_helpers flags texturing
+-       * operations that we can skip for bandwidth savings.  We need divergence
+-       * info for this, so we run late.
+-       *
+-       * We may or may not want to force track_helpers on if this makes
+-       * progress. Possibly driconf'ing on furmark makes sense.
+-       */
+-      struct nir_opt_load_skip_helpers_options skip_helpers = {
+-         .no_add_divergence = true
+-      };
+-      JAY_NIR_PASS(nir_opt_load_skip_helpers, &skip_helpers);
++      if (params->prog_data->fs.uses_vmask || nir->info.maximally_reconverges) {
++         *track_helpers |= nir->info.fs.uses_discard | nir->info.writes_memory;
++         *track_helpers |= BITSET_TEST(nir->info.system_values_read,
++                                       SYSTEM_VALUE_HELPER_INVOCATION);
++
++         if (params->prog_data->fs.uses_vmask || nir->info.fs.uses_discard) {
++            /* ...but this is more subtle. nir_opt_load_skip_helpers flags
++             * texturing operations that we can skip for bandwidth savings.  We
++             * need divergence info for this, so we run late. Of course, if we
++             * don't spawn helper threads and we don't demote anything, there
++             * will never be helpers active so there's nothing to skip in
++             * software.
++             */
++            struct nir_opt_load_skip_helpers_options skip_helpers = {
++               .no_add_divergence = true
++            };
++            *track_helpers |=
++               JAY_NIR_PASS(nir_opt_load_skip_helpers, &skip_helpers);
++         }
++      }
+    } else {
+       jay_populate_prog_data(devinfo, nir, params->prog_data, params->key, NULL);
+    }
+diff --git a/src/intel/compiler/jay/jay_opt_propagate.c b/src/intel/compiler/jay/jay_opt_propagate.c
+--- a/src/intel/compiler/jay/jay_opt_propagate.c
++++ b/src/intel/compiler/jay/jay_opt_propagate.c
+@@ -18,12 +18,28 @@ canonicalize_for_bit_compare(enum jay_type type)
+    return (base == JAY_TYPE_S) ? jay_type_rebase(type, JAY_TYPE_U) : type;
+ }
+ 
++/*
++ * A flag with zero_inactive is read as a plain mask of the lanes running in the
++ * block of its compare. Whether def can write it instead: a NoMask def also
++ * sets the bits of the inactive lanes, and in another block other lanes run.
++ */
+ static bool
+-propagate_cmod(jay_function *func, jay_inst *I, jay_inst **defs)
++can_zero_inactive(const jay_inst *def, const jay_inst *I, bool same_block)
++{
++   return !I->zero_inactive || (same_block && (!def->uniform || I->uniform));
++}
++
++static bool
++propagate_cmod(jay_function *func,
++               jay_block *block,
++               jay_inst *I,
++               jay_inst **defs,
++               const uint32_t *def_block)
+ {
+    enum jay_type cmp_type = I->type;
+    gen_condition cmod = I->conditional_mod;
+    jay_inst *def = NULL;
++   bool same_block = false;
+ 
+    /* TODO: Generalize cmod propagation */
+    if (jay_type_size_bits(cmp_type) != 32)
+@@ -36,6 +52,7 @@ propagate_cmod(jay_function *func, jay_inst *I, jay_inst **defs)
+           !I->src[s].negate &&
+           !I->src[s].abs) {
+          def = defs[jay_base_index(I->src[s])];
++         same_block = def_block[jay_base_index(I->src[s])] == block->index;
+ 
+          /* Canonicalize the cmod to have the zero second */
+          cmod = s == 1 ? gen_condition_swap_sources(cmod) : cmod;
+@@ -56,6 +73,9 @@ propagate_cmod(jay_function *func, jay_inst *I, jay_inst **defs)
+       return false;
+    }
+ 
++   if (!can_zero_inactive(def, I, same_block))
++      return false;
++
+    /* "Neither Saturate nor conditional modifier allowed with DW integer
+     * multiply."
+     *
+@@ -154,12 +174,14 @@ static void
+ propagate_forwards(jay_function *f)
+ {
+    jay_inst **defs = calloc(f->ssa_alloc, sizeof(defs[0]));
++   uint32_t *def_block = calloc(f->ssa_alloc, sizeof(def_block[0]));
+ 
+    jay_foreach_inst_in_func_safe(f, block, I) {
+       jay_builder b = jay_init_builder(f, jay_before_inst(I));
+ 
+       jay_foreach_dst_index(I, _, d) {
+          defs[d] = I;
++         def_block[d] = block->index;
+       }
+ 
+       /* Copy propagate individual components into vectors */
+@@ -245,16 +267,18 @@ propagate_forwards(jay_function *f)
+          }
+       }
+ 
+-      if (I->op == JAY_OPCODE_CMP && propagate_cmod(f, I, defs)) {
++      if (I->op == JAY_OPCODE_CMP &&
++          propagate_cmod(f, block, I, defs, def_block)) {
+          jay_remove_instruction(I);
+       }
+    }
+ 
++   free(def_block);
+    free(defs);
+ }
+ 
+ static bool
+-propagate_fsat(jay_inst *I, jay_inst *fsat)
++propagate_fsat(jay_inst *I, jay_inst *fsat, bool same_block)
+ {
+    if (!jay_opcode_infos[I->op].sat ||
+        !jay_type_is_any_float(I->type) ||
+@@ -265,7 +289,8 @@ propagate_fsat(jay_inst *I, jay_inst *fsat)
+        (fsat->conditional_mod && !jay_opcode_infos[I->op].cmod) ||
+        I->conditional_mod ||
+        I->type != fsat->type ||
+-       !jay_type_is_any_float(fsat->type))
++       !jay_type_is_any_float(fsat->type) ||
++       !can_zero_inactive(I, fsat, same_block))
+       return false;
+ 
+    /* saturate(saturate(x)) = saturate(x) */
+@@ -273,6 +298,7 @@ propagate_fsat(jay_inst *I, jay_inst *fsat)
+    I->dst = fsat->dst;
+    I->cond_flag = fsat->cond_flag;
+    I->conditional_mod = fsat->conditional_mod;
++   I->zero_inactive = fsat->zero_inactive;
+    return true;
+ }
+ 
+@@ -316,6 +342,8 @@ fuse_flag_op(jay_function *f, jay_inst *I, jay_inst *use, BITSET_WORD *defined)
+     */
+    I->cond_flag = use->dst;
+    I->uniform = jay_is_uniform(use->dst);
++   /* Zeroing the flag first would clear the tied predicate */
++   I->zero_inactive = false;
+    jay_def pred = use->op == JAY_OPCODE_OR ? jay_negate(other) : other;
+    jay_builder b = jay_init_builder(f, jay_before_inst(I));
+    jay_add_predicate(&b, I, pred, other);
+@@ -326,6 +354,7 @@ static void
+ propagate_backwards(jay_function *f)
+ {
+    jay_inst **uses = calloc(f->ssa_alloc, sizeof(uses[0]));
++   uint32_t *use_block = calloc(f->ssa_alloc, sizeof(use_block[0]));
+    BITSET_WORD *multiple = BITSET_CALLOC(f->ssa_alloc);
+    BITSET_WORD *defined = BITSET_CALLOC(f->ssa_alloc);
+ 
+@@ -338,8 +367,10 @@ propagate_backwards(jay_function *f)
+       jay_foreach_src_index(I, s, c, ssa_index) {
+          if (uses[ssa_index])
+             BITSET_SET(multiple, ssa_index);
+-         else
++         else {
+             uses[ssa_index] = I;
++            use_block[ssa_index] = block->index;
++         }
+       }
+ 
+       bool flag = jay_is_null(I->dst);
+@@ -355,7 +386,9 @@ propagate_backwards(jay_function *f)
+          continue;
+ 
+       if ((!jay_is_null(use->dst) && fuse_flag_op(f, I, use, defined)) ||
+-          (!flag && propagate_fsat(I, use))) {
++          (!flag &&
++           propagate_fsat(I, use,
++                          use_block[jay_base_index(dst)] == block->index))) {
+ 
+          jay_remove_instruction(use);
+          continue;
+@@ -365,7 +398,7 @@ propagate_backwards(jay_function *f)
+       if (use->type ==
+              (flag ? JAY_TYPE_U1 : canonicalize_for_bit_compare(I->type)) &&
+           I->op != JAY_OPCODE_PHI_DST &&
+-          jay_is_null(I->cond_flag) &&
++          jay_is_null(I->cond_flag) && jay_is_null(use->cond_flag) &&
+           !I->predication &&
+           use->op == JAY_OPCODE_MOV &&
+           use->dst.file != J_ADDRESS &&
+@@ -382,6 +415,7 @@ propagate_backwards(jay_function *f)
+ 
+    free(defined);
+    free(multiple);
++   free(use_block);
+    free(uses);
+ }
+ 
+diff --git a/src/intel/compiler/jay/jay_schedule.c b/src/intel/compiler/jay/jay_schedule.c
+--- a/src/intel/compiler/jay/jay_schedule.c
++++ b/src/intel/compiler/jay/jay_schedule.c
+@@ -225,6 +225,17 @@ populate_dag(struct sched_ctx *ctx, jay_block *block)
+          sidefx = ctx->dag.node;
+       }
+ 
++      /* Make EOT depend on everything before it, but keep it in the DAG so
++       * latency and register demands are computed correctly for its sources.
++       * We should assume anything that could have been moved past the EOT
++       * has already been DCE'd at this point by NIR.
++       */
++      if (I->op == JAY_OPCODE_SEND && jay_send_eot(I)) {
++         for (uint32_t i = first_node; i < ctx->dag.node; ++i) {
++            jay_dag_add_edge(&ctx->dag, i, true);
++         }
++      }
++
+       ctx->insts[ctx->dag.node] = I;
+       jay_dag_next_node(&ctx->dag);
+    }
+diff --git a/src/intel/vulkan/anv_buffer.c b/src/intel/vulkan/anv_buffer.c
+--- a/src/intel/vulkan/anv_buffer.c
++++ b/src/intel/vulkan/anv_buffer.c
+@@ -17,7 +17,11 @@ anv_bind_buffer_memory(struct anv_device *device,
+    const VkBindMemoryStatus *bind_status =
+       vk_find_struct_const(pBindInfo->pNext, BIND_MEMORY_STATUS);
+ 
+-   if (mem) {
++   if (mem && mem->identity_base) {
++      buffer->address = (struct anv_address) {
++         .offset = mem->identity_base + pBindInfo->memoryOffset,
++      };
++   } else if (mem) {
+       assert(pBindInfo->memoryOffset < mem->vk.size);
+       assert(mem->vk.size - pBindInfo->memoryOffset >= buffer->vk.size);
+       buffer->address = (struct anv_address) {
+@@ -95,6 +99,10 @@ anv_get_buffer_memory_requirements(struct anv_device *device,
+       memory_types = device->physical->memory.default_buffer_mem_types |
+                      device->physical->memory.compressed_mem_types;
+ 
++   if (anv_um_supported(device->info) && !need_dynamic_visible_buffer &&
++       !(flags & (VK_BUFFER_CREATE_PROTECTED_BIT | VK_BUFFER_CREATE_SPARSE_BINDING_BIT)))
++      memory_types |= BITFIELD_BIT(device->physical->memory.type_count);
++
+    /* The GPU appears to write back to main memory in cachelines. Writes to a
+     * buffers should not clobber with writes to another buffers so make sure
+     * those are in different cachelines.
+@@ -339,6 +347,9 @@ uint64_t anv_GetDeviceMemoryOpaqueCaptureAddress(
+ {
+    ANV_FROM_HANDLE(anv_device_memory, memory, pInfo->memory);
+ 
++   if (memory->identity_base)
++      return memory->identity_base;
++
+    assert(memory->bo->alloc_flags & ANV_BO_ALLOC_CLIENT_VISIBLE_ADDRESS);
+ 
+    return intel_48b_address(memory->bo->offset);
+diff --git a/src/intel/vulkan/anv_device.c b/src/intel/vulkan/anv_device.c
+--- a/src/intel/vulkan/anv_device.c
++++ b/src/intel/vulkan/anv_device.c
+@@ -983,6 +983,7 @@ VkResult anv_CreateDevice(
+    list_inithead(&device->image_private_objects);
+ 
+    simple_mtx_init(&device->mutex, mtx_plain);
++   anv_um_init(device);
+ 
+    if (mtx_init(&device->fault.mutex, mtx_plain) != thrd_success) {
+       result = vk_error(device, VK_ERROR_INITIALIZATION_FAILED);
+@@ -1463,6 +1464,7 @@ VkResult anv_CreateDevice(
+  fail_fault_mutex:
+    mtx_destroy(&device->fault.mutex);
+  fail_mutex:
++   anv_um_finish(device);
+    simple_mtx_destroy(&device->mutex);
+    anv_device_finish_vma_heaps(device);
+  fail_queues_alloc:
+@@ -1608,6 +1610,7 @@ void anv_DestroyDevice(
+    u_cnd_monotonic_destroy(&device->fault.lost_cnd);
+    mtx_destroy(&device->fault.mutex);
+ 
++   anv_um_finish(device);
+    simple_mtx_destroy(&device->mutex);
+ 
+    simple_mtx_destroy(&device->accel_struct_build.mutex);
+@@ -1752,6 +1755,27 @@ VkResult anv_AllocateMemory(
+    VkDeviceSize aligned_alloc_size =
+       align64(pAllocateInfo->allocationSize, 4096);
+ 
++   /* Title addresses: what they show is bound on its own. */
++   if (anv_um_supported(device->info) &&
++       pAllocateInfo->memoryTypeIndex == pdevice->memory.type_count) {
++      const VkMemoryOpaqueCaptureAddressAllocateInfo *at =
++         vk_find_struct_const(pAllocateInfo->pNext, MEMORY_OPAQUE_CAPTURE_ADDRESS_ALLOCATE_INFO);
++      if (!at || !anv_um_identity_window(at->opaqueCaptureAddress, aligned_alloc_size))
++         return vk_error(device, VK_ERROR_FEATURE_NOT_PRESENT);
++      const VkMemoryAllocateInfo placeholder = {
++         .sType = VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_INFO,
++         .allocationSize = 4096,
++         .memoryTypeIndex = 0,
++      };
++      result = anv_AllocateMemory(_device, &placeholder, pAllocator, pMem);
++      if (result != VK_SUCCESS)
++         return result;
++      ANV_FROM_HANDLE(anv_device_memory, identity, *pMem);
++      identity->identity_base = at->opaqueCaptureAddress;
++      identity->vk.size = pAllocateInfo->allocationSize;
++      return VK_SUCCESS;
++   }
++
+    assert(pAllocateInfo->memoryTypeIndex < pdevice->memory.type_count);
+    const struct anv_memory_type *mem_type =
+       &pdevice->memory.types[pAllocateInfo->memoryTypeIndex];
+@@ -1890,7 +1914,8 @@ VkResult anv_AllocateMemory(
+       assert(!needs_compression || !INTEL_DEBUG(DEBUG_NO_CCS));
+       alloc_flags |= needs_compression ? ANV_BO_ALLOC_COMPRESSED : 0;
+    } else {
+-      alloc_flags |= (mem_type->compressed && !INTEL_DEBUG(DEBUG_NO_CCS)) ?
++      alloc_flags |= (mem_type->compressed && !INTEL_DEBUG(DEBUG_NO_CCS) &&
++                      !anv_um_supported(device->info)) ?
+                       ANV_BO_ALLOC_COMPRESSED : 0;
+    }
+ 
+diff --git a/src/intel/vulkan/anv_image.c b/src/intel/vulkan/anv_image.c
+--- a/src/intel/vulkan/anv_image.c
++++ b/src/intel/vulkan/anv_image.c
+@@ -1937,6 +1937,15 @@ anv_image_init(struct anv_device *device, struct anv_image *image,
+    if (image->vk.maximum_requested_alignment == 4096)
+       isl_extra_usage_flags |= ISL_SURF_USAGE_PREFER_4K_ALIGNMENT;
+ 
++   /* Title memory is not compressed, and the images beside it are not either:
++    * only that way is tested with the title. An image made elsewhere keeps the
++    * layout it has.
++    */
++   if (anv_um_supported(device->info) &&
++       !vk_find_struct_const(pCreateInfo->pNext,
++                             IMAGE_DRM_FORMAT_MODIFIER_EXPLICIT_CREATE_INFO_EXT))
++      isl_extra_usage_flags |= ISL_SURF_USAGE_DISABLE_AUX_BIT;
++
+    const struct wsi_image_create_info *wsi_info =
+       vk_find_struct_const(pCreateInfo->pNext, WSI_IMAGE_CREATE_INFO_MESA);
+    image->from_wsi = wsi_info != NULL;
+@@ -2746,6 +2755,10 @@ anv_image_get_memory_requirements(struct anv_device *device,
+       memory_types = device->physical->memory.default_buffer_mem_types;
+       if (anv_image_is_pat_compressible(device, image))
+          memory_types |= device->physical->memory.compressed_mem_types;
++      if (anv_um_supported(device->info) && !image->disjoint &&
++          !(image->vk.create_flags & VK_IMAGE_CREATE_SPARSE_BINDING_BIT) &&
++          !(image->vk.usage & VK_IMAGE_USAGE_2_HOST_TRANSFER_BIT_KHR))
++         memory_types |= BITFIELD_BIT(device->physical->memory.type_count);
+    }
+ 
+    if (image->vk.usage & VK_IMAGE_USAGE_2_HOST_TRANSFER_BIT_KHR) {
+@@ -3287,8 +3300,8 @@ anv_bind_image_memory(struct anv_device *device,
+       result = anv_image_bind_address(device, image,
+                                       ANV_IMAGE_MEMORY_BINDING_MAIN,
+                                       (struct anv_address) {
+-                                         .bo = mem->bo,
+-                                         .offset = bind_info->memoryOffset,
++                                         .bo = mem->identity_base ? NULL : mem->bo,
++                                         .offset = mem->identity_base + bind_info->memoryOffset,
+                                       });
+       did_bind = true;
+    }
+@@ -3300,7 +3313,10 @@ anv_bind_image_memory(struct anv_device *device,
+       const struct anv_bo *bo =
+          image->bindings[binding].address.bo;
+ 
+-      if (!bo || !isl_aux_usage_has_ccs(image->planes[p].aux_usage))
++      /* Title addresses have no BO here, and their memory is not compressed. */
++      const bool title = !bo && image->bindings[binding].address.offset;
++
++      if ((!bo && !title) || !isl_aux_usage_has_ccs(image->planes[p].aux_usage))
+          continue;
+ 
+       /* Do nothing if flat CCS requirements are satisfied.
+@@ -3309,14 +3325,14 @@ anv_bind_image_memory(struct anv_device *device,
+        * CCS live only in local memory. Otherwise the exporter should
+        * have failed the creation of the BO.
+        */
+-      if (device->info->has_flat_ccs &&
++      if (bo && device->info->has_flat_ccs &&
+           (anv_bo_is_vram_only(bo) ||
+            (bo->alloc_flags & ANV_BO_ALLOC_COMPRESSED) ||
+            (bo->alloc_flags & ANV_BO_ALLOC_IMPORTED)))
+          continue;
+ 
+       /* If the AUX-TT mapping succeeds, there is nothing else to do. */
+-      if (device->info->has_aux_map && anv_image_map_aux_tt(device, image, p))
++      if (bo && device->info->has_aux_map && anv_image_map_aux_tt(device, image, p))
+          continue;
+ 
+       /* No special requirements on gfx9-11. */
+diff --git a/src/intel/vulkan/anv_pengvin_um.c b/src/intel/vulkan/anv_pengvin_um.c
+new file mode 100644
+--- /dev/null
++++ b/src/intel/vulkan/anv_pengvin_um.c
+@@ -0,0 +1,483 @@
++/* SPDX-License-Identifier: MIT */
++#include "anv_private.h"
++#include "anv_pengvin_um.h"
++
++#include "common/intel_bind_timeline.h"
++#include "common/intel_gem.h"
++#include "drm-uapi/xe_drm.h"
++#include "util/os_time.h"
++#include "vulkan/runtime/vk_unified_memory.h"
++
++#define UM_PAGE 4096ull
++#define UM_GFX_INTEL 0x8000u
++
++#define VK_MEMORY_ALIAS_SPACE_BIT_RADV 0x80000000u
++#define VK_MEMORY_ALIAS_IDENTITY_BIT_RADV 0x04000000u
++#define VK_UM_TAG_RADV 0x72616476756d0001ull
++
++typedef struct VkUmTagRADV {
++   uint64_t offset;
++   uint64_t size;
++   void *pAddress;
++   VkDeviceSize aliasSize;
++   uint32_t protection;
++   uint32_t unmap;
++   void **ppData;
++} VkUmTagRADV;
++
++struct anv_um_page {
++   struct anv_bo *bo;
++   uint64_t map_offset;
++   uint32_t bound;
++};
++
++struct anv_um_pool {
++   uint64_t grain;
++   uint32_t count;
++   struct anv_um_page pages[];
++};
++
++/* Title addresses that show one page of a pool. No two of them overlap. */
++struct anv_um_range {
++   struct rb_node node;
++   uint64_t start;
++   uint64_t end;
++   struct anv_um_page *page;
++   struct anv_um_range *next_free;
++};
++
++bool
++anv_um_identity_window(uint64_t start, uint64_t size)
++{
++   return start >= ANV_UM_SPACE_START && size && start + size > start &&
++          start + size <= ANV_UM_SPACE_END;
++}
++
++void
++anv_um_init(struct anv_device *device)
++{
++   simple_mtx_init(&device->um.mtx, mtx_plain);
++   rb_tree_init(&device->um.ranges);
++}
++
++void
++anv_um_finish(struct anv_device *device)
++{
++   rb_tree_foreach_safe(struct anv_um_range, range, &device->um.ranges, node) {
++      rb_tree_remove(&device->um.ranges, &range->node);
++      free(range);
++   }
++   simple_mtx_destroy(&device->um.mtx);
++}
++
++static int
++um_range_order(const struct rb_node *a, const struct rb_node *b)
++{
++   const struct anv_um_range *x = rb_node_data(struct anv_um_range, a, node);
++   const struct anv_um_range *y = rb_node_data(struct anv_um_range, b, node);
++   return x->start < y->start ? 1 : x->start > y->start ? -1 : 0;
++}
++
++/* The first range that ends after "start". */
++static struct anv_um_range *
++um_first_after(struct anv_device *device, uint64_t start)
++{
++   struct anv_um_range *found = NULL;
++   struct rb_node *at = device->um.ranges.root;
++   while (at) {
++      struct anv_um_range *range = rb_node_data(struct anv_um_range, at, node);
++      if (range->end > start) {
++         found = range;
++         at = at->left;
++      } else {
++         at = at->right;
++      }
++   }
++   return found;
++}
++
++static void
++um_add_range(struct anv_device *device, struct anv_um_range **spare,
++             uint64_t start, uint64_t end, struct anv_um_page *page)
++{
++   struct anv_um_range *range = *spare;
++   *spare = range->next_free;
++   range->start = start;
++   range->end = end;
++   range->page = page;
++   page->bound++;
++   rb_tree_insert(&device->um.ranges, &range->node, um_range_order);
++}
++
++/* [start, end) now shows "page", or nothing of a pool. Takes at most two of
++ * "spare": the rest behind a range that is cut in the middle, and the new one.
++ */
++static void
++um_record(struct anv_device *device, struct anv_um_range **spare,
++          uint64_t start, uint64_t end, struct anv_um_page *page)
++{
++   struct anv_um_range *range = um_first_after(device, start);
++   while (range && range->start < end) {
++      struct rb_node *next = rb_node_next(&range->node);
++      const uint64_t behind = range->end;
++      struct anv_um_page *old = range->page;
++
++      if (range->start < start) {
++         range->end = start;
++         if (behind > end)
++            um_add_range(device, spare, end, behind, old);
++      } else if (behind > end) {
++         /* Keeps its place: the next range starts at "behind" or later. */
++         range->start = end;
++      } else {
++         rb_tree_remove(&device->um.ranges, &range->node);
++         old->bound--;
++         range->next_free = *spare;
++         *spare = range;
++      }
++      range = next ? rb_node_data(struct anv_um_range, next, node) : NULL;
++   }
++   if (page)
++      um_add_range(device, spare, start, end, page);
++}
++
++static VkResult
++um_bind_once(struct anv_device *device, struct anv_vm_bind *binds, uint32_t count)
++{
++   struct anv_sparse_submission submit = {
++      .queue = NULL,
++      .binds = binds,
++      .binds_len = count,
++      .binds_capacity = count,
++   };
++   return device->kmd_backend->vm_bind(device, &submit, ANV_VM_BIND_FLAG_SIGNAL_BIND_TIMELINE);
++}
++
++#define UM_BIND_PATIENCE_NS (10ll * 1000 * 1000 * 1000)
++#define UM_BIND_REST_US 1000
++
++/* The kernel refuses a bind while it finds no memory for it. Nothing of a
++ * refused call stays behind, and jobs that end meanwhile let memory go.
++ */
++static VkResult
++um_bind(struct anv_device *device, struct anv_vm_bind *binds, uint32_t count, uint32_t *done)
++{
++   *done = 0;
++   VkResult result = um_bind_once(device, binds, count);
++   if (likely(result != VK_ERROR_OUT_OF_HOST_MEMORY))
++      return result;
++
++   /* A call with fewer operations needs less at once. */
++   const int64_t until = os_time_get_nano() + UM_BIND_PATIENCE_NS;
++   for (uint32_t i = 0; i < count; i++) {
++      result = um_bind_once(device, &binds[i], 1);
++      while (result == VK_ERROR_OUT_OF_HOST_MEMORY && os_time_get_nano() < until) {
++         os_time_sleep(UM_BIND_REST_US);
++         result = um_bind_once(device, &binds[i], 1);
++      }
++      if (result != VK_SUCCESS)
++         return result;
++      (*done)++;
++   }
++   return VK_SUCCESS;
++}
++
++/* Every later submission waits for the binds by itself, the CPU only here. */
++static VkResult
++um_wait_binds(struct anv_device *device)
++{
++   uint32_t handle = intel_bind_timeline_get_syncobj(&device->bind_timeline);
++   uint64_t point = intel_bind_timeline_get_last_point(&device->bind_timeline);
++   struct drm_syncobj_timeline_wait wait = {
++      .handles = (uintptr_t)&handle,
++      .points = (uintptr_t)&point,
++      .timeout_nsec = INT64_MAX,
++      .count_handles = 1,
++      .flags = DRM_SYNCOBJ_WAIT_FLAGS_WAIT_ALL,
++   };
++   if (intel_ioctl(device->fd, DRM_IOCTL_SYNCOBJ_TIMELINE_WAIT, &wait))
++      return anv_device_set_lost(device, errno, "waiting for a title memory bind failed: %m");
++   return VK_SUCCESS;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++anv_um_facts(VkDevice _device, VkUnifiedMemoryFactsPENGVIN *facts)
++{
++   ANV_FROM_HANDLE(anv_device, device, _device);
++
++   simple_mtx_lock(&device->um.mtx);
++   /* shaderModule stays 0: shaders come as SPIR-V. */
++   *facts = (VkUnifiedMemoryFactsPENGVIN) {
++      .abiVersion = VK_UNIFIED_MEMORY_ABI_VERSION_PENGVIN,
++      .gfxVersion = UM_GFX_INTEL,
++      .identityStart = device->um.space_start,
++      .identityEnd = device->um.space_end,
++      .drmFd = device->fd,
++   };
++   simple_mtx_unlock(&device->um.mtx);
++   return VK_SUCCESS;
++}
++
++static void
++um_release_pool(struct anv_device *device, struct anv_um_pool *pool)
++{
++   for (uint32_t i = 0; i < pool->count && pool->pages[i].bo; i++)
++      anv_device_release_bo(device, pool->pages[i].bo);
++   free(pool);
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++anv_um_make(VkDevice _device, uint64_t grain, uint64_t size, VkBool32 card, uint64_t *out)
++{
++   ANV_FROM_HANDLE(anv_device, device, _device);
++   if (!grain || (grain & (UM_PAGE - 1)) || !size)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   const uint64_t count = DIV_ROUND_UP(size, grain);
++   if (count > UINT32_MAX)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   struct anv_um_pool *pool = calloc(1, sizeof(*pool) + count * sizeof(pool->pages[0]));
++   if (!pool)
++      return VK_ERROR_OUT_OF_HOST_MEMORY;
++   pool->grain = grain;
++   pool->count = count;
++
++   const enum anv_bo_alloc_flags flags = ANV_BO_ALLOC_UM_PAGE |
++      (card ? ANV_BO_ALLOC_LOCAL_MEM_CPU_VISIBLE
++            : ANV_BO_ALLOC_NO_LOCAL_MEM | ANV_BO_ALLOC_HOST_COHERENT);
++   for (uint32_t i = 0; i < pool->count; i++) {
++      struct anv_um_page *page = &pool->pages[i];
++      const uint64_t bytes = align64(MIN2(grain, size - i * grain), UM_PAGE);
++      VkResult result = anv_device_alloc_bo(device, "title page", bytes, flags, 0, &page->bo);
++      if (result != VK_SUCCESS) {
++         page->bo = NULL;
++         um_release_pool(device, pool);
++         return VK_ERROR_OUT_OF_DEVICE_MEMORY;
++      }
++
++      struct drm_xe_gem_mmap_offset map = { .handle = page->bo->gem_handle };
++      if (intel_ioctl(device->fd, DRM_IOCTL_XE_GEM_MMAP_OFFSET, &map)) {
++         um_release_pool(device, pool);
++         return VK_ERROR_MEMORY_MAP_FAILED;
++      }
++      page->map_offset = map.offset;
++   }
++   *out = (uintptr_t)pool;
++   return VK_SUCCESS;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++anv_um_pages(VkDevice _device, uint64_t name, uint32_t first, uint32_t count,
++             VkUnifiedMemoryPagePENGVIN *out)
++{
++   ANV_FROM_HANDLE(anv_device, device, _device);
++   const struct anv_um_pool *pool = (const struct anv_um_pool *)(uintptr_t)name;
++   if (!pool || (uint64_t)first + count > pool->count)
++      return VK_ERROR_MEMORY_MAP_FAILED;
++
++   simple_mtx_lock(&device->um.mtx);
++   for (uint32_t i = 0; i < count; i++) {
++      const struct anv_um_page *page = &pool->pages[first + i];
++      out[i] = (VkUnifiedMemoryPagePENGVIN) {
++         .mapOffset = page->map_offset,
++         .size = page->bo->size,
++         .present = 1,
++         .bound = page->bound,
++      };
++   }
++   simple_mtx_unlock(&device->um.mtx);
++   return VK_SUCCESS;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++anv_um_free(VkDevice _device, uint64_t name, uint32_t *bound_page)
++{
++   ANV_FROM_HANDLE(anv_device, device, _device);
++   struct anv_um_pool *pool = (struct anv_um_pool *)(uintptr_t)name;
++   if (!pool)
++      return VK_SUCCESS;
++
++   simple_mtx_lock(&device->um.mtx);
++   for (uint32_t i = 0; i < pool->count; i++) {
++      if (pool->pages[i].bound) {
++         simple_mtx_unlock(&device->um.mtx);
++         if (bound_page)
++            *bound_page = i;
++         return VK_ERROR_MEMORY_MAP_FAILED;
++      }
++   }
++   simple_mtx_unlock(&device->um.mtx);
++   um_release_pool(device, pool);
++   return VK_SUCCESS;
++}
++
++static bool
++um_push(struct util_dynarray *binds, struct util_dynarray *pages, struct anv_bo *bo,
++        struct anv_um_page *page, uint64_t address, uint64_t offset, uint64_t size)
++{
++   struct anv_vm_bind *bind = util_dynarray_grow(binds, struct anv_vm_bind, 1);
++   struct anv_um_page **shown = util_dynarray_grow(pages, struct anv_um_page *, 1);
++   if (!bind || !shown)
++      return false;
++   *bind = (struct anv_vm_bind) {
++      .bo = bo,
++      .address = address,
++      .bo_offset = offset,
++      .size = size,
++      .op = ANV_VM_BIND,
++   };
++   *shown = page;
++   return true;
++}
++
++static VkResult
++um_push_entry(struct util_dynarray *binds, struct util_dynarray *pages,
++              const VkUnifiedMemoryBindPENGVIN *b)
++{
++   const uint32_t known = VK_UNIFIED_MEMORY_BIND_NO_SHADOW_BIT_PENGVIN |
++                          VK_UNIFIED_MEMORY_BIND_DEVICE_MEMORY_BIT_PENGVIN;
++   if ((b->flags & ~known) || b->_pad ||
++       ((b->address | b->size | b->offset) & (UM_PAGE - 1)) ||
++       !anv_um_identity_window(b->address, b->size))
++      return VK_ERROR_MEMORY_MAP_FAILED;
++
++   if (b->flags & VK_UNIFIED_MEMORY_BIND_DEVICE_MEMORY_BIT_PENGVIN) {
++      ANV_FROM_HANDLE(anv_device_memory, mem, (VkDeviceMemory)b->pool);
++      if (!mem || !mem->bo || mem->identity_base || b->offset > mem->bo->size ||
++          b->size > mem->bo->size - b->offset)
++         return VK_ERROR_MEMORY_MAP_FAILED;
++      return um_push(binds, pages, mem->bo, NULL, b->address, b->offset, b->size) ?
++             VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++
++   struct anv_um_pool *pool = (struct anv_um_pool *)(uintptr_t)b->pool;
++   if (!pool) {
++      return um_push(binds, pages, NULL, NULL, b->address, 0, b->size) ?
++             VK_SUCCESS : VK_ERROR_OUT_OF_HOST_MEMORY;
++   }
++
++   uint64_t address = b->address, offset = b->offset, left = b->size;
++   while (left) {
++      const uint64_t index = offset / pool->grain, in = offset % pool->grain;
++      if (index >= pool->count || in >= pool->pages[index].bo->size)
++         return VK_ERROR_MEMORY_MAP_FAILED;
++      struct anv_um_page *page = &pool->pages[index];
++      const uint64_t bytes = MIN2(left, page->bo->size - in);
++      if (!um_push(binds, pages, page->bo, page, address, in, bytes))
++         return VK_ERROR_OUT_OF_HOST_MEMORY;
++      address += bytes;
++      offset += bytes;
++      left -= bytes;
++   }
++   return VK_SUCCESS;
++}
++
++static VKAPI_ATTR VkResult VKAPI_CALL
++anv_um_bind(VkDevice _device, uint32_t count, const VkUnifiedMemoryBindPENGVIN *entries,
++            uint32_t effect, uint32_t *failed)
++{
++   ANV_FROM_HANDLE(anv_device, device, _device);
++   if (failed)
++      *failed = 0;
++   if (effect > VK_UNIFIED_MEMORY_EFFECT_NEXT_SUBMIT_PENGVIN)
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++   if (vk_device_is_lost(&device->vk))
++      return VK_ERROR_DEVICE_LOST;
++   if (!count)
++      return VK_SUCCESS;
++
++   struct util_dynarray binds, pages;
++   util_dynarray_init(&binds, NULL);
++   util_dynarray_init(&pages, NULL);
++   struct anv_um_range *spare = NULL;
++   VkResult result = VK_SUCCESS;
++
++   for (uint32_t i = 0; i < count && result == VK_SUCCESS; i++) {
++      result = um_push_entry(&binds, &pages, &entries[i]);
++      if (result != VK_SUCCESS && failed)
++         *failed = i;
++   }
++
++   /* The bookkeeping cannot fail once the card shows the change. */
++   const uint32_t ops = util_dynarray_num_elements(&binds, struct anv_vm_bind);
++   for (uint32_t i = 0; i < ops * 2 && result == VK_SUCCESS; i++) {
++      struct anv_um_range *range = malloc(sizeof(*range));
++      if (!range) {
++         result = VK_ERROR_OUT_OF_HOST_MEMORY;
++         break;
++      }
++      range->next_free = spare;
++      spare = range;
++   }
++
++   if (result == VK_SUCCESS) {
++      struct anv_vm_bind *bind = util_dynarray_begin(&binds);
++      struct anv_um_page **page = util_dynarray_begin(&pages);
++      simple_mtx_lock(&device->um.mtx);
++      uint32_t done;
++      result = um_bind(device, bind, ops, &done);
++      if (result == VK_SUCCESS) {
++         for (uint32_t i = 0; i < ops; i++)
++            um_record(device, &spare, bind[i].address, bind[i].address + bind[i].size, page[i]);
++      } else if (done) {
++         result = anv_device_set_lost(device, ENOMEM, "title memory is bound only in part");
++      }
++      simple_mtx_unlock(&device->um.mtx);
++      if (result == VK_SUCCESS && effect == VK_UNIFIED_MEMORY_EFFECT_NOW_PENGVIN)
++         result = um_wait_binds(device);
++   }
++
++   while (spare) {
++      struct anv_um_range *next = spare->next_free;
++      free(spare);
++      spare = next;
++   }
++   util_dynarray_fini(&binds);
++   util_dynarray_fini(&pages);
++   return result;
++}
++
++/* The one tag request known here: the title space, declared once. */
++VKAPI_ATTR VkResult VKAPI_CALL
++anv_SetDebugUtilsObjectTagEXT(VkDevice _device, const VkDebugUtilsObjectTagInfoEXT *info)
++{
++   ANV_FROM_HANDLE(anv_device, device, _device);
++   if (info->tagName != VK_UM_TAG_RADV || info->objectType != VK_OBJECT_TYPE_DEVICE_MEMORY ||
++       info->tagSize != sizeof(VkUmTagRADV))
++      return VK_SUCCESS;
++
++   const VkUmTagRADV *tag = info->pTag;
++   if (!anv_um_supported(device->info) || tag->unmap ||
++       tag->protection != (VK_MEMORY_ALIAS_SPACE_BIT_RADV | VK_MEMORY_ALIAS_IDENTITY_BIT_RADV))
++      return VK_ERROR_FEATURE_NOT_PRESENT;
++
++   const uint64_t start = (uintptr_t)tag->pAddress;
++   if (((start | tag->size) & (UM_PAGE - 1)) || !anv_um_identity_window(start, tag->size))
++      return VK_ERROR_MEMORY_MAP_FAILED;
++   simple_mtx_lock(&device->um.mtx);
++   device->um.space_start = start;
++   device->um.space_end = start + tag->size;
++   simple_mtx_unlock(&device->um.mtx);
++   if (tag->ppData)
++      *tag->ppData = tag->pAddress;
++   return VK_SUCCESS;
++}
++
++VKAPI_ATTR PFN_vkVoidFunction VKAPI_CALL
++anv_GetDeviceProcAddr(VkDevice _device, const char *name)
++{
++   ANV_FROM_HANDLE(anv_device, device, _device);
++   static const struct vk_unified_memory_ops ops = {
++      .facts = anv_um_facts,
++      .make = anv_um_make,
++      .pages = anv_um_pages,
++      .free = anv_um_free,
++      .bind = anv_um_bind,
++   };
++   if (name && anv_um_supported(device->info)) {
++      PFN_vkVoidFunction fn = vk_unified_memory_proc(&ops, name);
++      if (fn)
++         return fn;
++   }
++   return vk_device_get_proc_addr(&device->vk, name);
++}
+diff --git a/src/intel/vulkan/anv_pengvin_um.h b/src/intel/vulkan/anv_pengvin_um.h
+new file mode 100644
+--- /dev/null
++++ b/src/intel/vulkan/anv_pengvin_um.h
+@@ -0,0 +1,39 @@
++/* SPDX-License-Identifier: MIT */
++#ifndef ANV_PENGVIN_UM_H
++#define ANV_PENGVIN_UM_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#include "dev/intel_device_info.h"
++#include "util/rb_tree.h"
++#include "util/simple_mtx.h"
++
++struct anv_device;
++
++/* The title's own addresses. The driver's heaps start behind them. */
++#define ANV_UM_SPACE_START (4ull << 20)
++#define ANV_UM_SPACE_END (1ull << 37)
++#define ANV_UM_IDENTITY_HEAP_SIZE (1ull << 47)
++
++struct anv_um {
++   simple_mtx_t mtx;
++   uint64_t space_start;
++   uint64_t space_end;
++   /* What the card shows at title addresses, by address (anv_um_range). */
++   struct rb_tree ranges;
++};
++
++/* Title memory needs memory on the card and the binds of the xe kernel driver. */
++static inline bool
++anv_um_supported(const struct intel_device_info *info)
++{
++   return info->platform == INTEL_PLATFORM_BMG && info->has_local_mem &&
++          info->kmd_type == INTEL_KMD_TYPE_XE;
++}
++
++void anv_um_init(struct anv_device *device);
++void anv_um_finish(struct anv_device *device);
++bool anv_um_identity_window(uint64_t start, uint64_t size);
++
++#endif
+diff --git a/src/intel/vulkan/anv_physical_device.c b/src/intel/vulkan/anv_physical_device.c
+--- a/src/intel/vulkan/anv_physical_device.c
++++ b/src/intel/vulkan/anv_physical_device.c
+@@ -3530,6 +3530,17 @@ void anv_GetPhysicalDeviceMemoryProperties(
+          .flags   = physical_device->memory.heaps[i].flags,
+       };
+    }
++
++   /* The type of memory that stands for title addresses. */
++   if (anv_um_supported(&physical_device->info)) {
++      const uint32_t heap = pMemoryProperties->memoryHeapCount++;
++      pMemoryProperties->memoryHeaps[heap] = (VkMemoryHeap) {
++         .size = ANV_UM_IDENTITY_HEAP_SIZE,
++      };
++      pMemoryProperties->memoryTypes[pMemoryProperties->memoryTypeCount++] = (VkMemoryType) {
++         .heapIndex = heap,
++      };
++   }
+ }
+ 
+ static void
+diff --git a/src/intel/vulkan/anv_private.h b/src/intel/vulkan/anv_private.h
+--- a/src/intel/vulkan/anv_private.h
++++ b/src/intel/vulkan/anv_private.h
+@@ -146,6 +146,7 @@ struct intel_perf_query_result;
+ #include "anv_kmd_backend.h"
+ #include "anv_rmv.h"
+ #include "anv_types.h"
++#include "anv_pengvin_um.h"
+ #include "isl/isl.h"
+ 
+ #include "dev/intel_debug.h"
+@@ -391,6 +392,11 @@ enum anv_bo_alloc_flags {
+     * beyond the limit of the mapped null pages (causing a page fault).
+     */
+    ANV_BO_ALLOC_NULL_INITIALIZED_HEAP =   (1 << 23),
++
++   /** A page of title memory: the application maps it by its GEM handle, so
++    * it is a buffer of its own and never a piece of a slab.
++    */
++   ANV_BO_ALLOC_UM_PAGE =                 (1 << 24),
+ };
+ 
+ /** Specifies that the BO should be cached and coherent. */
+@@ -2641,6 +2647,8 @@ struct anv_device_fault_state {
+ struct anv_device {
+     struct vk_device                            vk;
+ 
++    struct anv_um                               um;
++
+     struct anv_physical_device *                physical;
+     const struct intel_device_info *            info;
+     const struct anv_kmd_backend *              kmd_backend;
+@@ -3568,6 +3576,9 @@ struct anv_device_memory {
+    struct anv_bo *                              bo;
+    const struct anv_memory_type *               type;
+ 
++   /* Not 0: stands for title addresses from here on, bo is a placeholder. */
++   uint64_t                                     identity_base;
++
+    void *                                       map;
+    size_t                                       map_size;
+ 
+diff --git a/src/intel/vulkan/anv_slab_bo.c b/src/intel/vulkan/anv_slab_bo.c
+--- a/src/intel/vulkan/anv_slab_bo.c
++++ b/src/intel/vulkan/anv_slab_bo.c
+@@ -41,6 +41,7 @@ anv_bo_alloc_flags_to_slab_heap(struct anv_device *device,
+                                            ANV_BO_ALLOC_PROTECTED |
+                                            ANV_BO_ALLOC_DYNAMIC_VISIBLE_POOL |
+                                            ANV_BO_ALLOC_IMPORTED |
++                                           ANV_BO_ALLOC_UM_PAGE |
+                                            ANV_BO_ALLOC_SLAB_PARENT;
+ 
+    if (device->info->kmd_type == INTEL_KMD_TYPE_I915) {
+diff --git a/src/intel/vulkan/anv_va.c b/src/intel/vulkan/anv_va.c
+--- a/src/intel/vulkan/anv_va.c
++++ b/src/intel/vulkan/anv_va.c
+@@ -102,6 +102,10 @@ anv_physical_device_init_va_ranges(struct anv_physical_device *device)
+ 
+    address = va_add(&device->va.first_2mb, address, 2 * _1Mb);
+ 
++   const bool title_space = anv_um_supported(&device->info);
++   if (title_space)
++      address = ANV_UM_SPACE_END;
++
+    if (device->uses_efficient_64bit) {
+       /* Xe3p+ */
+       address = align64(address, _4Gb);
+@@ -117,7 +121,7 @@ anv_physical_device_init_va_ranges(struct anv_physical_device *device)
+    } else if (!device->indirect_descriptors) {
+       /* Gfx12.5+ */
+       address = va_add(&device->va.general_state_pool, address,
+-                       2 * _1Gb - address);
++                       title_space ? 2 * _1Gb : 2 * _1Gb - address);
+       address = va_add(&device->va.low_heap, address, _1Gb);
+ 
+       /* The binding table pool has to be located directly in front of the
+diff --git a/src/intel/vulkan/genX_cmd_buffer.c b/src/intel/vulkan/genX_cmd_buffer.c
+--- a/src/intel/vulkan/genX_cmd_buffer.c
++++ b/src/intel/vulkan/genX_cmd_buffer.c
+@@ -8068,6 +8068,18 @@ void genX(CmdWriteMarkerToMemoryAMD)(
+        (ANV_PIPE_DATA_CACHE_FLUSH_BIT | ANV_PIPE_TILE_CACHE_FLUSH_BIT)) |
+       ANV_PIPE_END_OF_PIPE_SYNC_BIT;
+ 
++   /* The title takes the marker as "everything before this is done": it reads
++    * the results and reuses their memory once the CPU sees the value, with no
++    * barrier before the marker. Shader writes left in the L1 data cache would
++    * land later, on top of what the title has put there since. A top of pipe
++    * marker promises nothing.
++    */
++   const bool title_marker =
++      anv_um_supported(cmd_buffer->device->info) &&
++      (pInfo->stage & ~VK_PIPELINE_STAGE_2_TOP_OF_PIPE_BIT);
++   if (title_marker)
++      bits |= ANV_PIPE_L1_L2_BARRIER_FLUSH_BITS;
++
+    trace_intel_begin_write_buffer_marker(&cmd_buffer->trace);
+ 
+    anv_add_pending_pipe_bits(cmd_buffer, pInfo->stage,
+@@ -8075,6 +8087,16 @@ void genX(CmdWriteMarkerToMemoryAMD)(
+                              bits, "write buffer marker");
+    genX(cmd_buffer_apply_pipe_flushes)(cmd_buffer);
+ 
++#if GFX_VER >= 20
++   /* The flush above does nothing on the copy engine: wait for its copies. */
++   if (title_marker && anv_cmd_buffer_is_blitter_queue(cmd_buffer)) {
++      anv_batch_emit(&cmd_buffer->batch, GENX(MI_FLUSH_DW), fd) {
++         fd.PostSyncOperation = WriteImmediateData;
++         fd.Address = cmd_buffer->device->workaround_address;
++      }
++   }
++#endif
++
+    struct mi_builder b;
+    mi_builder_init(&b, cmd_buffer->device->info, &cmd_buffer->batch);
+ 
+diff --git a/src/intel/vulkan/meson.build b/src/intel/vulkan/meson.build
+--- a/src/intel/vulkan/meson.build
++++ b/src/intel/vulkan/meson.build
+@@ -198,6 +198,7 @@ libanv_files = files(
+   'anv_debug.c',
+   'anv_descriptor_set.c',
+   'anv_device.c',
++  'anv_pengvin_um.c',
+   'anv_dgc_layout.c',
+   'anv_dgc_set.c',
+   'anv_embedded_sampler.c',
+diff --git a/src/intel/vulkan/xe/anv_kmd_backend.c b/src/intel/vulkan/xe/anv_kmd_backend.c
+--- a/src/intel/vulkan/xe/anv_kmd_backend.c
++++ b/src/intel/vulkan/xe/anv_kmd_backend.c
+@@ -322,6 +322,17 @@ xe_vm_bind_op(struct anv_device *device,
+    }
+    int ret = intel_ioctl(device->fd, DRM_IOCTL_XE_VM_BIND, &args);
+    int errno_ = errno;
++   if (ret && signal_bind_timeline) {
++      /* The kernel never signals the point of a failed bind, and every later
++       * exec waits for it.
++       */
++      struct drm_syncobj_timeline_array signal = {
++         .handles = (uintptr_t)&xe_syncs[num_syncs - 1].handle,
++         .points = (uintptr_t)&xe_syncs[num_syncs - 1].timeline_value,
++         .count_handles = 1,
++      };
++      intel_ioctl(device->fd, DRM_IOCTL_SYNCOBJ_TIMELINE_SIGNAL, &signal);
++   }
+    if (signal_bind_timeline)
+       intel_bind_timeline_bind_end(&device->bind_timeline);
+ 
 diff --git a/src/loader/loader_wayland_helper.c b/src/loader/loader_wayland_helper.c
 --- a/src/loader/loader_wayland_helper.c
 +++ b/src/loader/loader_wayland_helper.c
@@ -49433,9 +50868,37 @@ index 9ff9fe8..b3aba88 100644
        /* Return the newly inserted object */
        return (uint64_t)(uintptr_t)obj;
 diff --git a/src/vulkan/runtime/vk_meta_copy_fill_update.c b/src/vulkan/runtime/vk_meta_copy_fill_update.c
+index 1614afa..0692c00 100644
 --- a/src/vulkan/runtime/vk_meta_copy_fill_update.c
 +++ b/src/vulkan/runtime/vk_meta_copy_fill_update.c
-@@ -502,7 +502,8 @@ copy_create_src_image_view(struct vk_command_buffer *cmd,
+@@ -157,6 +157,26 @@ struct vk_meta_copy_image_cs_info {
+    } copy_id_range;
+ };
+ 
++/* The views of a copy cover all layers, unless it's of a single layer of a
++ * compressed image: some hardware finds only the first layer of a view that
++ * shows a level of one as uncompressed.
++ */
++static bool
++copies_one_compressed_layer(const struct vk_image *img,
++                            const VkImageSubresourceLayers *subres)
++{
++   return vk_format_is_compressed(img->format) &&
++          img->image_type != VK_IMAGE_TYPE_3D &&
++          vk_image_subresource_layer_count(img, subres) == 1;
++}
++
++static uint32_t
++base_layer_in_view(const struct vk_image *img,
++                   const VkImageSubresourceLayers *subres)
++{
++   return copies_one_compressed_layer(img, subres) ? 0 : subres->baseArrayLayer;
++}
++
+ static VkOffset3D
+ base_layer_as_offset(VkImageViewType view_type, VkOffset3D offset,
+                      uint32_t base_layer)
+@@ -502,9 +522,12 @@ copy_create_src_image_view(struct vk_command_buffer *cmd,
      * set of aspects for the full image.
      */
     VkImageAspectFlags view_aspects =
@@ -49444,8 +50907,19 @@ diff --git a/src/vulkan/runtime/vk_meta_copy_fill_update.c b/src/vulkan/runtime/
 +      !vk_format_is_depth_or_stencil(format) ?
        vk_format_aspects(format) : aspect;
  
++   const bool one_layer = copies_one_compressed_layer(img, subres);
++
     VkImageViewCreateInfo info = {
-@@ -521,7 +522,8 @@ copy_create_src_image_view(struct vk_command_buffer *cmd,
+       .sType = VK_STRUCTURE_TYPE_IMAGE_VIEW_CREATE_INFO,
+       .pNext = &usage,
+@@ -516,12 +539,13 @@ copy_create_src_image_view(struct vk_command_buffer *cmd,
+          .aspectMask = view_aspects,
+          .baseMipLevel = subres->mipLevel,
+          .levelCount = 1,
+-         .baseArrayLayer = 0,
+-         .layerCount = img->array_layers,
++         .baseArrayLayer = one_layer ? subres->baseArrayLayer : 0,
++         .layerCount = one_layer ? 1 : img->array_layers,
        },
     };
  
@@ -49455,7 +50929,17 @@ diff --git a/src/vulkan/runtime/vk_meta_copy_fill_update.c b/src/vulkan/runtime/
        nir_component_mask_t comp_mask = aspect == VK_IMAGE_ASPECT_STENCIL_BIT
                                            ? view_info->stencil.component_mask
                                            : view_info->depth.component_mask;
-@@ -702,7 +704,13 @@ convert_texel(nir_builder *b, VkFormat src_fmt, VkFormat dst_fmt,
+@@ -571,6 +595,9 @@ copy_create_dst_image_view(struct vk_command_buffer *cmd,
+          MAX2(extent->depth, vk_image_subresource_layer_count(img, subres));
+       base_layer = img->image_type == VK_IMAGE_TYPE_3D ? offset->z
+                                                        : subres->baseArrayLayer;
++   } else if (copies_one_compressed_layer(img, subres)) {
++      layer_count = 1;
++      base_layer = subres->baseArrayLayer;
+    } else {
+       /* Always create a view covering the whole image in case of compute. */
+       layer_count = img->image_type == VK_IMAGE_TYPE_3D ? 1 : img->array_layers;
+@@ -702,7 +729,13 @@ convert_texel(nir_builder *b, VkFormat src_fmt, VkFormat dst_fmt,
     if ((src_pfmt == PIPE_FORMAT_R32_FLOAT &&
          dst_pfmt == PIPE_FORMAT_Z32_FLOAT) ||
         (src_pfmt == PIPE_FORMAT_R16_UNORM &&
@@ -49470,7 +50954,7 @@ diff --git a/src/vulkan/runtime/vk_meta_copy_fill_update.c b/src/vulkan/runtime/
        return texel;
  
     /*
-@@ -767,6 +775,13 @@ place_ds_texel(nir_builder *b, VkFormat fmt, nir_component_mask_t comp_mask,
+@@ -767,6 +800,13 @@ place_ds_texel(nir_builder *b, VkFormat fmt, nir_component_mask_t comp_mask,
     return nir_vec(b, comps, num_comps);
  }
  
@@ -49484,7 +50968,7 @@ diff --git a/src/vulkan/runtime/vk_meta_copy_fill_update.c b/src/vulkan/runtime/
  static nir_deref_instr *
  tex_deref(nir_builder *b, const struct vk_meta_copy_image_view *view,
            VkImageAspectFlags aspect, VkSampleCountFlagBits samples,
-@@ -778,6 +793,8 @@ tex_deref(nir_builder *b, const struct vk_meta_copy_image_view *view,
+@@ -778,6 +818,8 @@ tex_deref(nir_builder *b, const struct vk_meta_copy_image_view *view,
        samples != VK_SAMPLE_COUNT_1_BIT
           ? GLSL_SAMPLER_DIM_MS
           : vk_image_view_type_to_sampler_dim(view->type);
@@ -49493,7 +50977,16 @@ diff --git a/src/vulkan/runtime/vk_meta_copy_fill_update.c b/src/vulkan/runtime/
     enum pipe_format pfmt = vk_format_to_pipe_format(fmt);
     enum glsl_base_type base_type =
        util_format_is_pure_sint(pfmt)   ? GLSL_TYPE_INT
-@@ -1942,6 +1959,8 @@ build_copy_image_cs(const struct vk_meta_device *meta, const void *key_data)
+@@ -1339,7 +1381,7 @@ copy_buffer_image_prepare_compute_push_const(
+    VkImageViewType img_view_type = key->img.view.type;
+    VkOffset3D img_offs =
+       base_layer_as_offset(img_view_type, region->imageOffset,
+-                           region->imageSubresource.baseArrayLayer);
++                           base_layer_in_view(img, &region->imageSubresource));
+    uint32_t layer_count =
+       vk_image_subresource_layer_count(img, &region->imageSubresource);
+    VkExtent3D img_extent =
+@@ -1942,6 +1984,8 @@ build_copy_image_cs(const struct vk_meta_device *meta, const void *key_data)
           key->dst.aspects == key->src.aspects ? src_aspect : key->dst.aspects;
        VkFormat src_fmt =
           copy_img_view_format_for_aspect(&key->src.view, src_aspect);
@@ -49502,7 +50995,33 @@ diff --git a/src/vulkan/runtime/vk_meta_copy_fill_update.c b/src/vulkan/runtime/
        VkFormat dst_fmt =
           copy_img_view_format_for_aspect(&key->dst.view, dst_aspect);
        nir_deref_instr *tex =
-@@ -2503,7 +2522,7 @@ build_copy_buffer_shader(const struct vk_meta_device *meta,
+@@ -2103,14 +2147,14 @@ copy_image_prepare_compute_push_const(
+    const struct vk_device_dispatch_table *disp = &dev->dispatch_table;
+    VkOffset3D src_offs =
+       base_layer_as_offset(key->src.view.type, region->srcOffset,
+-                           region->srcSubresource.baseArrayLayer);
++                           base_layer_in_view(src, &region->srcSubresource));
+    uint32_t layer_count =
+       vk_image_subresource_layer_count(src, &region->srcSubresource);
+    VkExtent3D src_extent =
+       layer_count_as_extent(key->src.view.type, region->extent, layer_count);
+    VkOffset3D dst_offs =
+       base_layer_as_offset(key->dst.view.type, region->dstOffset,
+-                           region->dstSubresource.baseArrayLayer);
++                           base_layer_in_view(dst, &region->dstSubresource));
+ 
+    struct vk_meta_copy_image_cs_info info = {0};
+ 
+@@ -2159,7 +2203,7 @@ copy_image_prepare_gfx_push_const(struct vk_command_buffer *cmd,
+    const struct vk_device_dispatch_table *disp = &dev->dispatch_table;
+    VkOffset3D src_img_offs =
+       base_layer_as_offset(key->src.view.type, region->srcOffset,
+-                           region->srcSubresource.baseArrayLayer);
++                           base_layer_in_view(src_img, &region->srcSubresource));
+ 
+    struct vk_meta_copy_image_fs_info info = {
+       .dst_to_src_offs = {
+@@ -2503,7 +2547,7 @@ build_copy_buffer_shader(const struct vk_meta_device *meta,
     nir_def *dst_addr = nir_load_push_constant(b, 1, 64, nir_imm_int(b, 8));
     nir_def *data = nir_load_global(b, chunk_comp_count, chunk_bit_size,
                                           nir_iadd(b, src_addr, offset),
@@ -69083,7 +70602,7 @@ diff --git a/src/nouveau/vulkan/nvk_buffer.c b/src/nouveau/vulkan/nvk_buffer.c
        result = nvkmd_va_bind_mem(buffer->va, &buffer->vk.base,
                                   0 /* va_offset */,
 diff --git a/src/nouveau/vulkan/nvk_cmd_meta.c b/src/nouveau/vulkan/nvk_cmd_meta.c
-index 42d444c..b8accda 100644
+index 42d444c..8716939 100644
 --- a/src/nouveau/vulkan/nvk_cmd_meta.c
 +++ b/src/nouveau/vulkan/nvk_cmd_meta.c
 @@ -6,8 +6,15 @@
@@ -69535,7 +71054,82 @@ index 42d444c..b8accda 100644
        return false;
     if (vk_format_get_ycbcr_info(img->vk.format))
        return false;
-@@ -430,8 +752,10 @@ nvk_CmdCopyImageToMemoryKHR(VkCommandBuffer commandBuffer,
+@@ -404,6 +726,47 @@ nvk_meta_copy_get_image_properties(struct nvk_image *img,
+    return props;
+ }
+ 
++/* A view of one level of a compressed image as an uncompressed one knows no
++ * other levels, and the hardware works out the distance between layers from
++ * the levels it's told of.  Only the first layer of such a view is where it
++ * should be.
++ */
++static bool
++nvk_meta_copies_by_layer(const struct nvk_image *img)
++{
++   return vk_format_is_compressed(img->vk.format) &&
++          img->vk.image_type != VK_IMAGE_TYPE_3D &&
++          img->vk.mip_levels > 1;
++}
++
++static void
++nvk_meta_pick_layer(const struct nvk_image *img,
++                    VkImageSubresourceLayers *subres,
++                    VkOffset3D *offset, uint32_t layer)
++{
++   if (img->vk.image_type == VK_IMAGE_TYPE_3D)
++      offset->z += layer;
++   else
++      subres->baseArrayLayer += layer;
++   subres->layerCount = 1;
++}
++
++static uint32_t
++nvk_meta_memory_copy_layer(const struct nvk_image *img,
++                           const VkDeviceMemoryImageCopyKHR *region,
++                           uint32_t layer, VkDeviceMemoryImageCopyKHR *out)
++{
++   const struct vk_image_buffer_layout layout =
++      vk_image_memory_copy_layout(&img->vk, region);
++   const uint64_t offset = (uint64_t)layer * layout.image_stride_B;
++
++   *out = *region;
++   out->addressRange.address += offset;
++   out->addressRange.size -= MIN2(out->addressRange.size, offset);
++   nvk_meta_pick_layer(img, &out->imageSubresource, &out->imageOffset, layer);
++   return vk_image_subresource_layer_count(&img->vk, &region->imageSubresource);
++}
++
+ static void
+ nvk_cmd_copy_image_to_memory_meta(struct nvk_cmd_buffer *cmd,
+                                   const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
+@@ -416,8 +779,24 @@ nvk_cmd_copy_image_to_memory_meta(struct nvk_cmd_buffer *cmd,
+ 
+    struct nvk_meta_save_compute save;
+    nvk_meta_begin_compute(cmd, &save);
+-   vk_meta_copy_image_to_memory(&cmd->vk, &dev->meta, pCopyMemoryInfo,
+-                                &src_img_props);
++   if (nvk_meta_copies_by_layer(src)) {
++      for (uint32_t r = 0; r < pCopyMemoryInfo->regionCount; r++) {
++         VkDeviceMemoryImageCopyKHR region;
++         VkCopyDeviceMemoryImageInfoKHR one = *pCopyMemoryInfo;
++         one.regionCount = 1;
++         one.pRegions = &region;
++         uint32_t layers = 1;
++         for (uint32_t l = 0; l < layers; l++) {
++            layers = nvk_meta_memory_copy_layer(src, &pCopyMemoryInfo->pRegions[r],
++                                                l, &region);
++            vk_meta_copy_image_to_memory(&cmd->vk, &dev->meta, &one,
++                                         &src_img_props);
++         }
++      }
++   } else {
++      vk_meta_copy_image_to_memory(&cmd->vk, &dev->meta, pCopyMemoryInfo,
++                                   &src_img_props);
++   }
+    nvk_meta_end_compute(cmd, &save);
+ }
+ 
+@@ -430,8 +809,10 @@ nvk_CmdCopyImageToMemoryKHR(VkCommandBuffer commandBuffer,
  
     VkQueueFlags queue_flags = nvk_cmd_buffer_queue_flags(cmd);
     if ((queue_flags & VK_QUEUE_COMPUTE_BIT) &&
@@ -69547,7 +71141,34 @@ index 42d444c..b8accda 100644
     } else {
        nvk_cmd_copy_image_to_memory_ce(cmd, pCopyMemoryInfo);
     }
-@@ -460,17 +784,21 @@ nvk_CmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer,
+@@ -450,8 +831,24 @@ nvk_cmd_copy_memory_to_image_meta(struct nvk_cmd_buffer *cmd,
+ 
+    union nvk_meta_save_generic save;
+    nvk_meta_begin_generic(cmd, &save, engine);
+-   vk_meta_copy_memory_to_image(&cmd->vk, &dev->meta, pCopyMemoryInfo,
+-                                &dst_img_props, engine);
++   if (nvk_meta_copies_by_layer(dst)) {
++      for (uint32_t r = 0; r < pCopyMemoryInfo->regionCount; r++) {
++         VkDeviceMemoryImageCopyKHR region;
++         VkCopyDeviceMemoryImageInfoKHR one = *pCopyMemoryInfo;
++         one.regionCount = 1;
++         one.pRegions = &region;
++         uint32_t layers = 1;
++         for (uint32_t l = 0; l < layers; l++) {
++            layers = nvk_meta_memory_copy_layer(dst, &pCopyMemoryInfo->pRegions[r],
++                                                l, &region);
++            vk_meta_copy_memory_to_image(&cmd->vk, &dev->meta, &one,
++                                         &dst_img_props, engine);
++         }
++      }
++   } else {
++      vk_meta_copy_memory_to_image(&cmd->vk, &dev->meta, pCopyMemoryInfo,
++                                   &dst_img_props, engine);
++   }
+    nvk_meta_end_generic(cmd, &save, engine);
+ }
+ 
+@@ -460,17 +857,21 @@ nvk_CmdCopyMemoryToImageKHR(VkCommandBuffer commandBuffer,
                              const VkCopyDeviceMemoryImageInfoKHR *pCopyMemoryInfo)
  {
     VK_FROM_HANDLE(nvk_cmd_buffer, cmd, commandBuffer);
@@ -69570,7 +71191,34 @@ index 42d444c..b8accda 100644
     } else {
        nvk_cmd_copy_memory_to_image_ce(cmd, pCopyMemoryInfo);
     }
-@@ -509,27 +837,116 @@ nvk_cmd_copy_image_meta(struct nvk_cmd_buffer *cmd,
+@@ -504,32 +905,141 @@ nvk_cmd_copy_image_meta(struct nvk_cmd_buffer *cmd,
+ 
+    union nvk_meta_save_generic save;
+    nvk_meta_begin_generic(cmd, &save, engine);
+-   vk_meta_copy_image(&cmd->vk, &dev->meta, pCopyImageInfo,
+-                      &src_img_props, &dst_img_props, engine);
++   if (nvk_meta_copies_by_layer(src) || nvk_meta_copies_by_layer(dst)) {
++      for (uint32_t r = 0; r < pCopyImageInfo->regionCount; r++) {
++         const VkImageCopy2 *all = &pCopyImageInfo->pRegions[r];
++         const uint32_t layers =
++            MAX2(all->extent.depth,
++                 vk_image_subresource_layer_count(&src->vk, &all->srcSubresource));
++         for (uint32_t l = 0; l < layers; l++) {
++            VkImageCopy2 region = *all;
++            region.extent.depth = 1;
++            nvk_meta_pick_layer(src, &region.srcSubresource, &region.srcOffset, l);
++            nvk_meta_pick_layer(dst, &region.dstSubresource, &region.dstOffset, l);
++            VkCopyImageInfo2 one = *pCopyImageInfo;
++            one.regionCount = 1;
++            one.pRegions = &region;
++            vk_meta_copy_image(&cmd->vk, &dev->meta, &one,
++                               &src_img_props, &dst_img_props, engine);
++         }
++      }
++   } else {
++      vk_meta_copy_image(&cmd->vk, &dev->meta, pCopyImageInfo,
++                         &src_img_props, &dst_img_props, engine);
++   }
     nvk_meta_end_generic(cmd, &save, engine);
  }
  
@@ -69690,7 +71338,7 @@ index 42d444c..b8accda 100644
     } else {
        nvk_cmd_copy_image_ce(cmd, pCopyImageInfo);
     }
-@@ -590,3 +1007,61 @@ nvk_CmdFillMemoryKHR(VkCommandBuffer commandBuffer,
+@@ -590,3 +1100,61 @@ nvk_CmdFillMemoryKHR(VkCommandBuffer commandBuffer,
        nvk_cmd_fill_memory_ce(cmd, pDstRange->address, pDstRange->size, data);
     }
  }
@@ -89200,7 +90848,7 @@ index 0000000..0057f6d
 +#define NVKMD_RM_HEAP_START            ((uint64_t)1 << 21)
 +#define NVKMD_RM_INTERNAL_START        ((uint64_t)1 << 32)
 +#define NVKMD_RM_INTERNAL_END          (NVKMD_RM_INTERNAL_START + (512ull << 20))
-+#define NVKMD_RM_HEAP_END              ((uint64_t)1 << 38)
++#define NVKMD_RM_HEAP_END              ((uint64_t)384 << 30)
 +/* Where a title's addresses and what NVK keeps right behind them end
 + * (nvk_device.h).
 + */
@@ -89558,10 +91206,10 @@ index 0000000..0057f6d
 +#endif /* NVKMD_RM_H */
 diff --git a/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_ctx.c b/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_ctx.c
 new file mode 100644
-index 0000000..9aba2c8
+index 0000000..68bd02a
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_ctx.c
-@@ -0,0 +1,1270 @@
+@@ -0,0 +1,1279 @@
 +/*
 + * Copyright © 2026 Conduit contributors
 + * SPDX-License-Identifier: MIT
@@ -89774,11 +91422,12 @@ index 0000000..9aba2c8
 +static VkResult kick(struct nvkmd_rm_exec_ctx *ctx,
 +                     struct vk_object_base *log_obj);
 +
-+/* Room for one entry plus the tracking release a kick appends */
++/* Room for this many entries plus the tracking release a kick appends */
 +static VkResult
-+wait_ring_space(struct nvkmd_rm_exec_ctx *ctx, struct vk_object_base *log_obj)
++wait_ring_space(struct nvkmd_rm_exec_ctx *ctx, struct vk_object_base *log_obj,
++                uint32_t entry_count)
 +{
-+   if (ring_free(ctx) >= 2)
++   if (ring_free(ctx) > entry_count)
 +      return VK_SUCCESS;
 +
 +   /* The ring is full of entries that may not have been kicked yet */
@@ -89789,7 +91438,7 @@ index 0000000..9aba2c8
 +   }
 +
 +   const uint64_t deadline = os_time_get_nano() + NVKMD_RM_RING_TIMEOUT_NS;
-+   while (ring_free(ctx) < 2) {
++   while (ring_free(ctx) <= entry_count) {
 +      VkResult result = check_channel_error(ctx, log_obj);
 +      if (result != VK_SUCCESS)
 +         return result;
@@ -89861,7 +91510,7 @@ index 0000000..9aba2c8
 +                  struct vk_object_base *log_obj,
 +                  uint64_t addr, uint32_t size_B, bool no_prefetch)
 +{
-+   VkResult result = wait_ring_space(ctx, log_obj);
++   VkResult result = wait_ring_space(ctx, log_obj, 1);
 +   if (result != VK_SUCCESS)
 +      return result;
 +
@@ -89877,7 +91526,7 @@ index 0000000..9aba2c8
 +{
 +   uint32_t i = 0;
 +   while (i < op_count) {
-+      VkResult result = wait_ring_space(ctx, log_obj);
++      VkResult result = wait_ring_space(ctx, log_obj, 1);
 +      if (result != VK_SUCCESS)
 +         return result;
 +
@@ -90089,7 +91738,7 @@ index 0000000..9aba2c8
 +emit_l2_sysmem_invalidate(struct nvkmd_rm_exec_ctx *ctx,
 +                          struct vk_object_base *log_obj)
 +{
-+   VkResult result = wait_ring_space(ctx, log_obj);
++   VkResult result = wait_ring_space(ctx, log_obj, 1);
 +   if (result != VK_SUCCESS)
 +      return result;
 +
@@ -90126,14 +91775,22 @@ index 0000000..9aba2c8
 +   if (result != VK_SUCCESS)
 +      return result;
 +
-+   /* All entries of a submit are written before GP_PUT moves, so an
-+    * "incomplete" push is simply followed by the next entry.
-+    */
 +   for (uint32_t i = 0; i < exec_count; i++) {
-+      result = push_gpfifo_entry(ctx, log_obj, execs[i].addr,
-+                                 execs[i].size_B, execs[i].no_prefetch);
++      /* A full ring is kicked, which adds a release.  In the middle of a
++       * split method the GPU would take that for the method's data, so the
++       * parts still to come have to fit too.
++       */
++      uint32_t part_count = 1;
++      while (i + part_count < exec_count &&
++             execs[i + part_count - 1].incomplete)
++         part_count++;
++
++      result = wait_ring_space(ctx, log_obj, part_count);
 +      if (result != VK_SUCCESS)
 +         return result;
++
++      write_gpfifo_entry(ctx, execs[i].addr, execs[i].size_B,
++                         execs[i].no_prefetch);
 +   }
 +
 +   return VK_SUCCESS;
@@ -91337,7 +92994,7 @@ new file mode 100644
 index 0000000..60a9f40
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_mem.c
-@@ -0,0 +1,965 @@
+@@ -0,0 +1,972 @@
 +/*
 + * Copyright © 2026 Conduit contributors
 + * SPDX-License-Identifier: MIT
@@ -91539,6 +93196,11 @@ index 0000000..60a9f40
 +                        NVRM_DEF(OS32, _ATTR, _COMPR, _ANY);
 +      } else {
 +         params.attr |= NVRM_DEF(OS32, _ATTR, _COMPR, _NONE);
++         /* Scattered VRAM rejects forced alignment larger than the 64 KiB
++          * page size (NV_ERR_INVALID_ARGUMENT), and map_one never maps VRAM
++          * with larger pages.
++          */
++         params.alignment = NVKMD_RM_BIG_PAGE_SIZE;
 +      }
 +      params.attr2 = NVRM_DEF(OS32, _ATTR2, _ZBC, _PREFER_NO_ZBC) |
 +                     NVRM_DEF(OS32, _ATTR2, _GPU_CACHEABLE, _YES);
@@ -91553,13 +93215,15 @@ index 0000000..60a9f40
 +      params.attr2 = NVRM_DEF(OS32, _ATTR2, _GPU_CACHEABLE, _NO);
 +   }
 +
++   const uint64_t req_align_B = params.alignment;
 +   uint32_t h_memory = 0;
 +   int ret = lib->alloc(dev->client, dev->h_device, &h_memory,
 +                        hclass, &params, sizeof(params));
-+   if (ret == NV_ERR_NO_MEMORY || ret == NV_ERR_INSUFFICIENT_RESOURCES)
++   if (ret != 0)
 +      mesa_logw("NVK: RM allocation refused: %s, size_B=%" PRIu64
-+                ", align_B=%" PRIu64 ", status=0x%x",
-+                vram ? "VRAM" : "system", size_B, align_B, ret);
++                ", align_B=%" PRIu64 ", can_map=%u, status=0x%x",
++                vram ? "VRAM" : "system", size_B, req_align_B,
++                (unsigned)can_map, ret);
 +   VkResult result =
 +      NVKMD_RM_CHECK(lib, log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY, ret,
 +                     vram ? "alloc NV01_MEMORY_LOCAL_USER"
@@ -93375,7 +95039,7 @@ new file mode 100644
 index 0000000..9b17b41
 --- /dev/null
 +++ b/src/nouveau/vulkan/nvkmd/rm/nvkmd_rm_va.c
-@@ -0,0 +1,733 @@
+@@ -0,0 +1,756 @@
 +/*
 + * Copyright © 2026 Conduit contributors
 + * SPDX-License-Identifier: MIT
@@ -93443,10 +95107,22 @@ index 0000000..9b17b41
 +      *addr_out = util_vma_heap_alloc(heap, size_B, align_B);
 +      if (*addr_out == 0)
 +         return vk_errorf(log_obj, VK_ERROR_OUT_OF_DEVICE_MEMORY,
-+                          "Failed to allocate virtual address range");
++                          "Failed to allocate virtual address range "
++                          "(size_B=%" PRIu64 ", align_B=%" PRIu64 ")",
++                          size_B, align_B);
 +   }
 +
 +   return VK_SUCCESS;
++}
++
++static void
++free_heap_addr_locked(struct nvkmd_rm_dev *dev, enum nvkmd_va_flags flags,
++                      uint64_t addr, uint64_t size_B)
++{
++   if (flags & NVKMD_VA_REPLAY)
++      util_vma_heap_free(&dev->replay_heap, addr, size_B);
++   else
++      util_vma_heap_free(&dev->heap, addr, size_B);
 +}
 +
 +static void
@@ -93454,10 +95130,7 @@ index 0000000..9b17b41
 +               uint64_t addr, uint64_t size_B)
 +{
 +   simple_mtx_lock(&dev->heap_mutex);
-+   if (flags & NVKMD_VA_REPLAY)
-+      util_vma_heap_free(&dev->replay_heap, addr, size_B);
-+   else
-+      util_vma_heap_free(&dev->heap, addr, size_B);
++   free_heap_addr_locked(dev, flags, addr, size_B);
 +   simple_mtx_unlock(&dev->heap_mutex);
 +}
 +
@@ -93577,8 +95250,10 @@ index 0000000..9b17b41
 +   assert((fixed_addr == 0) == !(flags & NVKMD_VA_ALLOC_FIXED));
 +
 +   int ret = 0;
++   uint64_t tried[NVKMD_RM_VA_MAX_COLLISION_RETRIES + 1];
++   unsigned n_tried = 0;
 +   simple_mtx_lock(&dev->heap_mutex);
-+   if (dev->h_pool != 0 &&
++   if (dev->h_pool != 0 && size_B < (1ull << 30) &&
 +       !(flags & (NVKMD_VA_ALLOC_FIXED | NVKMD_VA_REPLAY | NVKMD_VA_SPARSE))) {
 +      va->base.addr = util_vma_heap_alloc(&dev->pool_heap, size_B, align_B);
 +      if (va->base.addr != 0) {
@@ -93587,36 +95262,48 @@ index 0000000..9b17b41
 +      }
 +   }
 +   result = VK_SUCCESS;
++   const enum nvkmd_va_flags rm_flags =
++      flags | (size_B >= (1ull << 30) ? NVKMD_VA_SPARSE : 0);
 +   for (unsigned attempt = 0; !va->pooled; attempt++) {
 +      result = alloc_heap_addr_locked(dev, log_obj, flags, size_B, align_B,
 +                                      fixed_addr, &va->base.addr);
 +      if (result != VK_SUCCESS)
 +         break;
 +
-+      ret = alloc_virtual(dev, flags, va->base.addr, size_B, align_B,
++      ret = alloc_virtual(dev, rm_flags, va->base.addr, size_B, align_B,
 +                          &va->h_virtual);
 +      if (ret == 0)
 +         break;
 +
-+      /* Something of RM's may already sit there.  Leave that range
-+       * allocated in our heap so we never try it again, and retry
-+       * elsewhere.
++      assert(n_tried < ARRAY_SIZE(tried));
++      tried[n_tried++] = va->base.addr;
++
++      /* RM maps a vaspaceAlloc fixed-address collision in
++       * virtmemAllocResources to NV_ERR_INSUFFICIENT_RESOURCES, while
++       * page-table VRAM exhaustion in vaspaceReserveMempool returns
++       * NV_ERR_NO_MEMORY before checking the VA range.  Only retry on
++       * NV_ERR_INSUFFICIENT_RESOURCES; leave colliding ranges reserved
++       * only if a later retry succeeds, and give every range back when
++       * the allocation fails overall.
 +       */
-+      if ((flags & NVKMD_VA_ALLOC_FIXED) ||
++      const bool collision = ret == NV_ERR_INSUFFICIENT_RESOURCES;
++      if (!collision || (flags & NVKMD_VA_ALLOC_FIXED) ||
 +          attempt >= NVKMD_RM_VA_MAX_COLLISION_RETRIES) {
 +         result = NVKMD_RM_CHECK(dev->lib, log_obj,
 +                                 VK_ERROR_OUT_OF_DEVICE_MEMORY, ret,
 +                                 "alloc NV50_MEMORY_VIRTUAL");
-+         if (flags & NVKMD_VA_ALLOC_FIXED) {
-+            util_vma_heap_free(&dev->replay_heap, va->base.addr, size_B);
++         if (collision && (flags & NVKMD_VA_ALLOC_FIXED))
 +            result = VK_ERROR_INVALID_OPAQUE_CAPTURE_ADDRESS;
-+         }
 +         break;
 +      }
 +
 +      mesa_logd("NVK: RM refused VA [0x%" PRIx64 ", 0x%" PRIx64 "): %s, "
 +                "retrying", va->base.addr, va->base.addr + size_B,
 +                dev->lib->status_name(ret));
++   }
++   if (result != VK_SUCCESS) {
++      for (unsigned i = 0; i < n_tried; i++)
++         free_heap_addr_locked(dev, flags, tried[i], size_B);
 +   }
 +   simple_mtx_unlock(&dev->heap_mutex);
 +

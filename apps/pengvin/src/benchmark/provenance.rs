@@ -495,6 +495,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.heat_haze"
         | "display.clearer_rain"
         | "display.softer_highlights"
+        | "display.smooth_power_cables"
         | "display.colour_filter"
         | "display.stronger_water_reflections"
         | "display.water_filter"
@@ -520,7 +521,6 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "display.ray_traced_shadows"
         | "display.radiance_cache"
         | "audio.mute"
-        | "title.docked_power"
         | "title.fast_simulation"
         | "title.fast_lighting"
         | "title.free_roam_rain"
@@ -579,7 +579,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         "display.fsr_motion" => Rule::Choice(&["off", "standard", "adaptive"]),
         "display.frame_generation_frames" => Rule::Unsigned,
         "display.dlss" => Rule::Choice(&["off", "m"]),
-        "display.xefg" | "display.apex_nr" | "display.fsr_paced" | "display.fsr_graphics_present" | "run.rest" => Rule::Bool,
+        "display.xefg" | "display.apex_nr" | "display.apex_ray_reconstruction" | "display.fsr_paced" | "display.fsr_graphics_present" | "run.rest" => Rule::Bool,
         "display.dlss_frame_generation" => Rule::Choice(&["off", "lite", "full"]),
         "display.dlss_frame_generation_frames" | "display.mfg_lean" | "display.mfg_decisive" => Rule::Unsigned,
         "dev.mod_menu" | "dev.asi" => Rule::Path,
@@ -595,7 +595,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         | "dev.upscaler_capture_skip" => Rule::Unsigned,
         "display.frame_interval" => Rule::Interval,
         "display.output" => Rule::Output,
-        "display.upscaler" => Rule::Choice(&["title", "fsr4", "fsr3", "dlss", "xess", "off"]),
+        "display.upscaler" => Rule::Choice(&["title", "fsr4", "fsr3", "dlss", "xess", "apex_nr", "off"]),
         "display.frame_start" => Rule::Choice(&["off", "present_timed", "gpu_timed", "gpu_wait", "anti_lag", "reflex"]),
         "display.frame_latency" => Rule::Unsigned,
         // Exports from before display.frame_start carry this key; they stay readable.
@@ -610,7 +610,7 @@ fn setting_rule(key: &str) -> Option<Rule> {
         crate::settings::MenuFrameRate::KEY => Rule::Choice(crate::settings::MenuFrameRate::NAMES),
         crate::settings::FogSmoothing::KEY => Rule::Choice(crate::settings::FogSmoothing::NAMES),
         "display.tree_lod_distance" | "display.minimap_zoom" => Rule::Unsigned,
-        "display.hud_scale" => Rule::Number,
+        "display.hud_scale" | "title.population" => Rule::Number,
         "display.hud_placement" => Rule::Choice(&["edges", "centered"]),
         "display.cutscenes" => Rule::Choice(&["full_width", "original", "fill"]),
         "display.gamma" | "display.fov_third_person_foot" | "display.fov_third_person_vehicle"
@@ -1002,6 +1002,7 @@ pub(crate) fn upscaler_name(display: &crate::settings::Display, fidelityfx: Opti
     match (fidelityfx, display.upscaler) {
         (Some(preset), Upscaler::Dlss) => format!("{}:{}", display.ray_reconstruction.active().unwrap_or_else(|| display.dlss_preset.active()).tag(), preset.name()),
         (Some(preset), Upscaler::Xess) => format!("xess:{}", preset.name()),
+        (Some(preset), Upscaler::ApexNr) => format!("{}:{}", if display.apex_ray_reconstruction { "apex_rr" } else { "apex_nr" }, preset.name()),
         (Some(preset), Upscaler::Fsr3) => format!("fsr3:{}", preset.name()),
         (Some(preset), _) => format!("fsr4:{}", preset.name()),
         (None, Upscaler::Off) => "off".to_owned(),

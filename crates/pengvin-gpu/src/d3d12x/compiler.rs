@@ -682,21 +682,6 @@ struct ByRss {
 pub(super) struct StagePriority {
     urgent: AtomicBool,
     dependency: Mutex<Option<Weak<Self>>>,
-    maker: Mutex<Maker>,
-}
-
-#[derive(Default)]
-struct Maker {
-    tid: Option<u32>,
-    awaited: Option<pengvin_linux::priority::Awaited>,
-}
-
-impl Maker {
-    fn hurry(&mut self) {
-        if self.awaited.is_none() {
-            self.awaited = self.tid.map(pengvin_linux::priority::await_thread);
-        }
-    }
 }
 
 impl StagePriority {
@@ -708,37 +693,24 @@ impl StagePriority {
         STAGE.with_borrow(Clone::clone).unwrap_or_else(|| Arc::new(Self {
             urgent: AtomicBool::new(Self::on_title()),
             dependency: Mutex::new(None),
-            maker: Mutex::default(),
         }))
-    }
-
-    fn maker(&self) -> MutexGuard<'_, Maker> {
-        self.maker.lock().unwrap_or_else(|e| e.into_inner())
     }
 
     pub(super) fn behind() -> Arc<Self> {
         Arc::new(Self {
             urgent: AtomicBool::new(false),
             dependency: Mutex::new(None),
-            maker: Mutex::default(),
         })
     }
 
     pub(super) fn make<T>(self: Arc<Self>, make: impl FnOnce() -> T) -> T {
-        struct Restore(Option<Arc<StagePriority>>, Arc<StagePriority>, Maker);
+        struct Restore(Option<Arc<StagePriority>>);
         impl Drop for Restore {
             fn drop(&mut self) {
-                *self.1.maker() = std::mem::take(&mut self.2);
                 STAGE.set(self.0.take());
             }
         }
-        let mut maker = self.maker();
-        let before = std::mem::replace(&mut *maker, Maker { tid: Some(pengvin_linux::thread::tid()), awaited: None });
-        if self.urgent() {
-            maker.hurry();
-        }
-        drop(maker);
-        let _restore = Restore(STAGE.replace(Some(Arc::clone(&self))), self, before);
+        let _restore = Restore(STAGE.replace(Some(self)));
         make()
     }
 
@@ -750,7 +722,6 @@ impl StagePriority {
         if self.urgent.swap(true, Ordering::AcqRel) {
             return;
         }
-        self.maker().hurry();
         let dependency = self.dependency.lock().unwrap_or_else(|e| e.into_inner()).take();
         if let Some(producer) = dependency.and_then(|task| task.upgrade()) {
             producer.promote();

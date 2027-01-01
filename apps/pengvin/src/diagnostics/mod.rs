@@ -34,6 +34,8 @@ pub use session::{Handoff, Recorder};
 pub use transport::{Delivery, deliver_after_exit};
 #[cfg(feature = "launcher")]
 pub use transport::retry_in;
+#[cfg(feature = "launcher")]
+pub use storage::sharing;
 
 pub const EXTENSIONS: &[&str] = &[
     "png", "jpg", "jpeg", "pvlight", "pvprof", "json", "dmp", "log", "txt",

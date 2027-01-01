@@ -1640,11 +1640,7 @@ impl SwapchainPresenter {
         let dlssg_timed = generation.is_some()
             && self.present_timing.is_ok()
             && (crate::hud::enabled(level) || crate::light::capturing() || super::dlssg::refresh_slots() || super::dlssg::evens_screen());
-        let counts = if dlssg_timed {
-            self.dlssg.as_mut().and_then(|g| g.frame_counts(swapchain))
-        } else {
-            None
-        };
+        let displayed = self.dlssg.as_mut().filter(|_| dlssg_timed).and_then(|g| g.displayed(swapchain));
         let mut async_fsr_pending = None;
         {
             let started = attempt.is_some().then(std::time::Instant::now);
@@ -1656,9 +1652,9 @@ impl SwapchainPresenter {
                 shown: if chain.amd.is_some() {
                     Some(pengvin_win32::vk_thunk::dll_presents())
                 } else {
-                    counts.map(|(shown, _)| shown)
+                    displayed
                 },
-                made: counts.map(|(_, made)| made),
+                made: self.dlssg.as_ref().filter(|_| generation.is_some()).map(|g| g.made()),
             };
             let pass = crate::layers::Pass { ctx: self.ctx, cmd, slot, extent: self.extent };
             // With AMD's frame generation the performance HUD is copied over each frame it shows (`record_held`);
@@ -1993,6 +1989,9 @@ impl SwapchainPresenter {
         let handing = pengvin_core::diagnostics::perf::title::waiting(pengvin_core::diagnostics::perf::Subsystem::Present);
         let direct = recorded.is_none() && chain.amd.is_none() && !paced_plain;
         let timing = (self.present_timing.ok(), dlssg_timed);
+        if let Some(attempt) = attempt.as_mut() {
+            attempt.calling();
+        }
         let pres_res = if let (Some((_, values, made)), Some(dlssg)) = (recorded, self.dlssg.as_mut()) {
             let result = dlssg.present(swapchain, &generated, made, (image_index, render_done_sem), timing, batch_done);
             dlssg.recorded(title_frame, present_accepted(result).then_some((values, made + 1)));

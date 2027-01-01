@@ -39,6 +39,7 @@ pub struct GpuCaps {
     pub fsr3_verdict: Verdict,
     pub fsr4_verdict: Verdict,
     pub xess_verdict: Verdict,
+    pub apex_nr_verdict: Verdict,
     pub native_verdict: Verdict,
     amd_frames: bool,
 }
@@ -133,6 +134,21 @@ fn probe() -> GpuCaps {
         Dp4a::Present => Verdict::ok(),
     };
 
+    let apex_installed = if fidelityfx::switching() {
+        pengvin_gpu::vk::dlssg::apex::sr_available()
+    } else {
+        settings.verified_apex_nr()
+    };
+    let apex_hw = pengvin_gpu::vk::VkContext::global()
+        .is_ok_and(pengvin_gpu::vk::dlssg::apex::device_supported);
+    let apex_nr_verdict = if !apex_installed {
+        Verdict::no("Install Apex NR in Graphics Components.")
+    } else if !apex_hw {
+        Verdict::no("Apex NR upscaling requires cooperative matrix support.")
+    } else {
+        Verdict::ok()
+    };
+
     let native_verdict = Verdict::ok();
 
     let caps = GpuCaps {
@@ -145,6 +161,7 @@ fn probe() -> GpuCaps {
         fsr3_verdict,
         fsr4_verdict,
         xess_verdict,
+        apex_nr_verdict,
         native_verdict,
         amd_frames: settings.paths.fsr4().join(fidelityfx::FRAMEGEN_DLL).is_file(),
     };
@@ -177,11 +194,12 @@ pub fn backend_verdict(b: Upscaler) -> &'static Verdict {
         Upscaler::Fsr3 => &c.fsr3_verdict,
         Upscaler::Fsr4 => &c.fsr4_verdict,
         Upscaler::Xess => &c.xess_verdict,
+        Upscaler::ApexNr => &c.apex_nr_verdict,
     }
 }
 
 pub fn supported_upscalers() -> Vec<Upscaler> {
-    let all = [Upscaler::Off, Upscaler::Fsr4, Upscaler::Fsr3, Upscaler::Dlss, Upscaler::Xess, Upscaler::Title];
+    let all = [Upscaler::Off, Upscaler::Fsr4, Upscaler::Fsr3, Upscaler::Dlss, Upscaler::Xess, Upscaler::ApexNr, Upscaler::Title];
     all.into_iter()
         .filter(|&b| backend_verdict(b).supported)
         .collect()

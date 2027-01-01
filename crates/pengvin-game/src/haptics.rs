@@ -6,16 +6,15 @@ use std::sync::mpsc::{Receiver, SyncSender, sync_channel};
 use std::time::{Duration, Instant};
 
 use pengvin_linux::input::audio::dualsense::{BLOCK, Link, PERIOD};
+use pengvin_linux::input::audio::feel::{Feel, GAIN_DB, RATE};
 use pengvin_linux::input::audio::{Backend, Player, usb_card};
 use pengvin_linux::input::pad::Plugged;
 use pengvin_linux::input::steam::grips;
 
 use crate::sony_pad::{AudioMotors, SONY, Target};
 
-mod feel;
 mod mix;
 mod ps5;
-use feel::Feel;
 use mix::{Bus, Mixer};
 
 /// The mixer's per-group output step (title offset) and its first 17 bytes
@@ -39,9 +38,6 @@ const GROUP_BUFFERS: usize = 0x670;
 const GROUP_CHANNELS: usize = 0x7d0;
 
 const FRAME: usize = 256;
-const RATE: u32 = 48_000;
-/// The PS5's own gain for the title's haptics, which this build leaves at nothing. [`Feel`] holds what goes past full.
-const GAIN_DB: f32 = 20.0;
 /// The chunks that may wait for the worker.
 const QUEUE: usize = 24;
 
@@ -146,6 +142,7 @@ static TX: OnceLock<SyncSender<Chunk>> = OnceLock::new();
 static LOST: AtomicUsize = AtomicUsize::new(0);
 /// Counts the title's frames while a DualSense plays, so that the groups of one frame stay together.
 static FRAME_ID: AtomicUsize = AtomicUsize::new(0);
+static SONY_LAYERS: AtomicBool = AtomicBool::new(false);
 static GENERATION: [AtomicUsize; 2] = [const { AtomicUsize::new(0) }; 2];
 /// The voices' epoch in which the pad last showed that it is ready for them. They go there while that epoch lasts. The
 /// first value is one that never comes.
@@ -181,7 +178,7 @@ fn enabled(bus: Bus) -> bool {
     match bus {
         Bus::Speaker => SONY.playing() && voices_on_pad(),
         // Keep muted samples out of the queue, even on a quick return to the previous level.
-        Bus::Actuator => felt(),
+        Bus::Actuator => dualsense_felt(),
     }
 }
 
@@ -246,8 +243,25 @@ pub fn set_police_scanner(on: bool) {
 }
 
 /// Whether the player feels the title's haptics now, on a DualSense in hand.
-fn felt() -> bool {
+fn dualsense_felt() -> bool {
     SONY.playing() && SONY.in_hand() && actuators().level() > 0.0 && !ps5::muted()
+}
+
+fn steam_capture() -> bool {
+    grips::capturing() && !ps5::muted()
+}
+
+/// Keep ordinary motor tracks until both grips have taken over from Steam Input.
+fn mixing_motors() -> bool {
+    dualsense_felt() || (grips::playing() && !ps5::muted())
+}
+
+/// Only the input poll changes the shared layer switch. A paired Steam Controller
+/// needs the extra waveforms even while idle, to start playback.
+pub fn update_layers() {
+    let muted = ps5::muted();
+    grips::set_title_muted(muted);
+    ps5::play_layers(SONY_LAYERS.load(Ordering::Acquire) || (grips::capturing() && !muted));
 }
 
 /// # Safety
@@ -273,7 +287,7 @@ unsafe extern "win64" fn output_step(group: usize) {
     // SAFETY: the title's group, on its mixer thread, after the frame's mix and effects.
     unsafe {
         let sony = SONY.playing();
-        let steam = grips::capturing();
+        let steam = steam_capture();
         if sony || steam {
             if group_for(base, PAD_HAPTICS_ID) == Some(group) {
                 take(group, Bus::Actuator, steam);
@@ -537,7 +551,7 @@ impl Playback {
         if !ours {
             self.mixer.clear_voice();
         }
-        if !ours || !felt() {
+        if !ours || !dualsense_felt() {
             self.mixer.clear_actuators();
         }
         for item in rx.try_iter().take(QUEUE) {
@@ -579,7 +593,7 @@ fn play(rx: Receiver<Chunk>) {
             .ok_or_else(|| io::Error::other("no eligible DualSense audio output"))
             .and_then(|target| session(&target, &rx, &mut playback));
         SONY.close_audio();
-        ps5::play_layers(false);
+        SONY_LAYERS.store(false, Ordering::Release);
         playback.publish(false);
         if playback.motors.is_some() {
             invalidate(Bus::Actuator);
@@ -641,7 +655,7 @@ fn session(target: &Target, rx: &Receiver<Chunk>, playback: &mut Playback) -> io
             next_scan = now + Duration::from_millis(500);
         }
         playback.follow(&target.plugged);
-        ps5::play_layers(felt() && playback.ours());
+        SONY_LAYERS.store(dualsense_felt() && playback.ours(), Ordering::Release);
         // It is let go once its actuators are told to rest.
         if playback.over && link.as_ref().is_none_or(Link::settled) {
             return Ok(());

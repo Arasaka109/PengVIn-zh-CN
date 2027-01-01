@@ -1409,7 +1409,6 @@ fn camera_matrices(now: &Prepare, before: Option<&Prepare>, aspect: f32) -> Came
 // ---------------------------------------------------------------------------------------------- the feature
 
 struct Feature {
-    mode: Mode,
     library: &'static Library,
     handle: *mut c_void,
     size: [u32; 2],
@@ -1429,7 +1428,7 @@ fn nvk_vram_free(ctx: &'static VkContext) -> Option<u64> {
 
 impl Feature {
     fn create(ctx: &'static VkContext, library: &'static Library, mode: Mode, size: [u32; 2], format: VkFormat, render: [u32; 2], pq: bool) -> Result<Self, String> {
-        let mut params = if mode == Mode::Apex { apex::params() } else { Params::new() };
+        let mut params = Params::new();
         params.u32(c"CreationNodeMask", 1);
         params.u32(c"VisibilityNodeMask", 1);
         params.u32(c"DLSSG.Width", size[0]);
@@ -1438,18 +1437,7 @@ impl Feature {
         params.u32(c"DLSSG.ColorBuffersHDR", u32::from(pq));
         params.u32(c"DLSSG.RenderWidth", render[0]);
         params.u32(c"DLSSG.RenderHeight", render[1]);
-        if mode == Mode::Apex {
-            params.u32(c"Width", size[0]);
-            params.u32(c"Height", size[1]);
-            params.u32(c"DLSSG.InternalWidth", render[0]);
-            params.u32(c"DLSSG.InternalHeight", render[1]);
-            params.u32(c"DLSSG.DynamicResolution", 0);
-            params.u32(c"DLSSG.BackbufferSubrectWidth", size[0]);
-            params.u32(c"DLSSG.BackbufferSubrectHeight", size[1]);
-        }
-        let cut = (mode == Mode::Apex)
-            .then(|| cut::Cut::new(ctx, format))
-            .and_then(|made| made.inspect_err(|why| tracing::warn!(%why, "Apex NR: scene cuts are not held back from generated frames")).ok());
+        let cut: Option<cut::Cut> = None;
         if mode == Mode::Lite {
             // DLSS-G runs Lite only with UI recomposition off at creation; with it on it silently runs the full
             // model (measured by dlssg-amd on captured frames). The title's HUD is generated with the scene.
@@ -1489,15 +1477,12 @@ impl Feature {
         tracing::info!(?size, format, ?render, ?mode, ms = started.elapsed().as_millis() as u64,
             ?free_before_mib, ?free_after_mib,
             "Frame generation: the feature is made");
-        Ok(Self { mode, library, handle, size, format, render, pq, cut, params })
+        Ok(Self { library, handle, size, format, render, pq, cut, params })
     }
 
     fn fits(&self, size: [u32; 2], format: VkFormat, render: [u32; 2], pq: bool) -> bool {
-        self.size == size && self.format == format && self.pq == pq && if self.mode == Mode::Apex {
-            render == self.render
-        } else {
-            render[0] <= self.render[0] && render[1] <= self.render[1]
-        }
+        self.size == size && self.format == format && self.pq == pq
+            && render[0] <= self.render[0] && render[1] <= self.render[1]
     }
 }
 
@@ -2642,6 +2627,7 @@ fn extra_images(frames: usize) -> u32 {
 enum Backend {
     Ngx(Feature),
     Xe(xefg::Engine),
+    Apex(apex::Engine),
     Fsr(super::framegen::mfg::Engine),
 }
 
@@ -2650,6 +2636,7 @@ impl Backend {
         match self {
             Backend::Ngx(feature) => feature.fits(picture, format, render, pq),
             Backend::Xe(xe) => xe.fits(render, flags),
+            Backend::Apex(apex) => apex.fits(picture, format, render, pq),
             Backend::Fsr(fsr) => fsr.fits(size, format, render, pq),
         }
     }
@@ -2782,8 +2769,7 @@ impl Generator {
         let (mode, requested) = chosen();
         let mode = mode.filter(|&mode| can_generate(mode))?;
         let library = match mode {
-            Mode::Xefg | Mode::Fsr => None,
-            Mode::Apex => Some(apex::library(ctx)),
+            Mode::Xefg | Mode::Fsr | Mode::Apex => None,
             _ => {
                 let asked = crate::settings::settings().dlssg.as_ref()?;
                 Some(LIBRARY.get_or_init(|| load(ctx, &asked.folder)).as_ref().map_err(Clone::clone))
@@ -2796,7 +2782,20 @@ impl Generator {
                 return None;
             }
         };
-        let most = library.map(|l| l.multi_frame_max).or_else(|| (mode == Mode::Fsr).then(super::framegen::mfg::max));
+        let apex_max = if mode == Mode::Apex {
+            match apex::multi_frame_max(ctx) {
+                Ok(max) => Some(Some(max)),
+                Err(why) => {
+                    give_up(&why);
+                    return None;
+                }
+            }
+        } else {
+            None
+        };
+        let most = apex_max
+            .or_else(|| library.map(|l| l.multi_frame_max))
+            .or_else(|| (mode == Mode::Fsr).then(super::framegen::mfg::max));
         let frames = most.map_or(requested, |m| requested.min(m.unwrap_or(1).max(1) as usize));
         tracing::info!(?mode, requested, generated = frames, "Frame generation enabled");
         let mut acquire = Vec::with_capacity(slots * frames);
@@ -2911,9 +2910,15 @@ impl Generator {
         self.pacer.take_pacing_error()
     }
 
-    pub(crate) fn frame_counts(&mut self, swapchain: VkSwapchainKHR) -> Option<(u64, u64)> {
+    /// The frames the screen has shown so far, on surfaces that report them.
+    pub(crate) fn displayed(&mut self, swapchain: VkSwapchainKHR) -> Option<u64> {
         self.displayed += super::shown::displayed(self.ctx, swapchain)?;
-        (self.displayed != 0).then_some((self.displayed, self.made))
+        (self.displayed != 0).then_some(self.displayed)
+    }
+
+    /// The frames made so far, real and generated.
+    pub(crate) fn made(&self) -> u64 {
+        self.made
     }
 
     pub(crate) fn frames(&self) -> usize {
@@ -3066,7 +3071,7 @@ impl Generator {
         }
         // Never smaller than before: dynamic resolution moves the render size up and down.
         let render = match &self.backend {
-            Some(Backend::Ngx(f)) if f.mode != Mode::Apex => [render[0].max(f.render[0]), render[1].max(f.render[1])],
+            Some(Backend::Ngx(f)) => [render[0].max(f.render[0]), render[1].max(f.render[1])],
             _ => render,
         };
         // Whatever the presenter's earlier frames recorded with the old ones has finished.
@@ -3102,6 +3107,7 @@ impl Generator {
         }
         self.backend = Some(match (self.mode, self.library) {
             (Mode::Fsr, _) => Backend::Fsr(super::framegen::mfg::Engine::new(self.ctx, size, format, render, pq).map_err(VkError::Unsupported)?),
+            (Mode::Apex, _) => Backend::Apex(apex::Engine::new(self.ctx, picture, format, render, pq).map_err(VkError::Unsupported)?),
             (_, Some(library)) => Backend::Ngx(Feature::create(self.ctx, library, self.mode, picture, format, render, pq).map_err(VkError::Unsupported)?),
             _ => Backend::Xe(xefg::Engine::new(self.ctx, size, (scene, drawn_into), format, render, flags, self.in_flight.len()).map_err(VkError::Unsupported)?),
         });
@@ -3399,6 +3405,23 @@ impl Generator {
                 }
                 made
             }
+            Backend::Apex(apex) => {
+                let out = sources[0];
+                pen.own(cmd, *b"DLSG", 1);
+                apex.generate(cmd, &g, back, out, generated, |k, target, made| {
+                    settle();
+                    if !made {
+                        copy(back_image, out.image, VK_IMAGE_LAYOUT_GENERAL);
+                        settle();
+                    }
+                    if let Some(view) = ui(k) {
+                        combine_hud(out, Some(view));
+                        settle();
+                    }
+                    copy(out.image, target, VK_IMAGE_LAYOUT_TRANSFER_DST_OPTIMAL);
+                    settle();
+                })
+            }
             Backend::Ngx(feature) => {
                 let out = sources[0];
                 pen.own(cmd, *b"DLSG", 1);
@@ -3592,6 +3615,10 @@ impl Generator {
                 }
                 made
             }
+            Some(Backend::Apex(apex)) => {
+                pen.own(cmd, *b"DLSG", 0);
+                apex.generate(cmd, &g, back, out, generated, emit)
+            }
             Some(Backend::Ngx(feature)) => {
                 pen.own(cmd, *b"DLSG", 0);
                 Self::evaluate(feature, cmd, &g, back, out, generated, emit)
@@ -3651,7 +3678,6 @@ impl Generator {
         p.ptr(c"DLSSG.ClipToLensClip", lens.as_ptr());
         p.ptr(c"DLSSG.ClipToPrevClip", g.camera.clip_to_prev_clip.as_ptr());
         p.ptr(c"DLSSG.PrevClipToClip", g.camera.prev_clip_to_clip.as_ptr());
-        let apex = feature.mode == Mode::Apex;
         // To pixels of the motion vectors' own size (DLSS-FG Programming Guide, MvecScaleX): the library normalizes them.
         p.f32(c"DLSSG.MvecScaleX", v.motion_scale[0]);
         p.f32(c"DLSSG.MvecScaleY", v.motion_scale[1]);
@@ -3683,17 +3709,11 @@ impl Generator {
                 }
             }
         }
-        if apex {
-            apex::transition(cmd, back, &g.inputs, true);
-        }
         let mut made = count;
         for k in 0..count {
             if k < made {
                 p.u32(c"DLSSG.MultiFrameIndex", k as u32 + 1);
                 let code = unsafe { (feature.library.evaluate)(super::tape::driver(cmd), feature.handle, params_ptr, std::ptr::null()) };
-                if apex && (!ngx_ok(code) || k + 1 == count) {
-                    apex::transition(cmd, back, &g.inputs, false);
-                }
                 if !ngx_ok(code) {
                     made = k;
                     give_up(&format!("NVSDK_NGX_VULKAN_EvaluateFeature failed ({code:#x})"));

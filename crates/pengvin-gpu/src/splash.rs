@@ -157,6 +157,18 @@ pub fn pass() {
     }
 }
 
+/// The player is in the world. Without a first screen before it, as when a mod starts the title there, nothing
+/// else takes the picture away.
+pub fn in_world() {
+    if STATE
+        .compare_exchange(BOOT, CLOSING, Ordering::Relaxed, Ordering::Relaxed)
+        .is_ok()
+    {
+        tracing::info!("splash: the world is there without a first screen");
+        close();
+    }
+}
+
 pub fn dismiss() {
     if STATE
         .compare_exchange(ARMED, CLOSING, Ordering::Relaxed, Ordering::Relaxed)
@@ -166,6 +178,15 @@ pub fn dismiss() {
         if PICTURE.get().is_some_and(Option::is_some) {
             tracing::info!("splash: the first screen was left; the picture stays until the next screen");
         }
+    }
+}
+
+/// For a title started straight into the world: it has no first screen whose leaving would close
+/// the splash (`first_screen`), so the splash goes now.
+pub(crate) fn close_at_once() {
+    if STATE.swap(CLOSED, Ordering::Relaxed) != CLOSED {
+        replace_shown(None);
+        tracing::info!("splash: the world is reached, no longer drawn");
     }
 }
 

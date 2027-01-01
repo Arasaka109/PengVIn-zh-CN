@@ -11,7 +11,7 @@ use std::{
     path::Path,
 };
 
-pub struct Lab(Store);
+pub struct Lab(pub(super) Store);
 
 #[derive(Serialize, Deserialize)]
 pub struct Machine {
@@ -73,6 +73,14 @@ impl Schedule {
     }
 }
 
+pub fn prioritize(db:&Store,offers:&mut [crate::model::Offer])->Result<()> {
+    let schedule=Schedule::read(db)?;
+    if schedule.moves.is_empty(){
+        let ranks=schedule.priorities.iter().map(|(id,rank)|(number(id),*rank)).collect::<BTreeMap<_,_>>();
+        offers.sort_by_key(|o|(-ranks.get(&o.id).copied().unwrap_or(0), !o.experiment.target.specialized()));
+    }
+    Ok(())
+}
 pub fn ordered(db: &Store) -> Result<Vec<Id>> {
     let mut ids = db
         .studies()?
@@ -85,6 +93,32 @@ pub fn ordered(db: &Store) -> Result<Vec<Id>> {
     Ok(ids)
 }
 
+pub(super) fn listing(
+    id: i64,
+    position: usize,
+    state: &str,
+    exp: &crate::model::Experiment,
+) -> Value {
+    json!({
+        "id": id,
+        "position": position,
+        "state": state,
+        "target": exp.sample.machines,
+        "revision": exp.revision(),
+        "min_protocol": exp.min_protocol,
+        "names": exp.plan.names(),
+        "configs": exp.configs(),
+        "builds": exp.plan.build_indices(),
+        "order": exp.plan.order,
+        "title": exp.title,
+        "filter": exp.target,
+        "settings": exp.settings,
+        "passes": exp.plan.order.len(),
+        "variants": exp.plan.builds().len(),
+        "per_gpu": exp.sample.max_per_gpu,
+    })
+}
+
 impl Lab {
     pub fn open() -> Result<Self> {
         Ok(Self(Home::project().open()?))
@@ -93,7 +127,7 @@ impl Lab {
         let author = self.0.home.key()?.public();
         let acl = self.0.permissions()?;
         Ok(
-            [Role::Create, Role::Execute, Role::Telemetry, Role::Evidence]
+            [Role::Create, Role::Execute, Role::Telemetry, Role::Evidence, Role::Crashes, Role::Aggregate]
                 .into_iter()
                 .any(|r| acl.allows(author, now(), r)),
         )
@@ -162,28 +196,26 @@ impl Lab {
                 _ if study.until <= now() => "expired",
                 _ => "closed",
             };
-            out.push(json!({
-                "id": number(&id),
-                "study": id,
-                "state": state,
-                "revision": exp.revision(),
-                "priority": schedule.rank(&id),
-                "position": pos,
-                "min_protocol": exp.min_protocol,
-                "names": exp.plan.names(),
-                "configs": exp.configs(),
-                "builds": exp.plan.build_indices(),
-                "order": exp.plan.order,
-                "title": exp.title,
-                "filter": exp.target,
-                "settings": exp.settings,
-                "passes": exp.plan.order.len(),
-                "variants": exp.plan.builds().len(),
-                "per_gpu": exp.sample.max_per_gpu,
-                "target": study.sample,
-                "done": done,
-                "running": running,
-            }));
+            let mut row = listing(number(&id), pos, state, &exp);
+            row["priority"] = schedule.rank(&id).into();
+            row["study"] = id.into();
+            row["target"] = study.sample.into();
+            row["done"] = done.into();
+            row["running"] = running.into();
+            out.push(row);
+        }
+        let guards = self.0.study_guards(
+            out.iter()
+                .filter(|v| v["state"] == "open")
+                .filter_map(|v| v["study"].as_str()),
+        )?;
+        for row in &mut out {
+            if let Some(guard) = row["study"].as_str().and_then(|id| guards.get(id)) {
+                if guard.paused(row["done"] != 0) {
+                    row["state"] = "paused".into();
+                }
+                row["quarantined"] = guard.unsafe_cards.len().into();
+            }
         }
         Ok(out)
     }
@@ -282,10 +314,13 @@ impl Lab {
                 seen.insert(author);
                 m.id = author.to_string();
                 m.seen = self.0.get(&id)?.time;
-                m.online = m.online && now() < m.seen + 180;
+                let ttl = if m.experiment.is_some() { 60 } else { 180 };
+                m.online = m.online && now() < m.seen.saturating_add(ttl);
                 m.compatible.retain(|id| active.contains(id));
                 if !m.online {
                     m.compatible.clear();
+                }
+                if !m.online || m.experiment.is_some_and(|id| !active.contains(&id)) {
                     m.experiment = None;
                     m.progress = None;
                 }
@@ -294,7 +329,14 @@ impl Lab {
         }
         Ok(out)
     }
-    fn rows(&self, full: bool, images: Option<&Path>, only: Option<&str>) -> Result<Vec<Value>> {
+    fn rows(
+        &self,
+        full: bool,
+        images: Option<&Path>,
+        only: Option<&str>,
+        shaders: Option<&Path>,
+        (study, participant): (Option<i64>, Option<&str>),
+    ) -> Result<Vec<Value>> {
         let mut out = Vec::new();
         let mut seen = BTreeSet::new();
         let mut claims = BTreeMap::new();
@@ -302,7 +344,9 @@ impl Lab {
         for kind in ["measurement", "benchmark"] {
             self.0
                 .each_message(None, only, &[kind], |id, author, item| {
-                    if !pengvin_mesh::hex(&item.thread, 64) {
+                    if !pengvin_mesh::hex(&item.thread, 64)
+                        || study.is_some_and(|id| number(&item.thread) != id)
+                    {
                         return Ok(());
                     }
                     if !claims.contains_key(&item.thread) {
@@ -338,6 +382,11 @@ impl Lab {
                             {
                                 return Ok(());
                             }
+                            if participant.is_some_and(|p| p != machine)
+                                || seen.contains(&(author, item.thread.clone(), attempt.clone()))
+                            {
+                                return Ok(());
+                            }
                             let mut row = if full {
                                 record.study_detail()?
                             } else {
@@ -347,6 +396,25 @@ impl Lab {
                                 row["images"] =
                                     serde_json::to_value(record.execution.images(dir, &id[..32])?)?;
                             }
+                            if record.execution.outcome == crate::model::Outcome::Completed
+                                && let Some(value) = measurement.shader_lists
+                                && let Ok(lists) = serde_json::from_value::<crate::ShaderLists>(value)
+                                && lists.decoded().is_ok()
+                            {
+                                row["unshipped_shaders"] = json!({"found": lists.found, "left_out": lists.left_out});
+                                if let Some(dir) = shaders {
+                                    ensure!(pengvin_mesh::hex(&id, 64), "invalid result id");
+                                    row["shader_lists"] = serde_json::to_value(lists.export(dir, &id)?)?;
+                                }
+                            }
+                            row["incident"] = serde_json::to_value(record.execution.incident())?;
+                            row["crash_variant"] = record.execution.crash_variant().into();
+                            row["image_match"] = record.image_match().into();
+                            row["architecture"] =
+                                serde_json::to_value(record.hardware.architecture)?;
+                            row["vram_gib"] = record.hardware.vram.div_ceil(1 << 30).into();
+                            row["measured_ms"] = record.execution.measured_ms().into();
+                            row["active_seconds"] = record.active_seconds.into();
                             row["gpu"] = record.hardware.gpu.into();
                             row["cpu"] = record.hardware.cpu.into();
                             row["driver"] = record.hardware.driver.into();
@@ -374,8 +442,32 @@ impl Lab {
         out.sort_by_key(|row| std::cmp::Reverse(row["at"].as_u64()));
         Ok(out)
     }
+    pub fn announce(&self, id: i64, result: &pengvin_mesh::guard::Finding) -> Result<()> {
+        let study = self.id(id)?;
+        let key = self.0.home.key()?;
+        ensure!(
+            self.package(&study)?.1.experiment.revision() == result.revision,
+            "Study changed"
+        );
+        self.0.publish(
+            &key,
+            Action::Finding {
+                study,
+                result: result.clone(),
+            },
+            None,
+        )?;
+        Ok(())
+    }
+    pub fn observations(&self, id: i64) -> Result<(crate::model::Experiment, Vec<Value>)> {
+        ensure!(self.authorized()?, "Research access required");
+        let (_, header, _) = self.package(&self.id(id)?)?;
+        let mut rows = self.rows(false, None, None, None, (Some(id), None))?;
+        rows.reverse();
+        Ok((header.experiment, rows))
+    }
     pub fn run_detail(&self, key: &str) -> Result<Value> {
-        self.rows(true, None, Some(key))?
+        self.rows(true, None, Some(key), None, (None, None))?
             .pop()
             .context("Result unavailable")
     }
@@ -384,7 +476,7 @@ impl Lab {
             return Ok(json!({"reset":true,"queue":[],"machines":[],"results":[]}));
         }
         Ok(
-            json!({"reset":true,"queue":self.queue()?,"machines":self.machines()?,"results":self.rows(false,None,None)?}),
+            json!({"reset":true,"queue":self.queue()?,"machines":self.machines()?,"results":self.rows(false,None,None,None,(None,None))?}),
         )
     }
     pub fn export_results(
@@ -393,8 +485,9 @@ impl Lab {
         participant: Option<&str>,
         detailed: bool,
         images: Option<&Path>,
+        shaders: Option<&Path>,
     ) -> Result<()> {
-        let mut rows = self.rows(detailed, images, None)?;
+        let mut rows = self.rows(detailed, images, None, shaders, (id, participant))?;
         rows.retain(|r| {
             id.is_none_or(|n| r["id"] == n) && participant.is_none_or(|p| r["participant"] == p)
         });

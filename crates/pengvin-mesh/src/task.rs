@@ -88,9 +88,13 @@ struct Occupancy {
     participants: BTreeSet<PublicKey>,
     groups: BTreeMap<Id, u32>,
     buckets: BTreeMap<Id, u32>,
+    proven: BTreeSet<Id>,
 }
 impl Occupancy {
     fn include(&mut self, c: &Claim) {
+        if c.finished == Some(true) {
+            self.proven.insert(c.bucket.clone());
+        }
         if self.participants.insert(c.author) {
             *self.groups.entry(c.group.clone()).or_default() += 1;
             *self.buckets.entry(c.bucket.clone()).or_default() += 1;
@@ -98,6 +102,7 @@ impl Occupancy {
     }
     fn space(&self, s: &Study, author: PublicKey, group: &str, bucket: &str) -> bool {
         !self.participants.contains(&author)
+            && (self.proven.contains(bucket) || !self.buckets.contains_key(bucket))
             && self.participants.len() < s.sample as usize
             && s.per_gpu
                 .is_none_or(|limit| self.groups.get(group).copied().unwrap_or(0) < limit)
@@ -167,6 +172,9 @@ impl Store {
             }
         }
         Ok(claims)
+    }
+    pub(crate) fn authorized_groups(&self, id: &str) -> Result<BTreeMap<Id, (PublicKey, Id)>> {
+        Ok(self.requests(id)?.into_iter().filter_map(|(claim,c)| c.permitted.map(|_| (digest(format!("{id}{claim}").as_bytes()),(c.author,c.group)))).collect())
     }
     pub fn authorized_attempts(&self, id: &str) -> Result<BTreeMap<Id, PublicKey>> {
         Ok(self
@@ -281,8 +289,16 @@ impl Store {
                 }
             }
             waiting.sort_by(|(a, x), (b, y)| (x.requested, a).cmp(&(y.requested, b)));
+            if waiting.is_empty() {
+                tx.commit()?;
+                continue;
+            }
+            let guard = self.study_guard(&offer.id)?;
             for (id, c) in waiting {
-                if slots.space(&offer.study, c.author, &c.group, &c.bucket) {
+                if !guard.paused(!slots.proven.is_empty())
+                    && !guard.unsafe_cards.contains(&c.group)
+                    && slots.space(&offer.study, c.author, &c.group, &c.bucket)
+                {
                     self.publish(&key, Action::Permit { claim: id }, None)?;
                     slots.include(&c);
                 }

@@ -367,7 +367,11 @@ impl Table {
             return Err(Refused::Asked);
         }
         stored.pages.offsets[page] = Some(offset);
-        stored.window_page(page)
+        let mapped = stored.window_page(page);
+        if mapped.is_err() {
+            stored.pages.offsets[page] = None;
+        }
+        mapped
     }
 
     fn uncount(&mut self, rows: &[Row]) {

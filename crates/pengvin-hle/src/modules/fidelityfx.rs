@@ -143,12 +143,22 @@ struct Selection {
 }
 
 static SELECTION: OnceLock<Selection> = OnceLock::new();
+static APEX_RR: AtomicBool = AtomicBool::new(false);
+
+pub fn apex_rr() -> bool {
+    APEX_RR.load(AtomicOrdering::Acquire)
+}
+
+pub fn set_apex_rr(on: bool) {
+    APEX_RR.store(on, AtomicOrdering::Release);
+}
 
 pub fn enable_switching(
     upscaler: Upscaler,
     quality: Fsr4Preset,
     dlss: dlss::Files,
     intel: Option<std::path::PathBuf>,
+    apex_dir: Option<std::path::PathBuf>,
 ) -> Result<(), String> {
     if let Some(dir) = intel {
         xess::offer(&dir, quality)?;
@@ -157,6 +167,14 @@ pub fn enable_switching(
         }
     } else if upscaler == Upscaler::Xess {
         return Err("XeSS requires libxess.dll from Intel XeSS SDK 3.0.2".into());
+    }
+    if let Some(dir) = apex_dir {
+        apex::offer(&dir);
+        if upscaler == Upscaler::ApexNr {
+            pengvin_gpu::external::apex::request();
+        }
+    } else if upscaler == Upscaler::ApexNr {
+        return Err("Apex NR requires the ANR 0.2.0 SDK".into());
     }
     SELECTION.set(Selection { requested: Mutex::new((upscaler, quality, (dlss.preset, dlss.reconstruction))), dlss })
         .map_err(|_selection| "Upscaler already configured".to_owned())
@@ -176,7 +194,9 @@ fn selected() -> (Upscaler, Fsr4Preset, Models) {
     if let Some(selection) = SELECTION.get() {
         return *selection.requested.lock().unwrap_or_else(|e| e.into_inner());
     }
-    let backend = if crate::settings::settings().dlss.is_some() {
+    let backend = if pengvin_gpu::upscaler::apex_requested() {
+        Upscaler::ApexNr
+    } else if crate::settings::settings().dlss.is_some() {
         Upscaler::Dlss
     } else if PREFER_FSR3.load(AtomicOrdering::Acquire) {
         Upscaler::Fsr3
@@ -267,6 +287,8 @@ struct Session {
     /// The network choice the FSR 4 in use was last checked against.
     checked: u32,
     dlss: Option<dlss::Upscaler>,
+    apex: Option<pengvin_gpu::external::apex::Upscaler>,
+    apex_rr: bool,
     intel: Option<xess::Context>,
     last: Option<Upscaler>,
     models: Models,
@@ -377,6 +399,12 @@ pub fn attach() -> Result<Option<String>, String> {
         match apex::attach(&fg.folder) {
             Ok(()) => what.push_str(", Apex NR available on Vulkan"),
             Err(why) if fg.mode == pengvin_gpu::vk::dlssg::Mode::Apex => return Err(why),
+            Err(why) => tracing::warn!(%why, "Apex NR unavailable for this run"),
+        }
+    } else if let Some(dir) = apex::offered_dir() {
+        match apex::attach(dir) {
+            Ok(()) => what.push_str(", Apex NR available on Vulkan"),
+            Err(why) if selected().0 == Upscaler::ApexNr => return Err(why),
             Err(why) => tracing::warn!(%why, "Apex NR unavailable for this run"),
         }
     }
@@ -647,7 +675,7 @@ extern "win64" fn ffxCreateContext(context: *mut *mut c_void, desc: *mut Header,
         description: title,
         quality,
         live: Mutex::new(Some(Session {
-            checked: base.generation, amd: base, retired: Vec::new(), dlss: None, intel: None, last: None, models: Models::default(), fsr,
+            checked: base.generation, amd: base, retired: Vec::new(), dlss: None, apex: None, apex_rr: false, intel: None, last: None, models: Models::default(), fsr,
         })),
     });
     // The opaque title handle must outlive any particular AMD provider. A DLL
@@ -853,7 +881,8 @@ fn device_context() -> *mut c_void {
 fn more_phases(asked: i32) -> i32 {
     static LAST: std::sync::atomic::AtomicI32 = std::sync::atomic::AtomicI32::new(0);
     let (upscaler, _, (_, reconstruction)) = selected();
-    let reconstructs = upscaler == Upscaler::Dlss && reconstruction.active().is_some();
+    let reconstructs = (upscaler == Upscaler::Dlss && reconstruction.active().is_some())
+        || (upscaler == Upscaler::ApexNr && apex_rr());
     let phases = pengvin_gpu::external::raw::jitter_phases(asked, reconstructs);
     if LAST.swap(phases, AtomicOrdering::Relaxed) != phases {
         tracing::info!(asked, phases, "camera places in a pixel");
@@ -974,6 +1003,28 @@ impl Session {
                 Err(why) => tracing::error!(%why, "XeSS unavailable, using FidelityFX"),
             }
         }
+        if backend != Upscaler::ApexNr {
+            self.apex = None;
+            self.apex_rr = false;
+        } else {
+            let reconstruct = apex_rr();
+            self.apex_rr = reconstruct;
+            let mode = match quality {
+                Fsr4Preset::NativeAA => pengvin_gpu::external::apex::Quality::Native,
+                Fsr4Preset::UltraQuality | Fsr4Preset::Custom(77..) => pengvin_gpu::external::apex::Quality::UltraQuality,
+                Fsr4Preset::Quality | Fsr4Preset::Custom(67..) => pengvin_gpu::external::apex::Quality::Quality,
+                Fsr4Preset::Balanced | Fsr4Preset::Custom(59..) => pengvin_gpu::external::apex::Quality::Balanced,
+                Fsr4Preset::Performance | Fsr4Preset::Custom(50..) => pengvin_gpu::external::apex::Quality::Performance,
+                Fsr4Preset::UltraPerformance | Fsr4Preset::Custom(_) => pengvin_gpu::external::apex::Quality::UltraPerformance,
+            };
+            match pengvin_gpu::external::apex::Upscaler::new(mode, description.flags, render, description.max_output, reconstruct) {
+                Ok(engine) => self.apex = Some(engine),
+                Err(why) => {
+                    tracing::error!(%why, "Apex NR SR unavailable, using FidelityFX");
+                    self.apex = None;
+                }
+            }
+        }
         if backend != Upscaler::Dlss {
             self.dlss = None;
         } else if let Some(files) = SELECTION.get().map(|s| &s.dlss).or(crate::settings::settings().dlss.as_ref())
@@ -1042,7 +1093,9 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
     let mut title = unsafe { desc.cast::<DispatchUpscale>().read() };
     let (requested, quality, models) = selected();
     let backend = if quality == ctx.quality { requested } else { session.last.unwrap_or(requested) };
-    let changed = session.last != Some(backend) || (quality == ctx.quality && backend == Upscaler::Dlss && session.models != models);
+    let changed = session.last != Some(backend)
+        || (quality == ctx.quality && backend == Upscaler::Dlss && session.models != models)
+        || (quality == ctx.quality && backend == Upscaler::ApexNr && session.apex_rr != apex_rr());
     collect_detached();
     session.collect_retired();
     if changed {
@@ -1066,7 +1119,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
         title.settings[4] |= 1;
     }
     let amd = &session.amd;
-    if changed || remade || pengvin_gpu::upscaler::dispatch().provider() == pengvin_gpu::upscaler::Provider::Xess {
+    if changed || remade || matches!(pengvin_gpu::upscaler::dispatch().provider(), pengvin_gpu::upscaler::Provider::Xess | pengvin_gpu::upscaler::Provider::ApexNr) {
         session.fsr = pengvin_gpu::upscaler::fsr(&amd.name, amd.model, Some(ctx.quality.short_name()));
     }
     let mut amd_handle = amd.handle as *mut c_void;
@@ -1108,6 +1161,7 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
     }
     let mut code = PARAMETER;
     let dlss = &mut session.dlss;
+    let apex = &mut session.apex;
     // PengVIn's images are in GENERAL: AMD's API takes a read state as a read-only layout, and COMMON is GENERAL.
     let read = COMMON;
     // The title passes exposure only without auto exposure, and the masks only when its own switch is on: FSR 4 sets both, else null.
@@ -1120,18 +1174,45 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
         reset,
         pre_exposure: f(3),
         frame_ms: f(2),
-        camera: dlss.as_ref().filter(|upscaler| upscaler.needs_camera()).and_then(|_| pengvin_runtime::script_hook::camera()),
+        camera: (dlss.as_ref().is_some_and(|upscaler| upscaler.needs_camera())
+            || apex.as_ref().is_some_and(|upscaler| upscaler.needs_camera()))
+            .then(pengvin_runtime::script_hook::camera)
+            .flatten(),
         near: f(5),
         far: f(6),
         fov: f(7),
     };
     let generation_reset = std::cell::Cell::new(reset || changed);
+    let active_provider = if dlss.is_some() {
+        pengvin_gpu::upscaler::Provider::Dlss
+    } else if apex.is_some() {
+        pengvin_gpu::upscaler::Provider::ApexNr
+    } else {
+        fsr
+    };
     let done = pengvin_gpu::external::upscale(
         title.list.cast_const(),
         [r(0), r(1), r(2), r(6)],
         [r(3), r(4), r(5)],
-        if dlss.is_some() { pengvin_gpu::upscaler::Provider::Dlss } else { fsr },
+        active_provider,
         |u| {
+            if let Some(upscaler) = apex.as_mut() {
+                match upscaler.record(u, &frame) {
+                    Ok((path, reconstructed)) => {
+                        if reconstructed {
+                            pengvin_gpu::upscaler::apex_rr(&path, ctx.quality.short_name());
+                        } else {
+                            pengvin_gpu::upscaler::apex_nr(&path, ctx.quality.short_name());
+                        }
+                        code = OK;
+                        return true;
+                    }
+                    Err(why) => {
+                        tracing::error!(%why, n, "Apex NR SR: could not record an upscaling; AMD's upscaler runs this context from here on");
+                        *apex = None;
+                    }
+                }
+            }
             if let Some(upscaler) = dlss.as_mut() {
                 match upscaler.record(u, &frame) {
                     Ok(active) => {
@@ -1169,7 +1250,9 @@ extern "win64" fn ffxDispatch(context: *mut *mut c_void, desc: *mut Header) -> u
                 ],
                 ..title
             };
-            if backend == Upscaler::Dlss && pengvin_gpu::upscaler::dispatch().provider() == pengvin_gpu::upscaler::Provider::Dlss {
+            if (backend == Upscaler::Dlss && pengvin_gpu::upscaler::dispatch().provider() == pengvin_gpu::upscaler::Provider::Dlss)
+                || (backend == Upscaler::ApexNr && pengvin_gpu::upscaler::dispatch().provider() == pengvin_gpu::upscaler::Provider::ApexNr)
+            {
                 dispatch.settings[4] |= 1;
                 generation_reset.set(true);
             }
@@ -1299,8 +1382,9 @@ mod tests {
 
     fn session() -> Session {
         Session {
-            amd: provider(0), retired: Vec::new(), checked: 0, dlss: None, intel: None,
-            last: None, models: Models::default(), fsr: pengvin_gpu::upscaler::Provider::Fsr4,
+            amd: provider(0), retired: Vec::new(), checked: 0, dlss: None, apex: None,
+            apex_rr: false, intel: None, last: None, models: Models::default(),
+            fsr: pengvin_gpu::upscaler::Provider::Fsr4,
         }
     }
 

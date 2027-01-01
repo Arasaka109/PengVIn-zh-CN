@@ -3,7 +3,7 @@ use pengvin_shader_abi::HostGfx;
 use super::context::{Subgroups, UmFeatures, VkContext};
 use super::image::FormatSupport;
 use super::ffi::{
-    VK_DRIVER_ID_MESA_NVK, VK_DRIVER_ID_MESA_RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY,
+    VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA, VK_DRIVER_ID_MESA_NVK, VK_DRIVER_ID_MESA_RADV, VK_DRIVER_ID_NVIDIA_PROPRIETARY,
     VK_MEMORY_HEAP_DEVICE_LOCAL_BIT,
     VK_MEMORY_PROPERTY_DEVICE_LOCAL_BIT, VK_MEMORY_PROPERTY_HOST_CACHED_BIT,
     VK_MEMORY_PROPERTY_HOST_VISIBLE_BIT, VK_MEMORY_PROPERTY_LAZILY_ALLOCATED_BIT,
@@ -19,6 +19,8 @@ pub(super) const GFX10_1: u32 = 0x0a01;
 const GFX11_0: u32 = 0x0b00;
 const GFX11_5: u32 = 0x0b05;
 const TURING: u32 = 75;
+/// Patched ANV's answer in place of an AMD generation. Its programs are translated as for `Gfx10_3`.
+pub(super) const INTEL_ARC: u32 = 0x8000;
 
 static GFX11_NATIVE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
@@ -195,9 +197,9 @@ impl PoolPolicy {
         let rules = driver::rules(driver_id);
         policy.spill_types =
             SpillTypes::from_flags(memory_type_flags, rules.spills_to_system_only_memory);
-        // NVK exposes device views but still needs a budget for streamed textures.
-        policy.spill_textures_on_budget =
-            rules.spills_textures_on_budget && (!unified_memory || driver_id == VK_DRIVER_ID_MESA_NVK);
+        // NVK and ANV have device views but still need a budget for streamed textures.
+        policy.spill_textures_on_budget = rules.spills_textures_on_budget
+            && (!unified_memory || matches!(driver_id, VK_DRIVER_ID_MESA_NVK | VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA));
         for (slot, &size) in policy.heap_headroom.iter_mut().zip(heap_sizes.iter().take(16)) {
             *slot = rules.headroom.bytes_for(size);
         }
@@ -314,7 +316,7 @@ pub fn driver_runs_neural_reconstruction(driver: u32) -> bool {
 }
 
 pub fn driver_maps_title_memory(driver: u32, memory: &VkPhysicalDeviceMemoryProperties) -> bool {
-    driver == VK_DRIVER_ID_MESA_RADV && identity_type(memory).is_some()
+    matches!(driver, VK_DRIVER_ID_MESA_RADV | VK_DRIVER_ID_INTEL_OPEN_SOURCE_MESA) && identity_type(memory).is_some()
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -965,6 +967,7 @@ pub struct ConsoleFeatures {
     pub rect_list: bool,
     pub memory_wait: bool,
     pub generation: bool,
+    pub intel: bool,
 }
 
 impl ConsoleFeatures {
@@ -973,11 +976,12 @@ impl ConsoleFeatures {
             rect_list: f.rect_list == VK_PRIMITIVE_TOPOLOGY_RECT_LIST_RADV,
             memory_wait: f.memory_wait,
             generation: f.gfx_version != 0,
+            intel: f.gfx_version == INTEL_ARC,
         }
     }
 
     const fn all(self) -> bool {
-        self.rect_list && self.memory_wait && self.generation
+        self.intel || self.rect_list && self.memory_wait && self.generation
     }
 
     fn missing(self) -> String {
@@ -1438,7 +1442,8 @@ impl Host {
             sparse_images: ctx.sparse_images,
             provider,
             unified,
-            descriptors: Descriptors::of(unified.is_some(), ctx.portable),
+            // An Intel card can't read AMD's descriptors.
+            descriptors: Descriptors::of(unified.is_some_and(|f| f.gfx_version != INTEL_ARC), ctx.portable),
             title_memory,
             no_arena,
             address_mode,
@@ -1464,8 +1469,10 @@ impl Host {
             ash::vk::PhysicalDeviceType::VIRTUAL_GPU => 1,
             _ => 0,
         };
+        // An Arc card comes after the AMD and NVIDIA cards of its kind, whatever its memory.
+        let before_arc = properties.vendor_id != pengvin_core::gpu::INTEL;
         let local_mib = Self::local_vram_mib(memory);
-        ((kind as u64) << 48) | local_mib.min((1 << 48) - 1)
+        ((kind as u64) << 48) | (u64::from(before_arc) << 47) | local_mib.min((1 << 47) - 1)
     }
 
     pub fn unified_memory(&self) -> bool {
@@ -1473,7 +1480,12 @@ impl Host {
     }
 
     pub fn compresses_card_only(&self) -> bool {
-        self.unified.is_some_and(|f| f.gfx_version >= 0x0c00)
+        self.unified.is_some_and(|f| f.gfx_version >= 0x0c00) && !self.intel()
+    }
+
+    /// An Intel card on patched ANV.
+    pub fn intel(&self) -> bool {
+        self.unified.is_some_and(|f| f.gfx_version == INTEL_ARC)
     }
 
     pub fn shares_depth(&self) -> bool {
@@ -1511,7 +1523,7 @@ impl Host {
     ) -> Result<HostGfx, Refusal> {
         match unified {
             Some(f) if ConsoleFeatures::of(f).all() => {
-                HostGfx::from_version(f.gfx_version)
+                HostGfx::from_version(if f.gfx_version == INTEL_ARC { 0x0a03 } else { f.gfx_version })
                     .ok_or(Refusal::UnknownGeneration(f.gfx_version))
             }
             Some(f) => Err(Refusal::NoUnifiedMemory(Some(ConsoleFeatures::of(f)))),
@@ -1571,7 +1583,7 @@ impl Host {
             nir: self.nir,
             recode: self.recode,
             native_mix_f16: self.native_mix_f16,
-            turns: self.unified.is_some(),
+            turns: self.unified.is_some() && !self.intel(),
             f2i_sat: self.native_mix_f16,
             rtz_f32: self.native_mix_f16,
             quad_mask_word: !self.provider.quad_mask_on_card,

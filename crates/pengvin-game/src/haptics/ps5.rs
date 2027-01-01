@@ -1,5 +1,4 @@
-//! What the title asks of the pad where its PS5 build asks for something else. As there while a DualSense plays the
-//! haptics, and as before for every other pad.
+//! Use the PS5's engine and motor effects while a DualSense or Steam Controller plays HD haptics.
 //!
 //! Found by Chris346logo/dualsense-ps5-parity 1.3 (GPL-3.0-or-later), and the layers by a-elkaim for larp and swad231 for
 //! VODKA (GPL-3.0).
@@ -82,7 +81,8 @@ extern "win64" fn engine(class: u32) -> usize {
     let Some(keys) = KEYS.get(index).copied().flatten() else {
         return 0;
     };
-    if super::felt() {
+    // The engine lookup can precede the first waveform that wakes the grips.
+    if super::dualsense_felt() || super::steam_capture() {
         let found = find(keys.ps5);
         if TOLD.fetch_or(1 << index, Ordering::Relaxed) & 1 << index == 0 {
             tracing::info!(class, found = found != 0, "haptics: the PS5's engine settings");
@@ -120,7 +120,7 @@ pub(super) fn muted() -> bool {
     matches!(player_strength(), Some(0.0 | 0.00001))
 }
 
-/// Has the title play its haptics' extra layers, or not. Only the haptics' worker calls it.
+/// Switch the title's extra haptic layers from the input poll alone.
 pub(super) fn play_layers(on: bool) {
     if !HAS_LAYERS.load(Ordering::Acquire) || LAYERS_PLAY.swap(on, Ordering::Relaxed) == on {
         return;
@@ -139,7 +139,7 @@ pub(super) fn play_layers(on: bool) {
 }
 
 extern "win64" fn shake(duration: i32, strength: f32, delay: i32) -> usize {
-    if !super::felt() {
+    if !super::mixing_motors() {
         // SAFETY: set before the title could get here.
         let shake = unsafe { function::<Shake>(SHAKE_WAS.load(Ordering::Acquire)) };
         return shake(duration, strength, delay);
@@ -152,7 +152,7 @@ extern "win64" fn shake(duration: i32, strength: f32, delay: i32) -> usize {
 }
 
 extern "win64" fn track(duration: i32, strength: f32) -> usize {
-    if super::felt() {
+    if super::mixing_motors() {
         return 0;
     }
     // SAFETY: set before the title could get here.
@@ -172,7 +172,7 @@ fn split_levels(strength: f32) -> (f32, f32) {
 }
 
 extern "win64" fn split(motors: *mut u8, strength: f32) {
-    if !super::felt() {
+    if !super::mixing_motors() {
         // SAFETY: set before the title could get here.
         let split = unsafe { function::<Split>(SPLIT_WAS.load(Ordering::Acquire)) };
         return split(motors, strength);
@@ -202,7 +202,7 @@ pub(super) unsafe fn install(base: usize, size: usize) {
     for (what, at, entry, addresses, hook, was) in places {
         // SAFETY: whole instructions at the start of an idle function, compared first, and the hook has its signature.
         match unsafe { detour(base + at, entry, addresses, hook, was) } {
-            Ok(()) => tracing::info!(what, "haptics: as on the PS5 with a DualSense"),
+            Ok(()) => tracing::info!(what, "haptics: PS5 effects for DualSense and Steam Controller"),
             Err(error) => tracing::warn!(what, %error, "haptics: stays as on the Xbox"),
         }
     }

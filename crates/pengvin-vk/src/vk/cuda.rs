@@ -7,7 +7,9 @@ use ash::vk::CuModuleCreateInfoNVX;
 use sha2::{Digest, Sha256};
 
 use super::ffi::{
-    PFN_vkGetDeviceProcAddr, PFN_vkGetInstanceProcAddr, PFN_vkVoidFunction, VkDevice, VkInstance, VkResult, load_device_fn,
+    PFN_vkAllocateMemory, PFN_vkGetDeviceProcAddr, PFN_vkGetInstanceProcAddr, PFN_vkVoidFunction,
+    VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT, VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO, VkDevice, VkDeviceMemory,
+    VkInstance, VkMemoryAllocateFlagsInfo, VkMemoryAllocateInfo, VkResult, load_device_fn,
 };
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -255,6 +257,7 @@ type CreateModule =
 
 static DRIVER: OnceLock<Driver> = OnceLock::new();
 static CREATE_MODULE: AtomicUsize = AtomicUsize::new(0);
+static ALLOCATE: AtomicUsize = AtomicUsize::new(0);
 
 pub(super) type Lookup = (PFN_vkGetInstanceProcAddr, PFN_vkGetDeviceProcAddr);
 
@@ -285,9 +288,42 @@ fn ours(name: *const c_char, found: Option<PFN_vkVoidFunction>) -> Option<PFN_vk
             CREATE_MODULE.store(found as usize, Ordering::Release);
             create_module as *const ()
         }
+        b"vkAllocateMemory" => {
+            ALLOCATE.store(found as usize, Ordering::Release);
+            allocate as *const ()
+        }
         _ => return Some(found),
     };
     Some(unsafe { std::mem::transmute::<*const (), PFN_vkVoidFunction>(replaced) })
+}
+
+/// DLSS reads its exposure of the last frame before it has written one. With zeros there it gives the picture it gives on
+/// NVIDIA's driver.
+unsafe extern "system" fn allocate(
+    device: VkDevice,
+    info: *const VkMemoryAllocateInfo,
+    allocator: *const std::ffi::c_void,
+    memory: *mut VkDeviceMemory,
+) -> VkResult {
+    let make = unsafe { std::mem::transmute::<usize, PFN_vkAllocateMemory>(ALLOCATE.load(Ordering::Acquire)) };
+    let asked = unsafe { &*info };
+    let mut flags = VkMemoryAllocateFlagsInfo {
+        sType: VK_STRUCTURE_TYPE_MEMORY_ALLOCATE_FLAGS_INFO,
+        pNext: std::ptr::null(),
+        flags: 0,
+        deviceMask: 0,
+    };
+    let theirs = asked.pNext.cast::<VkMemoryAllocateFlagsInfo>();
+    if !theirs.is_null() {
+        // a chain may hold flags only once, and imported memory may not be zeroed: any other chain stays as it is
+        if unsafe { (*theirs).sType != flags.sType || !(*theirs).pNext.is_null() } {
+            return unsafe { make(device, info, allocator, memory) };
+        }
+        flags = unsafe { theirs.read() };
+    }
+    flags.flags |= VK_MEMORY_ALLOCATE_ZERO_INITIALIZE_BIT_EXT;
+    let zeroed = VkMemoryAllocateInfo { pNext: (&raw const flags).cast(), ..*asked };
+    unsafe { make(device, &zeroed, allocator, memory) }
 }
 
 unsafe extern "system" fn create_module(

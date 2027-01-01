@@ -114,6 +114,11 @@ fn gpu(dir: PathBuf) -> Option<Gpu> {
     })
 }
 
+/// Intel's Arc B cards. The same graphics inside a processor have the machine's RAM and other numbers.
+pub fn arc_b(vendor: u32, device: u32) -> bool {
+    vendor == INTEL && device & 0xff00 == 0xe200
+}
+
 impl Gpu {
     pub fn device_id(&self) -> Option<u32> {
         hex(&self.device).and_then(|id| u32::try_from(id).ok())

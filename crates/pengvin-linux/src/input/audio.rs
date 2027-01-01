@@ -8,6 +8,7 @@ use std::time::{Duration, Instant};
 use super::pad::{Found, Kind};
 
 pub mod dualsense;
+pub mod feel;
 
 pub fn usb_card(sys: &Path, pad: &Found) -> Option<u32> {
     if !pad.is_usb() || !matches!(pad.kind, Kind::DualSense | Kind::DualSenseEdge) {

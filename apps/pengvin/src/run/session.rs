@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 
 use crate::benchmark::{
     Clock, EventKind, Evidence, RouteHash, RunId, RunOutcome, Segment, Statistics, cli, export,
-    provenance, stats,
+    provenance, stats, track, TrackRun,
 };
 
 use super::TitleHandoff;
@@ -45,7 +45,7 @@ impl Asked {
 
 pub enum Setup<'a> {
     Skip,
-    /// `play`: not a `--bench` or `--scene` run.
+    /// `play`: not a `--bench`, `--scene` or `--benchmark-mod` run.
     Gameplay { reporter: &'a Reporter, play: bool },
     Benchmark(&'a Reporter),
     Tuning,
@@ -306,6 +306,9 @@ pub(crate) enum RouteSelection<'a> {
 struct SessionFile {
     session_id: String,
     route_path: PathBuf,
+    /// The track's passes as they were before the run.
+    #[serde(skip)]
+    passes: Option<Vec<pengvin_core::virage::Pass>>,
     system: crate::benchmark::Provenance,
     settings: provenance::LaunchSnapshot,
     runs: Vec<SessionRun>,
@@ -369,6 +372,14 @@ impl SessionFile {
             clock: Clock::Monotonic,
             provenance: self.system.clone(),
             events: Vec::new(),
+            track: self.passes.clone().map(|passes| TrackRun {
+                passes,
+                max_background_cpu_percent: track::MAX_BACKGROUND_CPU,
+                max_background_gpu_percent: track::MAX_BACKGROUND_GPU,
+                title_settings_sha256: None,
+                load: Vec::new(),
+                host_failure: None,
+            }),
         }
     }
 }
@@ -507,6 +518,9 @@ pub(crate) struct BenchmarkHost<'a> {
     reporter: &'a Reporter,
     presentation: ResultsPresentation,
     pub(crate) stream_samples: bool,
+    /// What the host gathers during a VIrage track's run.
+    pub(crate) track: Arc<Mutex<track::Gathered>>,
+    pub(crate) limits: track::Limits,
     clock: Mutex<HostClock>,
     state: Mutex<HostState>,
 }
@@ -665,9 +679,13 @@ impl<'a> BenchmarkHost<'a> {
             RouteSelection::BuiltIn => PathBuf::new(),
             RouteSelection::Manual(path) => path.to_owned(),
         };
+        let passes = pengvin_core::virage::is_track(&route_path)
+            .then(|| pengvin_core::virage::load(&route_path).ok())
+            .flatten();
         let file = SessionFile {
             session_id,
             route_path,
+            passes,
             system,
             settings,
             runs: Vec::new(),
@@ -680,6 +698,8 @@ impl<'a> BenchmarkHost<'a> {
             reporter,
             presentation: ResultsPresentation::default(),
             stream_samples: false,
+            track: Arc::default(),
+            limits: track::Limits { cpu: track::MAX_BACKGROUND_CPU, gpu: track::MAX_BACKGROUND_GPU },
             clock: Mutex::default(),
             state: Mutex::new(HostState {
                 file,
@@ -705,6 +725,11 @@ impl<'a> BenchmarkHost<'a> {
 
     pub(crate) fn wire(&self, title: &mut Spec<TitleHandoff>) {
         self.link.wire(title, self.presentation, false);
+    }
+
+    /// The host's clock origin, which the events' times count from.
+    pub(crate) fn origin_ns(&self) -> u64 {
+        self.link.origin_ns
     }
 
     fn clock(&self) -> std::sync::MutexGuard<'_, HostClock> {
@@ -832,6 +857,9 @@ impl<'a> BenchmarkHost<'a> {
             && !matches!(event.kind, EventKind::RunEnded { .. } | EventKind::Flush { .. })
         {
             self.reporter.evidence(std::slice::from_ref(event));
+        }
+        if let Message::BenchmarkEvent { event } = payload {
+            self.track.lock().unwrap_or_else(|e| e.into_inner()).watch.heard(&event.kind, std::time::Instant::now());
         }
         match payload {
             Message::BenchmarkEvent { event } => {
@@ -1006,6 +1034,18 @@ impl<'a> BenchmarkHost<'a> {
             child::stopped(),
             elapsed,
         );
+        if evidence.track.is_some() {
+            let failure = self
+                .track
+                .lock()
+                .unwrap_or_else(|e| e.into_inner())
+                .watch
+                .stopped
+                .or_else(|| track::host_failure(&evidence, status, stop));
+            if let Some(run) = &mut evidence.track {
+                run.host_failure = failure.map(str::to_owned);
+            }
+        }
         let measured = stats::measured_window(&evidence);
         for event in &mut evidence.events {
             if let EventKind::FocusRun { losses } = &mut event.kind {
@@ -1027,6 +1067,20 @@ impl<'a> BenchmarkHost<'a> {
     fn publish(&self, state: &mut HostState, mut evidence: Evidence, status: cli::Status) {
         let shader_object_cache = state.file.runs.last().and_then(|run| run.shader_object_cache.clone());
         evidence.provenance.record_shader_object_cache(shader_object_cache);
+        if evidence.track.is_some() {
+            let failure = track::host_failure(&evidence, status, None);
+            let gathered = self.track.lock().unwrap_or_else(|e| e.into_inner());
+            if let Some(run) = &mut evidence.track {
+                run.max_background_cpu_percent = self.limits.cpu;
+                run.max_background_gpu_percent = self.limits.gpu;
+                run.load.clone_from(&gathered.load);
+                run.title_settings_sha256.clone_from(&gathered.title_settings_sha256);
+                // A run that never had an attempt has no one else to name its failure.
+                if run.host_failure.is_none() && matches!(status, cli::Status::HostBusy | cli::Status::PrecompileFailed | cli::Status::Cancelled) {
+                    run.host_failure = failure.map(str::to_owned);
+                }
+            }
+        }
         let path = self.directory.join(export_name(&evidence.run_id.0));
         let report = cli::report(evidence);
         let run = state
@@ -1049,6 +1103,18 @@ impl<'a> BenchmarkHost<'a> {
                 run.state = ResultsExport::Saved;
                 run.path = Some(path);
                 let mut code = cli::exit_code(status);
+                if let Some(track) = stats::track(&report.evidence) {
+                    // VIrage's exit codes and run files.
+                    code = track.exit_code();
+                    let files = self.directory.join(&report.evidence.run_id.0);
+                    if let Err(error) = track::write_files(&files, &report.evidence) {
+                        let failure = cli::tool_failure(format!("{}: {error}", files.display()));
+                        code = failure.code();
+                        self.reporter.refused(&[failure]);
+                    } else {
+                        self.reporter.note(&format!("track run files: {}", files.display()));
+                    }
+                }
                 if let Some(destination) = self.destination
                     && let Err(error) = export::write(&report, destination)
                 {

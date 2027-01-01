@@ -20,6 +20,12 @@ pub struct Home {
 }
 
 impl Home {
+    pub(crate) fn accepts_builds(&self) -> bool {
+        std::fs::read(self.dir.join("run-limits"))
+            .ok()
+            .and_then(|b| serde_json::from_slice::<serde_json::Value>(&b).ok())
+            .is_some_and(|v| v["shared_builds"] == true)
+    }
     pub fn project() -> Self {
         Self {
             dir: pengvin_core::paths::data_home().join("research"),
@@ -108,6 +114,28 @@ impl Store {
         )?)
     }
 
+    pub fn catalog_version(&self) -> Result<(i64, i64)> {
+        Ok(self.db.query_row(
+            "SELECT coalesce(max(seq),0),count(*) FROM events
+             WHERE kind IN ('study','approve','stop','schedule','grant','revoke','finish')
+             AND (expires IS NULL OR expires>?)
+             AND NOT EXISTS (SELECT 1 FROM missing WHERE missing.id=events.id)",
+            [now() as i64],
+            |row| Ok((row.get(0)?, row.get(1)?)),
+        )?)
+    }
+
+    pub fn last_sync(&self) -> Result<Option<u64>> {
+        Ok(self
+            .db
+            .query_row(
+                "SELECT CAST(value AS INTEGER) FROM metadata WHERE name='last_sync'",
+                [],
+                |row| row.get(0),
+            )
+            .optional()?)
+    }
+
     pub fn high(&self) -> Result<i64> {
         Ok(self
             .db
@@ -191,6 +219,8 @@ impl Store {
             Action::Grant(g) => Some(g.until),
             Action::Revoke { .. } => Some(event.time + 31 * crate::DAY),
             Action::Study(s) => Some(s.until + 14 * crate::DAY),
+            Action::Finding { .. } => Some(event.time + 14 * crate::DAY),
+            Action::Build { .. } => Some(event.time + 7 * crate::DAY),
             Action::Withdraw { parcel } => {
                 self.db.execute(
                     "UPDATE events SET expires=0 WHERE id=? AND author=? AND kind='parcel'",

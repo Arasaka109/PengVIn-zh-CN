@@ -665,6 +665,13 @@ commit `d4e4040e2c9a9aeb26aa9022571a32876c5b9371`, GPL-3.0-or-later, on
 `rad:z2K8fticzSEZb5PF9YDFk2GHY3V3b`), cherry-picked onto PengVIn main with the one conflict
 against the host-window rework resolved by keeping both guards.
 
+## VIrage benchmark tracks and runner
+
+`config/routes/virage/` holds the track files of VIrage v0.7.3 (commit `1e32ffd`,
+GPL-3.0), unchanged. `crates/pengvin-core/src/virage.rs`
+is ported from its `virage/track_config.py`, `crates/pengvin-runtime/src/route/virage.rs` and
+`route/virage/boot.rs` from `crates/virage/src/{flight,boot}.rs`, and the track statistics, load
+limits and run files of `apps/pengvin/src/benchmark/track.rs` from `virage/record.py`.
 ## Experimental FP8 frame generation on GFX11.0 (sn0w's Radicle patch)
 
 The FP8 emulation for ML frame generation on RDNA 3 in `patches/mesa.patch`

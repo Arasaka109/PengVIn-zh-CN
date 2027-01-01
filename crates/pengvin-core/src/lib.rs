@@ -15,3 +15,5 @@ pub mod picture;
 pub mod save_picker;
 pub mod switch;
 pub mod mesa;
+pub mod updates;
+pub mod virage;

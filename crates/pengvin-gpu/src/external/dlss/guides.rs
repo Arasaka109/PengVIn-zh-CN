@@ -21,6 +21,7 @@ pengvin_core::switch!(
 );
 
 static USERS: AtomicUsize = AtomicUsize::new(0);
+static APEX_RR: AtomicUsize = AtomicUsize::new(0);
 /// The frame from which on nobody has asked for the materials.
 static ASKED: AtomicU64 = AtomicU64::new(0);
 const ASKED_FRAMES: u64 = 30;
@@ -177,10 +178,11 @@ impl Borrowed {
 
 pub(super) fn take(u: &Upscale, frame: &Frame, raw: &RawFrame) -> Option<Inputs> {
     let dispatch = crate::external::upscaler_dispatches();
+    let motion_image = u.inputs.as_ref().map_or(u.motion.image, |[_, m, _]| m.image);
     let material = *materials().iter().rev().find(|m| {
         dispatch.wrapping_sub(m.sequence) <= 1
             && m.depth.contains(&u.depth.image)
-            && m.motion.1 == u.motion.image
+            && m.motion.1 == motion_image
     })?;
     if u.depth.image == 0
         || u.motion.image == 0
@@ -344,11 +346,27 @@ fn take_with_hit<T, M>(
     Some((inputs, hit.image.clone()))
 }
 
+pub(in crate::external) struct ApexRrGuard;
+
+impl ApexRrGuard {
+    pub(in crate::external) fn new() -> Self {
+        APEX_RR.fetch_add(1, Ordering::Relaxed);
+        Self
+    }
+}
+
+impl Drop for ApexRrGuard {
+    fn drop(&mut self) {
+        APEX_RR.fetch_sub(1, Ordering::Relaxed);
+    }
+}
+
 pub(crate) fn native_enabled() -> bool {
     enabled()
-        && backend::get()
-            .and_then(|vk| vk.ctx.ngx.as_ref())
-            .is_some_and(|d| d.reconstruction)
+        && (APEX_RR.load(Ordering::Relaxed) != 0
+            || backend::get()
+                .and_then(|vk| vk.ctx.ngx.as_ref())
+                .is_some_and(|d| d.reconstruction))
 }
 
 fn guide(ctx: &'static VkContext, size: [u32; 2], format: VkFormat) -> Result<Arc<OwnImage>, String> {
@@ -412,14 +430,14 @@ pub(crate) fn capture_hit(
     Some(())
 }
 
-pub(super) struct Native {
+pub(in crate::external) struct Native {
     _tracking: Tracking,
     materials: Option<([u32; 2], [Arc<OwnImage>; 3])>,
     distance: Option<([u32; 2], Arc<OwnImage>)>,
 }
 
 impl Native {
-    pub(super) fn new() -> Self {
+    pub(in crate::external) fn new() -> Self {
         Self {
             _tracking: track(),
             materials: None,
@@ -466,10 +484,20 @@ impl Native {
         Ok(Some(Reconstruction {
             materials: outputs.each_ref().map(|image| NgxImageViewInfoVk::from(image.as_ref())),
             hit_distance: Some(NgxImageViewInfoVk::from(distance.as_ref())),
+            depth: None,
             guide_bytes: into.iter().map(|image| image.allocation_bytes).sum(),
             view: inputs.view,
             projection: inputs.projection,
         }))
+    }
+
+    pub(in crate::external) fn prepare_apex(
+        &mut self,
+        u: &Upscale,
+        frame: &Frame,
+    ) -> Result<Option<Reconstruction>, String> {
+        let raw = super::raw_frame(u, frame, [0.0; 2])?;
+        self.prepare_inner(u, frame, &raw, false)
     }
 
     pub(super) fn prepare(
@@ -478,13 +506,25 @@ impl Native {
         frame: &Frame,
         raw: &RawFrame,
     ) -> Result<Option<Reconstruction>, String> {
+        self.prepare_inner(u, frame, raw, true)
+    }
+
+    fn prepare_inner(
+        &mut self,
+        u: &Upscale,
+        frame: &Frame,
+        raw: &RawFrame,
+        allow_one_pass: bool,
+    ) -> Result<Option<Reconstruction>, String> {
         let size = frame.render;
         let materials = || take(u, frame, raw);
         let (inputs, hit) = if reflections::reconstructs() {
             let Some(mut inputs) = materials() else {
                 return Ok(None);
             };
-            if let Some(data) = self.in_one_pass(u, frame, &inputs)? {
+            if allow_one_pass
+                && let Some(data) = self.in_one_pass(u, frame, &inputs)?
+            {
                 sync::hold(u.cmd, inputs);
                 return Ok(Some(data));
             }
@@ -492,7 +532,8 @@ impl Native {
             (inputs, hit)
         } else if rr::active(Part::Reflections) && !reflections::full() {
             let dispatch = crate::external::upscaler_dispatches();
-            let Some((inputs, hit)) = take_with_hit(&HIT, dispatch, u.motion.image, size, materials)
+            let motion_image = u.inputs.as_ref().map_or(u.motion.image, |[_, m, _]| m.image);
+            let Some((inputs, hit)) = take_with_hit(&HIT, dispatch, motion_image, size, materials)
             else {
                 return Ok(None);
             };
@@ -531,9 +572,15 @@ impl Native {
                 [size[0].div_ceil(8), size[1].div_ceil(8), 1],
             )
         };
+        let merged_depth = inputs
+            .resources
+            ._merged
+            .as_ref()
+            .map(|merged| NgxImageViewInfoVk::from(merged.depth.as_ref()));
         let data = Reconstruction {
             materials: outputs.each_ref().map(|i| NgxImageViewInfoVk::from(i.as_ref())),
             hit_distance: hit.as_deref().map(NgxImageViewInfoVk::from),
+            depth: merged_depth,
             guide_bytes: outputs.iter().chain(&hit).map(|i| i.allocation_bytes).sum(),
             view: inputs.view,
             projection: inputs.projection,

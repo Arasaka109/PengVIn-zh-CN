@@ -304,6 +304,10 @@ pub struct PresentTiming {
     pub hud_cpu_present_ns: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub hud_gpu_compose_ns: Option<u64>,
+    /// When the host's present call was entered, on the run's clock (as `at_ns`, which is when
+    /// it returned).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub host_present_call_ns: Option<u64>,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

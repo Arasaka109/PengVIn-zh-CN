@@ -48,6 +48,15 @@ const SLOT_ROWS_CHANGED: usize = 5; // +0x28
 const OTHER_HASH: u32 = 0x4000;
 
 const FN_CTEXT_GET_RVA: usize = 0x375d280;
+/// Readies a made text, one put together from others, to be read: `(text)`.
+const FN_MADE_TEXT_READY_RVA: usize = 0xc3f380;
+/// Finds its words: `(text, words of its own)`.
+const FN_MADE_TEXT_FIND_RVA: usize = 0xc3f3e0;
+/// In it: its words, the hash they are found by, and whether they are its own copy.
+const MADE_TEXT_WORDS: usize = 0x10;
+const MADE_TEXT_HASH: usize = 0x28;
+const MADE_TEXT_STATE: usize = 0x2f;
+const MADE_TEXT_OWNS: u8 = 1;
 const FN_UIFLOW_TRIGGER_EVENT_RVA: usize = 0x4043390;
 const FN_POPULATE_TABS_RVA: usize = 0x23a5590;
 const FN_POPULATE_FOR_TAB_RVA: usize = 0x239d470;
@@ -168,6 +177,7 @@ menu_text! {
     H_OPT_DIAG = 0x5056_0609, c"Save Diagnostics";
     H_DESC_DIAG = 0x5056_060a, c"Writes system and settings details to pengvin-menu.log.";
     H_DIS_NEED_DLSS_ACTIVE = 0x5056_0704, c"Requires NVIDIA DLSS.";
+    H_DIS_NEED_APEX_ACTIVE = 0x5056_0739, c"Requires Apex NR.";
     H_DIS_NEED_FSR = 0x5056_0705, c"Requires AMD FSR.";
     H_DIS_BUILTIN_FIXED = 0x5056_0709, c"Requires upscaling.";
     H_DIS_NR_SETUP = 0x5056_0720, c"Install DLSSNR-AMD in Graphics Components and restart.";
@@ -176,8 +186,8 @@ menu_text! {
     H_DIS_NR_UPDATE = 0x5056_0723, c"Update DLSSNR-AMD in Graphics Components and restart.";
     H_DIS_FSR3_2X_ONLY = 0x5056_070b, c"This provider adds one frame per rendered frame.";
     H_DIS_UPS_OFF = 0x5056_070c, c"Requires upscaling.";
-    H_DIS_NEED_NO_RECONSTRUCTION = 0x5056_0729, c"DLSS Ray Reconstruction already does this.";
-    H_DIS_RECONSTRUCTION = 0x5056_0733, c"Not used with DLSS Ray Reconstruction.";
+    H_DIS_NEED_NO_RECONSTRUCTION = 0x5056_0729, c"Ray Reconstruction already does this.";
+    H_DIS_RECONSTRUCTION = 0x5056_0733, c"Not used with Ray Reconstruction.";
     H_DIS_REGENERATION = 0x5056_0734, c"Not used with AMD Ray Regeneration.";
     H_DIS_NEED_FSR4 = 0x5056_0718, c"Requires AMD FSR 4.";
     H_DIS_NEED_XEFG = 0x5056_0719, c"Requires Intel XeFG.";
@@ -360,6 +370,7 @@ pub(super) fn on_saves_tab() -> bool {
 static ORIG_ON_EXIT: AtomicUsize = AtomicUsize::new(0);
 static ORIG_UPDATE: AtomicUsize = AtomicUsize::new(0);
 static ORIG_CTEXT_GET: AtomicUsize = AtomicUsize::new(0);
+static ORIG_MADE_TEXT_READY: AtomicUsize = AtomicUsize::new(0);
 static ORIG_UIFLOW_TRIGGER: AtomicUsize = AtomicUsize::new(0);
 /// The pause menu's flow, as it last opened Settings (which the PengVIn entry opens too).
 static PAUSE_FLOW: AtomicUsize = AtomicUsize::new(0);
@@ -906,6 +917,30 @@ unsafe extern "win64" fn hk_ctext_get(ctx: usize, hash: u32, flag: u32) -> *cons
     orig(ctx, hash, flag)
 }
 
+/// The names of mods' own in texts that the title puts together, its TV's channel for one. The title
+/// has no such text, so it takes a copy of the name as if a script had given the words.
+unsafe extern "win64" fn hk_made_text_ready(text: usize) {
+    // SAFETY: the title hands in a text of its own to be readied.
+    let (words, hash) = unsafe { (*((text + MADE_TEXT_WORDS) as *const usize), *((text + MADE_TEXT_HASH) as *const u32)) };
+    if words == 0
+        && let Some(name) = pengvin_runtime::phone::label(hash)
+    {
+        let find: extern "win64" fn(usize, *const u8) -> usize =
+            unsafe { std::mem::transmute(GAME_BASE.load(Ordering::Relaxed) + FN_MADE_TEXT_FIND_RVA) };
+        let state = (text + MADE_TEXT_STATE) as *mut u8;
+        // SAFETY: as above; the name lives on, and the text keeps a copy of it. A copy of the text
+        // is found by its hash again, so the mark goes.
+        unsafe {
+            *state |= MADE_TEXT_OWNS;
+            find(text, name.as_ptr());
+            *state &= !MADE_TEXT_OWNS;
+        }
+        return;
+    }
+    let orig: extern "win64" fn(usize) = unsafe { std::mem::transmute(ORIG_MADE_TEXT_READY.load(Ordering::Acquire)) };
+    orig(text)
+}
+
 unsafe extern "win64" fn hk_uiflow_trigger_event(flow: usize, event_hash: u32) -> u8 {
     if event_hash == PAUSE_SETTINGS_EVENT && super::menu::pause_is_open() {
         PAUSE_FLOW.store(flow, Ordering::Release);
@@ -1041,6 +1076,14 @@ pub fn install(base: usize, cave_cursor: &mut usize) -> bool {
             false
         }
     };
+    if let Err(why) = pengvin_runtime::mods::start::chain_known_detour(
+        base + FN_MADE_TEXT_READY_RVA,
+        pengvin_runtime::mods::start::Start::new(9, 0x9709_8F39_DAEB_9724),
+        hk_made_text_ready as *const () as usize,
+        &ORIG_MADE_TEXT_READY,
+    ) {
+        super::log(&format!("hook made texts: not chained at {:#x}: {why}", base + FN_MADE_TEXT_READY_RVA));
+    }
     hook_inline_n("UIFlow::TriggerEvent", base + FN_UIFLOW_TRIGGER_EVENT_RVA, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x28], hk_uiflow_trigger_event as *const () as usize, &ORIG_UIFLOW_TRIGGER, cave_cursor);
     hook_inline_n("SettingsVM::PopulateTabs", base + FN_POPULATE_TABS_RVA, &[0x56, 0x57, 0x48, 0x83, 0xec, 0x58], hk_populate_tabs as *const () as usize, &ORIG_POPULATE_TABS, cave_cursor);
     hook_inline_n("SettingsItems::PopulateForTab", base + FN_POPULATE_FOR_TAB_RVA, &[0x41, 0x57, 0x41, 0x56, 0x41, 0x55, 0x41, 0x54], hk_populate_for_tab as *const () as usize, &ORIG_POPULATE_FOR_TAB, cave_cursor);

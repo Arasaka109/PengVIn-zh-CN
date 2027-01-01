@@ -31,6 +31,9 @@ const DRAIN_AGAIN: Duration = Duration::from_secs(20);
 /// once the frames that used it have ended, so one after the other gives back little while frames are slow.
 const DRAINS: u64 = 8;
 const DRAIN_EACH: u64 = 64 * MIB;
+/// How old the list of what lies in which block may get while blocks are emptied. Reading every texture for it takes
+/// tens of milliseconds, and a block being emptied takes nothing new, so an older list only misses what was not shown yet.
+const PLACES_AGAIN: Duration = Duration::from_secs(1);
 const RETURN_AGAIN: Duration = Duration::from_secs(10);
 const PASS_BYTES: u64 = 24 * MIB;
 const PASS_BYTES_NVK: u64 = 8 * MIB;
@@ -107,6 +110,9 @@ struct Homes {
     pass_bytes: u64,
     drains: Vec<Drain>,
     drained: HashMap<usize, Instant>,
+    /// The block and handle of every texture at rest, and when that was read.
+    places: Vec<(usize, u64)>,
+    places_read: Option<Instant>,
     returns_after: Option<Instant>,
     done: Done,
     told: Instant,
@@ -126,6 +132,8 @@ pub(super) fn start(front: &'static Front) {
         pass_bytes: if nvk { PASS_BYTES_NVK } else { PASS_BYTES },
         drains: Vec::new(),
         drained: HashMap::new(),
+        places: Vec::new(),
+        places_read: None,
         returns_after: None,
         done: Done::default(),
         told: Instant::now(),
@@ -174,7 +182,7 @@ impl Homes {
         self.choose(front, seen, now);
         if !self.drains.is_empty() {
             busy = true;
-            self.empty(front, &mut left);
+            self.empty(front, now, &mut left);
         }
         if TEXTURE_RETURN.on() && seen.spilled != 0 && !seen.squeezed() && self.returns_after.is_none_or(|after| now >= after) {
             busy |= self.bring_back(front, seen, &mut left);
@@ -253,13 +261,26 @@ impl Homes {
         }
     }
 
-    fn empty(&mut self, front: &Front, left: &mut u64) {
+    /// The textures at rest in the blocks being emptied.
+    fn inside(&mut self, front: &Front, now: Instant) -> HashMap<usize, Vec<(u64, Arc<HostTexture>)>> {
+        if self.places_read.is_none_or(|read| now.duration_since(read) >= PLACES_AGAIN) {
+            self.places_read = Some(now);
+            self.places.clear();
+            front.model.each_resting(|handle, t| self.places.extend(t.block().map(|block| (block, handle))));
+        }
         let mut inside: HashMap<usize, Vec<_>> = self.drains.iter().map(|drain| (drain.load.block, Vec::new())).collect();
-        for (handle, from) in front.model.resting(|t| t.block().is_some_and(|b| inside.contains_key(&b)) && !t.spilled() && t.settled()) {
-            if let Some(textures) = from.block().and_then(|b| inside.get_mut(&b)) {
-                textures.push((handle, from));
+        let blocks: Vec<usize> = inside.keys().copied().collect();
+        for &(block, handle) in self.places.iter().filter(|(block, _)| blocks.contains(block)) {
+            let at_rest = front.model.resting_at(handle).filter(|t| t.block() == Some(block) && !t.spilled() && t.settled());
+            if let (Some(texture), Some(textures)) = (at_rest, inside.get_mut(&block)) {
+                textures.push((handle, texture));
             }
         }
+        inside
+    }
+
+    fn empty(&mut self, front: &Front, now: Instant, left: &mut u64) {
+        let mut inside = self.inside(front, now);
         let drains: Vec<_> = self.drains.iter().map(|drain| (drain.load.block, drain.to_ram)).collect();
         let mut tries = PASS_TEXTURES;
         for (block, to_ram) in drains {

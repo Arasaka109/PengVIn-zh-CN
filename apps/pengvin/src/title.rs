@@ -363,9 +363,6 @@ fn discover(exe: &Path, mode: Mode) -> Result<Discovery<'_>> {
         if let Err(error) = pengvin_linux::thread::open_nursery() {
             tracing::warn!(%error, "threads started by background work keep its low priority");
         }
-        if let Err(error) = pengvin_linux::priority::ask(settings.title.docked_power) {
-            tracing::warn!(%error, "CPU priority was not asked for");
-        }
         if scene_run() {
             pengvin_core::cuts::offer_takes();
         }
@@ -378,6 +375,7 @@ fn discover(exe: &Path, mode: Mode) -> Result<Discovery<'_>> {
                 use pengvin_gpu::d3d12x::{pictures, witness, work};
                 work::open(dir.as_ref(), settings.dev.frame_work_images).map_err(anyhow::Error::msg)?;
                 witness::open(dir.as_ref()).map_err(anyhow::Error::msg)?;
+                pengvin_gpu::d3d12x::chain::open(dir.as_ref()).map_err(anyhow::Error::msg)?;
                 pictures::open(dir.as_ref()).map_err(anyhow::Error::msg)?;
                 offer(Take { name: "work", start: work::ask, busy: work::busy });
                 offer(Take { name: "pictures", start: pictures::ask, busy: pictures::busy });
@@ -496,7 +494,15 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     };
     let title_dir = exe.parent().unwrap_or(Path::new("."));
     let title = pengvin_hle::runtime::Title::from_dir(title_dir);
-    let storage = data_subdir(format!("{:08X}/storage", title.id))?;
+    // A VIrage track starts from an empty data folder, as VIrage's runs do: beside its temporary saves.
+    let track = settings.dev.script.benchmark_flight.as_deref().is_some_and(pengvin_core::virage::is_track);
+    let storage = if track {
+        let storage = saves.join(format!("{:08X}/storage", title.id));
+        std::fs::create_dir_all(&storage)?;
+        storage
+    } else {
+        data_subdir(format!("{:08X}/storage", title.id))?
+    };
     println!(
         "title          {:08X}, storage {} ({} MB)",
         title.id,
@@ -531,6 +537,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     let DisplayPlan { xess, shared, .. } = plan.display;
     pengvin_hle::modules::fidelityfx::models::choose(display.fsr4_model);
     pengvin_hle::modules::fidelityfx::set_sharpness(display.fsr_sharpness);
+    pengvin_hle::modules::fidelityfx::set_apex_rr(display.apex_ray_reconstruction);
     if plan.services.rr_dir.is_some() {
         pengvin_gpu::external::want_fp8();
     }
@@ -539,7 +546,13 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
             display.upscaler, display.upscaler_quality,
             settings.dlss_files(pengvin_gpu::settings::settings().ngx.is_some()),
             settings.verified_xess().then(|| settings.paths.xess()),
+            settings.verified_apex_nr().then(|| settings.paths.apex_nr()),
         ).map_err(anyhow::Error::msg).inspect_err(startup_error(StartupStep::Upscaler))?;
+    } else if execute && display.upscaler == Upscaler::ApexNr {
+        if !settings.verified_apex_nr() {
+            anyhow::bail!("Apex NR is not installed");
+        }
+        pengvin_hle::modules::fidelityfx::apex::request(&settings.paths.apex_nr());
     }
     if settings.raw_reflections() {
         pengvin_gpu::external::raw::offer();
@@ -553,6 +566,7 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     }
     pengvin_gpu::d3d12x::raindrops::set(display.clearer_rain);
     pengvin_gpu::d3d12x::highlights::set(display.softer_highlights);
+    pengvin_gpu::d3d12x::cables::set(display.smooth_power_cables);
     pengvin_gpu::d3d12x::road_detail::set(settings.reconstructs_rays());
     if settings.smooths_reflection_shadows() {
         pengvin_shader::hit_sun::smoothen();
@@ -739,6 +753,8 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
         }
         // SAFETY: as above.
         unsafe { pengvin_game::phone_exposure::install(base, size) };
+        // SAFETY: as above.
+        unsafe { pengvin_game::population::install(base, size) };
         // SAFETY: as above.
         unsafe { pengvin_game::phone_navigation::install(base, size) };
         if let Err(left) = unsafe { pengvin_game::first_person::apply_view_key(base, size) } {
@@ -956,6 +972,11 @@ fn prepare(plan: LaunchPlan<'_>, bytes: Vec<u8>) -> Result<Option<Prepared>> {
     let frame_generation =
         fsr4_applied && crate::benchmark::provenance::frame_generation(crate::settings::get());
     crate::diagnostics::display(report.output, report.render, &report.upscaler, frame_generation);
+    crate::run::benchmark_mod::shows(crate::run::benchmark_mod::Display {
+        output: report.output,
+        upscaler: report.upscaler.clone(),
+        frame_generation,
+    });
     crate::run::channel::benchmark_display(
         report.output,
         report.render,

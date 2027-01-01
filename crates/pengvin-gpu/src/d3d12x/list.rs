@@ -4271,6 +4271,19 @@ impl CommandList {
         }
     }
 
+    #[cfg(feature = "frame-work")]
+    fn copy_chain(&mut self, program: u32, number: u32, after: bool) {
+        let Some(vk) = backend::get() else { return };
+        self.flush_compute_pass();
+        self.end_rendering();
+        self.title_work_outside();
+        self.rest_begun();
+        if super::chain::copy(vk, self.cmd, program, number, &self.compute_user, after) {
+            self.pen.own(self.cmd, *b"CHAI", program);
+            self.rest();
+        }
+    }
+
     fn dispatch(&mut self, threads: Option<[u32; 3]>, call: DrawCall) {
         self.dispatches_recorded += u64::from(call.dispatches());
         if self.cmd == 0 {
@@ -4296,6 +4309,12 @@ impl CommandList {
         }
         if let Some(program) = super::sky::wanted(|| pso.compute_program_id()) {
             self.plainly(|list| list.copy_sky(program));
+        }
+        #[cfg(feature = "frame-work")]
+        let chain = super::chain::wanted(self.witness.is_some(), || pso.compute_program_id()).map(|program| (program, super::chain::next()));
+        #[cfg(feature = "frame-work")]
+        if let Some((program, number)) = chain {
+            self.plainly(|list| list.copy_chain(program, number, false));
         }
         if self.readback.exact && super::readback::has_targets() {
             self.note_image_writes(&pso, false);
@@ -4326,6 +4345,10 @@ impl CommandList {
         }
         self.counts_unread |= pso.counts_draws && self.kind == 0;
         self.compute.pso = Some(pso);
+        #[cfg(feature = "frame-work")]
+        if let Some((program, number)) = chain {
+            self.plainly(|list| list.copy_chain(program, number, true));
+        }
     }
 
     /// Without async compute the title asks for this wait before it culls, not after, so the draws
@@ -4809,7 +4832,8 @@ impl CommandList {
     }
 
     fn copy_memory(&mut self, dst: u64, src: u64, bytes: u64) {
-        if dst == 0 || src == 0 || bytes == 0 || self.cmd == 0 {
+        // Vulkan has no copy of bytes onto themselves either.
+        if dst == 0 || src == 0 || bytes == 0 || dst == src || self.cmd == 0 {
             return;
         }
         #[cfg(feature = "frame-work")]
@@ -6522,7 +6546,10 @@ fn full_copy_regions(src: &NativeImageHandle, dst: &NativeImageHandle, aspect: u
         .collect()
 }
 
-extern "win64" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32) {
+/// Rebuilds the coarse depth from what is in the texture, without copying anything.
+const COPY_RESUMMARIZE_HTILE: u32 = 0x10;
+
+extern "win64" fn copy_resource_x(this: This, dst: This, src: This, flags: u32) {
     let l = list(this);
     let (Some(d), Some(s)) = (resource::made(dst), resource::made(src)) else {
         return;
@@ -6541,6 +6568,13 @@ extern "win64" fn copy_resource_x(this: This, dst: This, src: This, _flags: u32)
     ) else {
         return;
     };
+    // Vulkan has no copy of an image onto itself, and the texels would stay what they are.
+    if s_img.image == d_img.image {
+        if flags & COPY_RESUMMARIZE_HTILE != 0 && let Some(depth) = textures::drawn_over_storage(&d) {
+            l.shaders_wrote_depth(depth);
+        }
+        return;
+    }
     if !textures::whole(&d) {
         return;
     }

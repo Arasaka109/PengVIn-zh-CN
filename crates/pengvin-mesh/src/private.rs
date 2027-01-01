@@ -393,6 +393,28 @@ impl Store {
         thread: Option<&str>,
         only: Option<&str>,
         kinds: &[&str],
+        visit: impl FnMut(Id, PublicKey, Receipt) -> Result<()>,
+    ) -> Result<()> {
+        self.scan_mail(thread, only, kinds, None, usize::MAX, visit)
+    }
+
+    pub fn recent_messages(
+        &self,
+        kinds: &[&str],
+        sender: Option<PublicKey>,
+        limit: usize,
+        visit: impl FnMut(Id, PublicKey, Receipt) -> Result<()>,
+    ) -> Result<()> {
+        self.scan_mail(None, None, kinds, sender, limit, visit)
+    }
+
+    fn scan_mail(
+        &self,
+        thread: Option<&str>,
+        only: Option<&str>,
+        kinds: &[&str],
+        sender: Option<PublicKey>,
+        mut left: usize,
         mut visit: impl FnMut(Id, PublicKey, Receipt) -> Result<()>,
     ) -> Result<()> {
         let permissions = self.permissions()?;
@@ -419,10 +441,17 @@ impl Store {
             .iter()
             .map(|kind| digest(kind.as_bytes()))
             .collect::<Vec<_>>();
-        let mut stmt=self.db.prepare("SELECT e.id,e.body,r.category FROM events e LEFT JOIN received r ON e.id=r.id AND r.reader=?1 WHERE e.kind='parcel' AND e.expires>?2 AND (?3 IS NULL OR e.id=?3) ORDER BY e.at DESC,e.id DESC")?;
-        let mut rows = stmt.query(params![reader, now() as i64, only])?;
+        let mut stmt=self.db.prepare("SELECT e.id,e.body,r.category FROM events e LEFT JOIN received r ON e.id=r.id AND r.reader=?1 WHERE e.kind='parcel' AND e.expires>?2 AND (?3 IS NULL OR e.id=?3) AND (?4 IS NULL OR e.author=?4) ORDER BY e.at DESC,e.id DESC")?;
+        let mut rows = stmt.query(params![
+            reader,
+            now() as i64,
+            only,
+            sender.map(|key| key.to_string())
+        ])?;
         let mut index = Vec::new();
-        while let Some(row) = rows.next()? {
+        while left > 0
+            && let Some(row) = rows.next()?
+        {
             let known: Option<String> = row.get(2)?;
             if known
                 .as_ref()
@@ -468,6 +497,7 @@ impl Store {
             };
             if allowed {
                 visit(id, ev.author, item)?;
+                left -= 1;
             }
         }
         drop(rows);

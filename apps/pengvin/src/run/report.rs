@@ -5,6 +5,7 @@ use pengvin_probe::Mutex;
 use serde::{Deserialize, Serialize};
 
 use super::bench::Benched;
+use super::benchmark_mod::ModBenchmarked;
 use super::scene::Scened;
 use super::channel::Progress;
 use super::failure::Failure;
@@ -70,6 +71,7 @@ pub enum Event {
     },
     Bench(Benched),
     Scene(Scened),
+    ModBenchmark(ModBenchmarked),
     Ended {
         code: i32,
         outcome: Outcome,
@@ -309,6 +311,9 @@ impl Reporter {
             }
             Event::Scene(scened) => {
                 let _ = writeln!(out, "{scened}");
+            }
+            Event::ModBenchmark(benchmarked) => {
+                let _ = writeln!(out, "{benchmarked}");
             }
             Event::Ended { record, xids, cause, .. } => {
                 let _ = writeln!(out, "run record: {}", record.display());

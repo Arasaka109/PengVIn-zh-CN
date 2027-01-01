@@ -15,7 +15,7 @@ members = [
 ]
 # Fixtures are standalone crates built on demand by integration tests;
 # the example mods stay standalone to demonstrate out-of-tree native mod builds.
-exclude = ["tests/fixtures", "mods/example-mod", "mods/phone-app"]
+exclude = ["tests/fixtures", "mods/example-mod", "mods/phone-app", "mods/tv-app"]
 
 [workspace.package]
 version = "0.3.3"
@@ -515,23 +515,6 @@ opt-level = "z"
 [profile.installer.build-override]
 opt-level = 0
 codegen-units = 16
-
-[profile.priority]
-inherits = "release"
-opt-level = "s"
-lto = true
-codegen-units = 1
-panic = "abort"
-strip = "symbols"
-
-[profile.priority.build-override]
-opt-level = 0
-debug = "line-tables-only"
-strip = "symbols"
-
-[profile.priority.package."*"]
-debug = "line-tables-only"
-codegen-units = 1
 
 # The profiling build: release code generation plus the probes
 # (`cargo profiling run --profiling`), in its own folder.

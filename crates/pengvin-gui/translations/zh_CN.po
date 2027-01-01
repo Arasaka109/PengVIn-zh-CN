@@ -214,12 +214,8 @@ msgid "View log"
 msgstr "查看日志"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "NVIDIA preview"
-msgstr "NVIDIA 预览版"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Not ready to play. Only on Nightly."
-msgstr "尚不适合正常游玩，仅限每夜版。"
+msgid "Only on Nightly."
+msgstr "仅限每夜版。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Needs a GTX 16, RTX 20, RTX 30, RTX 40 or RTX 50 card."
@@ -234,20 +230,20 @@ msgid "NVIDIA’s driver comes back in 3 minutes."
 msgstr "3 分钟后将恢复 NVIDIA 驱动。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Not ready to play."
-msgstr "尚不适合正常游玩。"
+msgid "NVIDIA’s own driver is running."
+msgstr "正在使用 NVIDIA 官方驱动。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Expect crashes, broken graphics and low frame rates."
-msgstr "可能出现闪退、画面异常和帧率偏低的问题。"
+msgid "Not set up yet."
+msgstr "尚未完成设置。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Switch to Nightly"
 msgstr "切换到每夜版"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Set up the preview"
-msgstr "设置预览版"
+msgid "Set up the driver"
+msgstr "设置驱动"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Switch driver"
@@ -514,6 +510,18 @@ msgid "Christmas"
 msgstr "圣诞"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "New Year"
+msgstr "新年"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Moving fireworks"
+msgstr "动态烟花"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "NEW YEAR / {year}"
+msgstr "新年 / {year}"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Falling snow"
 msgstr "飘雪特效"
 
@@ -606,26 +614,6 @@ msgid "No setting matches the search. Dev options adds the Profiling and Dev gro
 msgstr "没有匹配搜索条件的设置。开启“开发者选项”可显示性能分析与开发分组。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "CPU Priority"
-msgstr "CPU 优先级"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Stays off while {program} runs."
-msgstr "{program} 运行期间保持关闭。"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "This version of PengVIn has a newer one."
-msgstr "此版本的 PengVIn 已有更新版本。"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Keeps the title smooth while shaders build or other programs run."
-msgstr "在着色器构建或其他程序运行时保持游戏流畅。"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Waiting for your password…"
-msgstr "正在等待输入密码…"
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "Update"
 msgstr "更新"
 
@@ -636,10 +624,6 @@ msgstr "关闭"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Turn on"
 msgstr "开启"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "{action} CPU priority"
-msgstr "{action} CPU 优先级"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Add to Steam"
@@ -810,20 +794,8 @@ msgid "A card not fully seated, a riser cable, or dirty contacts, which make the
 msgstr "显卡没插紧、使用了延长线或金手指脏污，都会让链路宽度变窄。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "NVIDIA support is not ready to play"
-msgstr "NVIDIA 支持尚不适合正常游玩"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Your whole PC can freeze or restart"
-msgstr "整台电脑可能死机或重启"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Save your work and close everything else first."
-msgstr "请先保存工作并关闭其他程序。"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Crashes, broken graphics and low frame rates"
-msgstr "可能闪退、画面异常或帧率偏低"
+msgid "Before you start"
+msgstr "开始之前"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "NVIDIA’s driver is replaced until you restart"
@@ -842,28 +814,20 @@ msgid "This turns on stability reports in Privacy."
 msgstr "这会开启隐私设置中的稳定性报告。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "I saved my work and my PC may crash"
-msgstr "我已保存工作，并了解电脑可能死机"
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "Go back"
 msgstr "返回"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Start anyway"
-msgstr "仍要启动"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Go back to NVIDIA’s driver?"
 msgstr "恢复 NVIDIA 驱动？"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Switch to the preview’s driver?"
-msgstr "切换到预览版驱动？"
+msgid "Switch to PengVIn’s driver?"
+msgstr "切换到 PengVIn 的驱动？"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Your programs close and you are logged out."
-msgstr "所有程序将关闭，当前用户将注销。"
+msgid "Save your work. Your programs close and you are logged out."
+msgstr "请先保存工作。所有程序将关闭，当前用户将注销。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Log in again within 3 minutes to keep it until you restart. If the screen stays dark, wait: NVIDIA’s driver comes back by itself."
@@ -902,8 +866,8 @@ msgid "The graphics driver the title runs on. Required on NVIDIA cards."
 msgstr "游戏运行所用的显卡驱动。NVIDIA 显卡必需。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "The kernel side of the NVIDIA preview."
-msgstr "NVIDIA 预览版的内核组件。"
+msgid "The kernel side of the NVIDIA driver."
+msgstr "NVIDIA 驱动的内核组件。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "AMD's upscaler: a sharper picture from a lower render resolution."
@@ -1205,6 +1169,9 @@ msgstr "更新源"
 msgid "Other players can see your IP address during downloads and uploads."
 msgstr "下载和上传时，其他玩家可以看到你的 IP 地址。"
 
+msgid "PengVIn’s P2P network is off while Radicle is selected."
+msgstr "选择 Radicle 时，PengVIn 的 P2P 网络会停用。"
+
 #: crates/pengvin-gui/ui/app.slint
 msgid "PengVIn can’t verify updates from this source."
 msgstr "PengVIn 无法验证此来源的更新。"
@@ -1238,6 +1205,12 @@ msgid "Updates come from what it fetches. $1 is the mirror folder, $2 the addres
 msgstr "更新来自该命令拉取的内容。$1 是镜像文件夹，$2 是地址。"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Auto Update"
+msgstr "自动更新"
+
+msgid "When PengVIn opens, it installs available updates and restarts."
+msgstr "PengVIn 启动时会安装可用的更新并重启。"
+
 msgid "Update notifications"
 msgstr "更新通知"
 
@@ -1432,6 +1405,18 @@ msgstr "录制「高峰时段」"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Start Rush hour"
 msgstr "开始「高峰时段」"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Start {benchmark}"
+msgstr "开始 {benchmark}"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Your saves don’t change."
+msgstr "存档不会改变。"
+
+#: apps/pengvin/src/gui/benchmark.rs
+msgid "Not valid"
+msgstr "无效"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Frame generation"
@@ -1689,14 +1674,6 @@ msgstr "共享你游玩时的性能和崩溃数据。在你开启前保持关闭
 msgid "Choose what to share"
 msgstr "选择要共享的内容"
 
-#: crates/pengvin-gui/ui/app.slint
-msgid "Keep the title smooth while shaders build or other programs run"
-msgstr "在着色器构建或其他程序运行时保持游戏流畅"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Turning it on asks for your password once."
-msgstr "开启时需要输入一次密码。"
-
 #: crates/pengvin-gui/ui/ask.slint
 msgid "OK"
 msgstr "确定"
@@ -1888,6 +1865,93 @@ msgstr "关闭缓存设置"
 #: crates/pengvin-gui/ui/experiments.slint
 msgid "The next run will rebuild these files."
 msgstr "下次运行时将重新生成这些文件。"
+
+msgid "Run limits"
+msgstr "运行限制"
+
+msgid "Close run limits"
+msgstr "关闭运行限制"
+
+msgid "Stop at this GPU temperature"
+msgstr "GPU 温度达到此值时停止"
+
+msgid "Keep free on disk"
+msgstr "保留磁盘空间"
+
+msgid "Free disk space"
+msgstr "可用磁盘空间"
+
+msgid "Allow runs that try to reproduce crashes"
+msgstr "允许尝试复现崩溃的测试"
+
+msgid "Use builds signed by the study author"
+msgstr "使用研究作者签名的版本"
+
+msgid "Save limits"
+msgstr "保存限制"
+
+msgid "Study result"
+msgstr "研究结果"
+
+msgid "Metric"
+msgstr "指标"
+
+msgid "99th percentile frame time"
+msgstr "帧时间第 99 百分位数"
+
+msgid "Improved"
+msgstr "有提升"
+
+msgid "Regressed"
+msgstr "有退步"
+
+msgid "Within the study margin"
+msgstr "在研究设定的范围内"
+
+msgid "Varied with run order"
+msgstr "结果随测试顺序变化"
+
+msgid "Inconclusive"
+msgstr "无定论"
+
+msgid "Median change per PC"
+msgstr "各电脑变化的中位数"
+
+msgid "95% confidence interval"
+msgstr "95% 置信区间"
+
+msgid "Four PCs reported the same error"
+msgstr "四台电脑报告了相同的错误"
+
+msgid "GPU models on hold"
+msgstr "已暂停的 GPU 型号"
+
+msgid "Run type"
+msgstr "测试类型"
+
+msgid "Crash investigation"
+msgstr "崩溃调查"
+
+msgid "GPU sensors unavailable."
+msgstr "GPU 传感器不可用。"
+
+msgid "GPU sensors timed out."
+msgstr "GPU 传感器响应超时。"
+
+msgid "GPU temperature unavailable."
+msgstr "无法读取 GPU 温度。"
+
+msgid "GPU temperature limit reached."
+msgstr "GPU 温度已达到上限。"
+
+msgid "Not enough free space for the selected limit."
+msgstr "可用磁盘空间低于设置的下限。"
+
+msgid "Cannot check free space."
+msgstr "无法检查可用磁盘空间。"
+
+msgid "Crash investigations are off in Run limits."
+msgstr "运行限制中已禁用崩溃调查。"
 
 #: crates/pengvin-gui/ui/experiments.slint
 msgid "Automatic runs"
@@ -5006,10 +5070,6 @@ msgid "Keeps the picture as it is."
 msgstr "保持画面不变。"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Raises FPS where the graphics are the limit, with more heat and fan noise."
-msgstr "显卡限制帧率时可提高帧率，但发热和风扇噪声也会增加。"
-
-#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Prepares effects ahead of time without changing how they look."
 msgstr "提前准备效果，不改变其外观。"
 
@@ -6410,6 +6470,10 @@ msgid "Benchmark finished"
 msgstr "基准测试已完成"
 
 #: apps/pengvin/src/gui/mod.rs
+msgid "Benchmark failed: {error}"
+msgstr "基准测试失败：{error}"
+
+#: apps/pengvin/src/gui/mod.rs
 msgid "No report saved"
 msgstr "未保存报告"
 
@@ -6568,6 +6632,26 @@ msgstr "已更新 {mods}。"
 #: apps/pengvin/src/gui/mods/browser.rs
 msgid "Removed {mod}."
 msgstr "已移除 {mod}。"
+
+#: apps/pengvin/src/gui/mods/hotkey.rs
+msgid "TV full screen on the keyboard"
+msgstr "电视全屏键盘按键"
+
+#: apps/pengvin/src/gui/mods/hotkey.rs
+msgid "TV full screen on a controller"
+msgstr "电视全屏手柄按键"
+
+#: apps/pengvin/src/gui/mods/hotkey.rs
+msgid "Unbound"
+msgstr "未绑定"
+
+#: apps/pengvin/src/gui/mods/hotkey.rs
+msgid "Press buttons…"
+msgstr "请按手柄按键…"
+
+#: apps/pengvin/src/gui/mods/hotkey.rs
+msgid "Esc cancels, Backspace or Delete clears."
+msgstr "按 Esc 取消，按退格键或 Delete 清除。"
 
 #: apps/pengvin/src/gui/mods/library.rs
 msgid "Choose a regular file up to 256 MiB."
@@ -7012,22 +7096,6 @@ msgstr "无法保存该选择：{error}"
 #: apps/pengvin/src/gui/preview.rs
 msgid "Could not switch the driver: {why}"
 msgstr "无法切换驱动：{why}"
-
-#: apps/pengvin/src/gui/priority.rs
-msgid "CPU priority is on."
-msgstr "CPU 优先级已开启。"
-
-#: apps/pengvin/src/gui/priority.rs
-msgid "CPU priority is off and removed."
-msgstr "CPU 优先级已关闭并移除。"
-
-#: apps/pengvin/src/gui/priority.rs
-msgid "Could not turn on CPU priority: {why}"
-msgstr "无法开启 CPU 优先级：{why}"
-
-#: apps/pengvin/src/gui/priority.rs
-msgid "Could not turn off CPU priority: {why}"
-msgstr "无法关闭 CPU 优先级：{why}"
 
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Frame rates, stutters and system details."
@@ -8222,10 +8290,6 @@ msgid "{count} files missing."
 msgstr "缺少 {count} 个文件。"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "NVIDIA preview: expect crashes, broken graphics and low frame rates."
-msgstr "NVIDIA 预览版可能出现闪退、画面异常和帧率偏低的问题。"
-
-#: apps/pengvin/src/gui/view.rs
 msgid "Resizable BAR on"
 msgstr "Resizable BAR 已开启"
 
@@ -8258,8 +8322,12 @@ msgid "Configuration error"
 msgstr "配置错误"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "NVIDIA preview, not ready to play"
-msgstr "NVIDIA 预览版尚不适合正常游玩"
+msgid "NVIDIA card not set up yet"
+msgstr "NVIDIA 显卡尚未完成设置"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "NVIDIA’s own driver is running"
+msgstr "正在使用 NVIDIA 官方驱动"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "PCIe lanes reduced"
@@ -9092,14 +9160,6 @@ msgstr "在游戏暂停菜单中添加 PengVIn 页面，可在游玩时直接调
 #: apps/pengvin/src/settings.rs
 msgid "Split keeps title threads on separate cores. All cores lets Linux decide."
 msgstr "“分离核心”将游戏线程分配到独立核心；“全部核心”由 Linux 调度器决定。"
-
-#: apps/pengvin/src/settings.rs
-msgid "Docked Power"
-msgstr "底座供电模式"
-
-#: apps/pengvin/src/settings.rs
-msgid "Lets the Xbox Ally X use 45 W while it is plugged in. Needs CPU priority."
-msgstr "允许 Xbox Ally X 接通电源后使用 45 W 功率。需要启用 CPU 优先级。"
 
 #: apps/pengvin/src/settings.rs
 msgid "First person as the fourth step of the View button's camera, and an entry of the camera menu."
@@ -12074,8 +12134,8 @@ msgid "Another installation is running."
 msgstr "另一个安装正在进行中。"
 
 #: apps/pengvin-installer/setup.sh
-msgid "NVIDIA cards only run on Nightly, as a preview that is not ready to play."
-msgstr "NVIDIA 显卡仅支持每夜版的预览功能，目前尚不适合正常游玩。"
+msgid "NVIDIA cards only run on Nightly for now."
+msgstr "NVIDIA 显卡目前仅支持每夜版。"
 
 #: apps/pengvin-installer/setup.sh
 msgid "No AMD graphics card detected. The stable release requires AMD RDNA 2 or newer."
@@ -12216,6 +12276,99 @@ msgid "Memory reserved for other applications while shaders compile before the t
 msgstr "游戏启动前编译着色器时（如基准测试或实验）为其他应用保留的内存，例如 2G。"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "No files to share"
+msgstr "没有可共享的文件"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Connections"
+msgstr "连接数"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Upload speed"
+msgstr "上传速度"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Uploaded this session"
+msgstr "本次已上传"
+
+msgid "Release {version}"
+msgstr "版本 {version}"
+
+msgid "Size"
+msgstr "大小"
+
+msgid "Uploaded"
+msgstr "已上传"
+
+msgid "Sharing details"
+msgstr "分享详情"
+
+msgid "Upload speed over the last 5 minutes"
+msgstr "最近 5 分钟的上传速度"
+
+msgid "Peak: {speed}"
+msgstr "峰值：{speed}"
+
+msgid "This week"
+msgstr "本周"
+
+msgid "All time"
+msgstr "累计"
+
+msgid "Last upload"
+msgstr "上次上传"
+
+msgid "Active for"
+msgstr "运行时长"
+
+msgid "Upload limit"
+msgstr "上传限速"
+
+msgid "Unlimited"
+msgstr "不限速"
+
+msgid "Pause while playing"
+msgstr "游玩时暂停"
+
+msgid "15 minutes"
+msgstr "15 分钟"
+
+msgid "1 hour"
+msgstr "1 小时"
+
+msgid "Paused for {minutes} min"
+msgstr "已暂停，还剩 {minutes} 分钟"
+
+msgid "Files announced to the network"
+msgstr "已向网络发布文件"
+
+msgid "Connecting to the network…"
+msgstr "正在连接网络…"
+
+msgid "Couldn’t announce files. Retrying automatically."
+msgstr "无法发布文件，正在自动重试。"
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Couldn’t share files"
+msgstr "无法共享文件"
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Uploading"
+msgstr "正在上传"
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Ready to share"
+msgstr "已准备好共享"
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Trying to reach peers…"
+msgstr "正在尝试连接其他用户…"
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Waiting for peers"
+msgstr "等待其他用户连接"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Help seed PengVIn"
 msgstr "为 PengVIn 做种"
 
@@ -12234,6 +12387,60 @@ msgstr "第 {step} 步，共 5 步"
 #: apps/pengvin-installer/src/main.rs
 msgid "Finding the latest release"
 msgstr "正在查找最新版本"
+
+msgid "Midnight show"
+msgstr "午夜表演"
+
+msgid "Starts by itself at midnight on New Year’s Eve."
+msgstr "除夕（12 月 31 日）午夜自动开始。"
+
+msgid "Watch"
+msgstr "观看"
+
+msgid "Time to {year}"
+msgstr "距 {year} 年"
+
+msgid "hours"
+msgstr "时"
+
+msgid "minutes"
+msgstr "分"
+
+msgid "seconds"
+msgstr "秒"
+
+msgid "HAPPY NEW YEAR"
+msgstr "新年快乐"
+
+msgid "DEVELOPERS"
+msgstr "开发者"
+
+msgid "SUPPORTERS"
+msgstr "支持者"
+
+msgid "PLAYERS"
+msgstr "玩家"
+
+msgid "Thank you"
+msgstr "谢谢"
+
+msgid "For every line of code and every late-night fix."
+msgstr "感谢每一行代码和每一次深夜修复。"
+
+msgid "For believing in PengVIn and helping it grow."
+msgstr "感谢你们相信 PengVIn，助它成长。"
+
+msgid "For every report and every hour you play."
+msgstr "感谢每一份反馈和每一小时的游玩。"
+
+msgid "Show sound"
+msgstr "表演声音"
+
+msgid "Music, the cannon and the fireworks of the midnight show."
+msgstr "午夜表演中的音乐、礼炮和烟花声。"
+
+msgid "On the home page. The midnight show still plays."
+msgstr "用于主页。午夜表演仍会播放。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Set to Auto"
@@ -12280,19 +12487,8 @@ msgid "As text or a file."
 msgstr "以文本或文件的形式。"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Pauses {program} while you play."
-msgstr "游戏时会暂停 {program}。"
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "Get newer firmware from NVIDIA?"
 msgstr "要从 NVIDIA 获取更新的固件吗？"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid ""
-"Your card didn’t start on the preview’s driver, and newer firmware may fix "
-"that (420 MB)."
-msgstr ""
-"你的显卡无法在预览版驱动上启动，更新的固件可能会解决这个问题（420 MB）。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Read NVIDIA’s license agreement"
@@ -12309,14 +12505,6 @@ msgstr "尚未检查更新"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Check for updates"
 msgstr "检查更新"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Auto Update"
-msgstr "自动更新"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "When PengVIn opens, it installs available updates and restarts."
-msgstr "PengVIn 打开时会安装可用更新并重启。"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Log level"
@@ -12401,10 +12589,6 @@ msgstr "正在取消"
 #: crates/pengvin-gui/ui/mods.slint
 msgid "github.com/owner/repo  ·  rad:z…  ·  app.radicle.xyz/nodes/…"
 msgstr "github.com/owner/repo  ·  rad:z…  ·  app.radicle.xyz/nodes/…"
-
-#: crates/pengvin-gui/ui/studio.slint
-msgid "Metric"
-msgstr "指标"
 
 #: apps/pengvin/src/graphics_ui/impact.rs
 msgid ""
@@ -13558,14 +13742,6 @@ msgstr "显示最后 {shown} 行。"
 msgid "Deleted {name}. Backup: {path}"
 msgstr "已删除 {name}。备份：{path}"
 
-#: apps/pengvin/src/gui/mod.rs
-msgid ""
-"{display} is set to {size} at {hz} Hz. The preview’s driver may lose signal "
-"at this refresh rate; lower it in your display settings before switching."
-msgstr ""
-"{display} 当前设为 {size}、{hz} Hz。预览版驱动在此刷新率下可能会失去信号；请"
-"在切换前先在显示设置中调低刷新率。"
-
 #: apps/pengvin/src/gui/mods/browser.rs
 msgid "Cancelled installing {mod}."
 msgstr "已取消安装 {mod}。"
@@ -13581,15 +13757,6 @@ msgstr "PengVIn 未找到可用的显卡。"
 #: apps/pengvin/src/gui/preview.rs
 msgid "Building the kernel module. You are logged out when it’s ready."
 msgstr "正在构建内核模块。完成后当前用户将注销。"
-
-#: apps/pengvin/src/gui/preview.rs
-msgid ""
-"{display} ({size} at {hz} Hz) and {extra} other display(s) may lose signal "
-"on the preview’s driver at these refresh rates; lower them in your display "
-"settings before switching."
-msgstr ""
-"{display}（{size}、{hz} Hz）和另外 {extra} 台显示器在这些刷新率下使用预览版驱"
-"动时可能会失去信号；请在切换前先在显示设置中调低刷新率。"
 
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Test settings"
@@ -14042,10 +14209,6 @@ msgstr "正在为此版本更新显卡驱动…"
 msgid "Building the graphics driver…"
 msgstr "正在构建显卡驱动…"
 
-#: apps/pengvin/src/setup/nouveau.rs
-msgid "The kernel’s source on this PC was changed. Set up the preview again."
-msgstr "此电脑上的内核源码已被更改。请重新设置预览版。"
-
 #: apps/pengvin/src/setup/tool.rs
 msgid ""
 "Install them outside the Distrobox. If your system is immutable, restart the "
@@ -14107,10 +14270,6 @@ msgstr "需要一个来自 NVIDIA 的文件。游戏将以 FSR 启动。"
 #: apps/pengvin/src/gui/view.rs
 msgid "Only a VBIOS update can turn it on, so the title runs slower."
 msgstr "只有更新 VBIOS 才能开启，因此游戏运行较慢。"
-
-#: apps/pengvin/src/gui/view.rs
-msgid "NVIDIA preview, expect problems"
-msgstr "NVIDIA 预览版，可能会出问题"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "Switching to Nouveau couldn't widen its window: the switch's log says why."
@@ -14533,18 +14692,6 @@ msgid "The catalog is not loaded."
 msgstr "模组目录尚未加载。"
 
 #: crates/pengvin-gui/ui/privacy.slint
-msgid "Peer-to-peer research"
-msgstr "点对点研究"
-
-#: crates/pengvin-gui/ui/privacy.slint
-msgid "Only authorized researchers can read the encrypted reports shared between PCs."
-msgstr "只有获得授权的研究员才能读取电脑之间共享的加密报告。"
-
-#: crates/pengvin-gui/ui/privacy.slint
-msgid "Your previous reports stay on the original network."
-msgstr "你之前的报告仍留在原来的网络上。"
-
-#: crates/pengvin-gui/ui/privacy.slint
 msgid "Store encrypted reports for others"
 msgstr "为他人存放加密报告"
 
@@ -14587,10 +14734,6 @@ msgstr "该研究员可以在参与研究的电脑上运行代码，并读取新
 #: crates/pengvin-gui/ui/privacy.slint
 msgid "Grant access for 30 days"
 msgstr "授予 30 天访问权限"
-
-#: crates/pengvin-gui/ui/privacy.slint
-msgid "Share with researchers"
-msgstr "与研究员共享"
 
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Shared"
@@ -15260,10 +15403,6 @@ msgstr "版本 ID 无效"
 msgid "Could not download the update"
 msgstr "无法下载更新"
 
-#: apps/pengvin/src/gui/research.rs
-msgid "Finish the current activity before switching networks."
-msgstr "切换网络前，请先结束当前任务。"
-
 #: apps/pengvin/src/diagnostics/transport.rs
 msgid "Research network is off."
 msgstr "研究网络已关闭。"
@@ -15327,3 +15466,579 @@ msgstr "未获授权"
 #: crates/pengvin-mesh/src/private.rs
 msgid "No active readers for this report"
 msgstr "没有人有权读取此报告"
+
+#: apps/pengvin/src/main.rs
+msgid "pengvin dist: Could not check for updates. Check your connection and try again."
+msgstr "无法检查更新。请检查网络连接后重试。"
+
+#: apps/pengvin-installer/src/main.rs
+msgid "pengvin-installer dist: Could not check for updates. Check your connection and try again."
+msgstr "无法检查更新。请检查网络连接后重试。"
+
+#: crates/pengvin-dist/src/cli.rs
+msgid "0.00 MiB | Connecting…"
+msgstr "0.00 MiB | 正在连接…"
+
+#: install.sh
+msgid "Could not stage distribution helper for Distrobox."
+msgstr "无法为 Distrobox 准备下载辅助程序。"
+
+#: install.sh
+msgid "Could not prepare the installer."
+msgstr "无法准备安装程序。"
+
+#: install.sh
+msgid "Run the PengVIn installer or start ./install.sh from the PengVIn folder."
+msgstr "请运行 PengVIn 安装程序，或在 PengVIn 文件夹中运行 ./install.sh。"
+
+#: install.sh
+msgid "This release does not follow your last verified update."
+msgstr "此版本与你上次验证过的更新接不上。"
+
+#: install.sh
+msgid "No recent release could be verified."
+msgstr "无法验证任何近期版本。"
+
+#: install.sh
+msgid "Only an older version is available."
+msgstr "目前只能获取到较旧的版本。"
+
+#: install.sh
+msgid "Could not read the downloaded files."
+msgstr "无法读取已下载的文件。"
+
+#: install.sh
+msgid "The release does not follow the installed build."
+msgstr "此版本与已安装的构建版本接不上。"
+
+#: install.sh
+msgid "The channels have no shared history."
+msgstr "两个更新通道没有共同的历史记录。"
+
+#: install.sh
+msgid "Could not prepare the downloaded files."
+msgstr "无法准备已下载的文件。"
+
+#: install.sh
+msgid "Could not download what the build needs. Check your connection and try again."
+msgstr "无法下载构建所需的文件。请检查网络连接后重试。"
+
+#: install.sh
+msgid "Invalid distribution helper path."
+msgstr "下载辅助程序路径无效。"
+
+#: install.sh
+msgid "Another update is running."
+msgstr "另一个更新正在进行。"
+
+#: install.sh
+msgid "Check for updates to download PengVIn."
+msgstr "请检查更新以下载 PengVIn。"
+
+#: install.sh
+msgid "Install Distrobox first: on this system PengVIn builds in a box of its own."
+msgstr "请先安装 Distrobox：在此系统上，PengVIn 在独立的 Distrobox 容器中构建。"
+
+#: install.sh
+msgid "Could not create the pengvin Distrobox."
+msgstr "无法创建 pengvin Distrobox 容器。"
+
+#: install.sh
+msgid "Could not install the build tools."
+msgstr "无法安装构建工具。"
+
+#: install.sh
+msgid "Install GCC first: sudo pacman -S --needed gcc"
+msgstr "请先安装 GCC：sudo pacman -S --needed gcc"
+
+#: install.sh
+msgid "Install GCC first: sudo dnf install gcc"
+msgstr "请先安装 GCC：sudo dnf install gcc"
+
+#: install.sh
+msgid "Install GCC first: sudo apt install gcc"
+msgstr "请先安装 GCC：sudo apt install gcc"
+
+#: install.sh
+msgid "Install a C compiler first."
+msgstr "请先安装 C 编译器。"
+
+#: install.sh
+msgid "Install glslang: sudo pacman -S --needed glslang"
+msgstr "请安装 glslang：sudo pacman -S --needed glslang"
+
+#: install.sh
+msgid "Install glslang: sudo dnf install glslang"
+msgstr "请安装 glslang：sudo dnf install glslang"
+
+#: install.sh
+msgid "Install glslang: sudo apt install glslang-tools"
+msgstr "请安装 glslang：sudo apt install glslang-tools"
+
+#: install.sh
+msgid "Install glslangValidator to compile the shaders."
+msgstr "请安装 glslangValidator 以编译着色器。"
+
+#: install.sh
+msgid "Install Rustup first: https://rustup.rs"
+msgstr "请先安装 Rustup：https://rustup.rs"
+
+#: install.sh
+msgid "Install the GitHub CLI (gh) first."
+msgstr "请先安装 GitHub CLI（gh）。"
+
+#: install.sh
+msgid "No recent release could be verified for main."
+msgstr "无法验证稳定版的任何近期版本。"
+
+#: install.sh
+msgid "No recent release could be verified for unstable."
+msgstr "无法验证 Nightly 的任何近期版本。"
+
+#: install.sh
+msgid "The installed build is not in the main history."
+msgstr "已安装的构建版本不在稳定版的历史记录中。"
+
+#: install.sh
+msgid "The installed build is not in the unstable history."
+msgstr "已安装的构建版本不在 Nightly 的历史记录中。"
+
+#: install.sh
+msgid "Cannot save the main revision."
+msgstr "无法保存稳定版的版本记录。"
+
+#: install.sh
+msgid "Cannot save the unstable revision."
+msgstr "无法保存 Nightly 的版本记录。"
+
+#: install.sh
+msgid "Cannot restore the previous version."
+msgstr "无法恢复之前的版本。"
+
+#: install.sh
+msgid "The new version did not start."
+msgstr "新版本未能启动。"
+
+#: install.sh
+msgid "Run this as your own user, not as root."
+msgstr "请以你自己的用户身份运行，不要用 root。"
+
+#: install.sh
+msgid "Invalid update address."
+msgstr "更新地址无效。"
+
+#: install.sh
+msgid "Install git first."
+msgstr "请安装 git，然后重试。"
+
+#: install.sh
+msgid "Install timeout first."
+msgstr "请安装 timeout，然后重试。"
+
+#: install.sh
+msgid "Install flock first."
+msgstr "请安装 flock，然后重试。"
+
+#: install.sh
+msgid "Install awk first."
+msgstr "请安装 awk，然后重试。"
+
+#: install.sh
+msgid "Cannot read the main history."
+msgstr "无法读取稳定版的历史记录。"
+
+#: install.sh
+msgid "Cannot read the unstable history."
+msgstr "无法读取 Nightly 的历史记录。"
+
+#: install.sh
+msgid "That build is not in the main history."
+msgstr "该构建版本不在稳定版的历史记录中。"
+
+#: install.sh
+msgid "That build is not in the unstable history."
+msgstr "该构建版本不在 Nightly 的历史记录中。"
+
+#: install.sh
+msgid "Installation failed."
+msgstr "安装失败。"
+
+#: install.sh
+msgid "Cannot keep the installed version."
+msgstr "无法保留已安装的版本。"
+
+#: install.sh
+msgid "Build failed."
+msgstr "构建失败。"
+
+#: install.sh
+msgid "The new build does not start."
+msgstr "新构建的版本无法启动。"
+
+#: crates/pengvin-dist/src/check.rs
+msgid "pengvin dist: No release is available for this channel."
+msgstr "此更新通道没有可用版本。"
+
+#: crates/pengvin-dist/src/check.rs
+msgid "pengvin dist: This release does not follow your last verified update."
+msgstr "此版本与你上次验证过的更新接不上。"
+
+#: crates/pengvin-dist/src/dht.rs
+msgid "pengvin dist: Only an older version is available."
+msgstr "目前只能获取到较旧的版本。"
+
+#: crates/pengvin-dist/src/cli.rs
+msgid "pengvin dist: PengVIn’s P2P network is off."
+msgstr "PengVIn 的 P2P 网络已关闭。"
+
+#: crates/pengvin-dist/src/radicle.rs
+msgid "Could not verify a release from Radicle."
+msgstr "无法验证来自 Radicle 的版本。"
+
+#: apps/pengvin/src/install.rs
+msgid "Update check cancelled."
+msgstr "已取消检查更新。"
+
+#: apps/pengvin/src/diagnostics/storage.rs
+msgid "Report not found."
+msgstr "找不到该报告。"
+
+#: apps/pengvin/src/diagnostics/storage.rs
+msgid "Another delivery is in progress."
+msgstr "另一项发送正在进行。"
+
+#: apps/pengvin/src/diagnostics/transport.rs
+msgid "Enable sharing to send this report."
+msgstr "请开启共享后发送此报告。"
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "Attachment verification failed."
+msgstr "附件校验失败。"
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "Sharing is paused."
+msgstr "共享已暂停。"
+
+#: apps/pengvin/src/gui/research.rs
+msgid "Finish the current activity before changing sharing settings."
+msgstr "更改共享设置前，请先结束当前任务。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The last switch is still finishing. Try again in a few seconds."
+msgstr "上一次切换尚未完成。请几秒后再试。"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Reset graphics and keep window settings?"
+msgstr "重置画面设置并保留窗口设置？"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Your card didn’t start on PengVIn’s driver, and newer firmware may fix that (420 MB)."
+msgstr "你的显卡无法在 PengVIn 的驱动上启动，更新固件或许能解决（420 MB）。"
+
+#: crates/pengvin-gui/ui/experiments-intro.slint
+msgid "Authorized researchers receive your installation ID, hardware, driver, settings, progress and results for each run, and the IDs of shaders you’ve used. Some tests also share screenshots and memory use by category."
+msgstr "获得授权的研究员会收到你的安装 ID、硬件、驱动、设置、每次运行的进度和结果，以及你用过的着色器 ID。部分测试还会共享截图和按类别统计的内存占用。"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Earlier versions"
+msgstr "历史版本"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Show"
+msgstr "显示"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "An earlier version stays until you update it. It may not work with this PengVIn or your saved settings."
+msgstr "历史版本会一直保留，直到你更新它。它可能与当前的 PengVIn 或你保存的设置不兼容。"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Installed mods that need this one may stop working with an earlier version."
+msgstr "依赖此模组的已安装模组在换成历史版本后可能无法运行。"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "Loading versions…"
+msgstr "正在载入版本…"
+
+#: crates/pengvin-gui/ui/mods.slint
+msgid "No earlier versions."
+msgstr "没有历史版本。"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "What each run sends"
+msgstr "每次运行发送的内容"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Installation ID, hardware, driver, settings, progress and results, sometimes screenshots of the test scene and memory use. Completed experiments can also share missing shader IDs and settings from the test and your earlier play sessions. Shader code and file paths stay on your PC."
+msgstr "安装 ID、硬件、驱动、设置、进度和结果，有时还有测试场景截图和内存占用。完成的实验还可能共享本次测试和你以往游玩中缺失的着色器 ID 与设置。着色器代码和文件路径只留在你的电脑上。"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Research access"
+msgstr "研究访问权限"
+
+#: crates/pengvin-gui/ui/privacy.slint
+msgid "Include authorized researchers in new reports"
+msgstr "新报告允许授权研究员读取"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "No experiment selected"
+msgstr "未选择实验"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "New experiment"
+msgstr "新建实验"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Public title"
+msgstr "公开标题"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "What are you testing?"
+msgstr "你要测试什么？"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Test type"
+msgstr "测试类型"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Single version"
+msgstr "单一版本"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "A/B comparison"
+msgstr "A/B 对比"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Baseline"
+msgstr "基准版本"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Version"
+msgstr "版本"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Branch or commit"
+msgstr "分支或提交"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Candidate"
+msgstr "候选版本"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Scenario"
+msgstr "场景"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Participants run the candidate first."
+msgstr "参与者先运行候选版本。"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Publishing experiment…"
+msgstr "正在发布实验…"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Publish experiment"
+msgstr "发布实验"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Search reports"
+msgstr "搜索报告"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Crashes"
+msgstr "崩溃"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Problems"
+msgstr "问题"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Reading reports…"
+msgstr "正在读取报告…"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "No shared reports yet"
+msgstr "还没有共享报告"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "200 most recent reports"
+msgstr "最近 200 份报告"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Select a report"
+msgstr "请选择报告"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Export report"
+msgstr "导出报告"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Save file"
+msgstr "保存文件"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Report data"
+msgstr "报告数据"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Research"
+msgstr "研究"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Telemetry"
+msgstr "遥测数据"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Waiting for first sync"
+msgstr "等待首次同步"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Synced just now"
+msgstr "刚刚已同步"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Last sync {time} ago"
+msgstr "上次同步于 {time}前"
+
+#: crates/pengvin-gui/ui/studio.slint
+msgid "Couldn’t refresh public experiments."
+msgstr "无法刷新公开实验。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Keeps power cables from fraying with an upscaler, but makes them darker and heavier."
+msgstr "防止超分辨率下电线出现毛刺，但电线会更暗、更粗。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Fewer people and cars on the streets, moving and parked. Missions keep their own."
+msgstr "减少街上的行人和车辆（行驶中和停放的）。任务中的保持原样。"
+
+#: apps/pengvin/src/graphics_ui/impact.rs
+msgid "Raises FPS where the processor is the limit, most of all in busy streets."
+msgstr "在处理器受限时提高帧率，繁忙街道上最明显。"
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "CPU"
+msgstr "CPU"
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "Median frame time"
+msgstr "帧时间中位数"
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "99th percentile"
+msgstr "第 99 百分位"
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "Outcome"
+msgstr "结果"
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "Signature"
+msgstr "特征码"
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "GPU fault"
+msgstr "GPU 故障"
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "Expected result"
+msgstr "预期结果"
+
+#: apps/pengvin/src/gui/experiments/research.rs
+msgid "File saved"
+msgstr "文件已保存"
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Experiment {id} published"
+msgstr "实验 {id} 已发布"
+
+#: apps/pengvin/src/gui/experiments.rs
+msgid "Public experiment"
+msgstr "公开实验"
+
+#: apps/pengvin/src/gui/mod.rs
+msgid "{display} is set to {size} at {hz} Hz. PengVIn’s driver may lose signal at this refresh rate; lower it in your display settings before switching."
+msgstr "{display} 当前为 {size}、{hz} Hz。PengVIn 的驱动在此刷新率下可能无信号；切换前请在显示设置中调低刷新率。"
+
+#: apps/pengvin/src/gui/mods/browser.rs
+msgid "Stays on {from} until you update. A newer build is available."
+msgstr "更新前保持 {from}。有更新的构建版本可用。"
+
+#: apps/pengvin/src/gui/mods/browser.rs
+msgid "Stays on {from} until you update. {to} is available."
+msgstr "更新前保持 {from}。{to} 可用。"
+
+#: apps/pengvin/src/gui/preview.rs
+msgid "{display} ({size} at {hz} Hz) and {extra} other display(s) may lose signal on PengVIn’s driver at these refresh rates; lower them in your display settings before switching."
+msgstr "{display}（{size}、{hz} Hz）和另外 {extra} 个显示器在这些刷新率下使用 PengVIn 的驱动可能无信号；切换前请在显示设置中调低刷新率。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Install Patched ANV in Graphics Components."
+msgstr "请在图形组件中安装 Patched ANV。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Patched ANV not installed."
+msgstr "未安装 Patched ANV。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Patched ANV rebuilds before launch."
+msgstr "Patched ANV 将在启动前重新构建。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "The title may not start with this driver while Resizable BAR is off."
+msgstr "Resizable BAR 未开启时，游戏在此驱动上可能无法启动。"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "Intel preview: expect crashes, broken graphics and low frame rates."
+msgstr "Intel 预览版：可能出现崩溃、画面错误和低帧率。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Your desktop can’t use your graphics card without {name}: update the whole system."
+msgstr "缺少 {name}，桌面环境无法使用你的显卡：请更新整个系统。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The driver was already kept. Switch once more to go back."
+msgstr "该驱动已确认保留。要换回去请再切换一次。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "The switch hasn’t answered yet. Your request is still waiting."
+msgstr "切换程序尚未响应。你的请求仍在等待。"
+
+#: apps/pengvin/src/run/nouveau.rs
+msgid "Wait until all packages are installed, then switch the driver."
+msgstr "请等所有软件包安装完成后再切换驱动。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Crowds and Traffic"
+msgstr "人群与交通"
+
+#: apps/pengvin/src/settings.rs
+msgid "Fewer people and cars raise FPS when your processor is the limit."
+msgstr "处理器受限时，减少行人和车辆可提高帧率。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Reduces ray tracing noise on supported GPUs."
+msgstr "减少受支持 GPU 上的光线追踪噪点。"
+
+#: apps/pengvin/src/settings.rs
+msgid "Smooth Power Cables"
+msgstr "电线平滑"
+
+#: apps/pengvin/src/settings.rs
+msgid "Less frayed power cables, but darker and heavier."
+msgstr "电线毛刺更少，但更暗、更粗。"
+
+#: apps/pengvin/src/setup/mesa.rs
+msgid "Rebuilding Patched ANV after a system update…"
+msgstr "系统更新后正在重新构建 Patched ANV…"
+
+#: apps/pengvin/src/setup/mesa.rs
+msgid "Updating Patched ANV for this version…"
+msgstr "正在为此版本更新 Patched ANV…"
+
+#: apps/pengvin/src/setup/nouveau.rs
+msgid "The kernel’s source on this PC was changed. Set up the driver again."
+msgstr "此电脑上的内核源码已被更改。请重新设置驱动。"
+
+#: apps/pengvin/src/setup/sdk.rs
+msgid "Downloading Apex NR 0.2.0 from Apex Compute…"
+msgstr "正在从 Apex Compute 下载 Apex NR 0.2.0…"

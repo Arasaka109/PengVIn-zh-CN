@@ -110,7 +110,7 @@ pub(super) fn status(status: &str) -> (&str, Tone) {
         "local" => (en("On this PC"), Tone::Quiet),
         "unconfirmed" => (en("Delivery unconfirmed"), Tone::Warn),
         "queued" => (en("Waiting to send"), Tone::Quiet),
-        "sent" if pengvin_mesh::Home::project().enabled() => (en("Shared"), Tone::Ok),
+        "shared" => (en("Shared"), Tone::Ok),
         "sent" => (en("Sent"), Tone::Ok),
         "deleting" => (en("Deleting"), Tone::Quiet),
         "failed" => (en("Couldn’t send"), Tone::Warn),

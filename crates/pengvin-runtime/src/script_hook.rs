@@ -136,6 +136,7 @@ pub(crate) enum Native {
     SetCamFov,
     IsCamRendering,
     IsScreenFadedIn,
+    IsPlayerPlaying,
     GetIsLoadingScreenActive,
     IsLoadSceneActive,
     IsGameplayCamRendering,
@@ -181,6 +182,7 @@ pub(crate) enum Native {
     EntitiesNearPoint,
     IsVehicle,
     DoesEntityExist,
+    IsUpsideDown,
     SetFollowView,
     InFollowView,
     ClearFollowView,
@@ -531,6 +533,9 @@ const LOADING_NATIVES: [(Native, &str, u64, usize); 3] = [
     (Native::GetIsLoadingScreenActive, "GET_IS_LOADING_SCREEN_ACTIVE", 0x6F9A_64F3_8E2B_40A7, 0x3CC_E040),
     (Native::IsLoadSceneActive, "IS_LOAD_SCENE_ACTIVE", 0x3888_A0D5_30BA_20AF, 0x445_FA10),
 ];
+/// Asked only of a VIrage track.
+const TRACK_NATIVES: [(Native, &str, u64, usize); 1] =
+    [(Native::IsPlayerPlaying, "IS_PLAYER_PLAYING", 0x9355_1A73_4004_CA67, 0x450_3310)];
 const STARTUP_NATIVES: [(Native, &str, u64, usize); 3] = [
     (Native::IsGameplayCamRendering, "IS_GAMEPLAY_CAM_RENDERING", 0xB7CB_1BED_799F_158E, 0x3CD_4260),
     (Native::IsCutscenePlaying, "_IS_CUTSCENE_PLAYING", 0x5729_0336_25ED_A6F2, 0x4BF_56C0),
@@ -581,7 +586,7 @@ const WORLD_NATIVES: [(Native, &str, u64, usize); 12] = [
         0x44F_D090,
     ),
 ];
-const DRIVING_NATIVES: [(Native, &str, u64, usize); 70] = [
+const DRIVING_NATIVES: [(Native, &str, u64, usize); 71] = [
     (Native::CreateItemSet, "CREATE_ITEMSET", 0xCCDF_F9A5_5E50_E9F7, 0x3E8_3890),
     (Native::DestroyItemSet, "DESTROY_ITEMSET", 0xEFAB_646D_8ED4_3960, 0x3E8_3B00),
     (Native::ClearItemSet, "_CLEAR_ITEMSET", 0xF641_1EB9_DF5B_40F1, 0x3E8_3020),
@@ -649,6 +654,7 @@ const DRIVING_NATIVES: [(Native, &str, u64, usize); 70] = [
     (Native::GetEntityVelocity, "GET_ENTITY_VELOCITY", 0x2730_6B56_B7FA_2D4E, 0x3C0_AAB0),
     (Native::NearbyVehicles, "GET_PED_NEARBY_VEHICLES", 0x05DE_F27D_3007_9634, 0x4BC_B6A0),
     (Native::DoesEntityExist, "DOES_ENTITY_EXIST", 0xD1F0_E988_2BD4_2914, 0x3C0_7510),
+    (Native::IsUpsideDown, "IS_ENTITY_UPSIDEDOWN", 0xBE55_26B5_EF62_1C25, 0x3C0_E6F0),
     // The on-foot view, 0 to 2 nearest to farthest: set holds it until cleared, and View does not step it.
     (Native::SetFollowView, "SET_FOLLOW_PED_CAM_VIEW_MODE", 0x45F0_6CF4_5EEF_51DA, 0x3CD_7460),
     (Native::InFollowView, "_IS_IN_GAMEPLAY_CAM_VIEW_MODE", 0xBCEC_0400_5EA6_1048, 0x3CD_43A0),
@@ -673,6 +679,7 @@ const TOTAL_NATIVES: usize = NATIVES.len()
     + FLIGHT_NATIVES.len()
     + VIEW_PHASE_NATIVES.len()
     + LOADING_NATIVES.len()
+    + TRACK_NATIVES.len()
     + STARTUP_NATIVES.len()
     + CAMERA_NATIVES.len()
     + WORLD_NATIVES.len()
@@ -1005,6 +1012,12 @@ impl Hook {
 
 static HOOK: OnceLock<Hook> = OnceLock::new();
 static HELD: AtomicBool = AtomicBool::new(false);
+
+/// Whether the title has a player right now. It can have one for a moment while it loads.
+pub fn player_exists() -> bool {
+    // SAFETY: the install checked that the image holds this global, and the image stays mapped.
+    HOOK.get().is_some_and(|hook| unsafe { ((hook.base + PLAYER_PED) as *const usize).read_volatile() } != 0)
+}
 
 /// Lets a hook installed held start ticking: a benchmark was asked for.
 pub(crate) fn release_held() {
@@ -2021,6 +2034,11 @@ pub(crate) fn axes([pitch, roll, heading]: [f32; 3]) -> [[f32; 3]; 3] {
     [up, right, forward]
 }
 
+/// Whether this title flies a VIrage track.
+pub fn track_flight() -> bool {
+    crate::route::virage::boot::installed()
+}
+
 /// # Safety
 /// `image` is the title, mapped, its imports bound, and no title thread runs yet.
 pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: fn() -> u64) {
@@ -2034,6 +2052,14 @@ pub unsafe fn install_asked(base: usize, info: &pengvin_pe::ImageInfo, sample: f
     if benchmark_flight && flight.is_none() {
         crate::route::flight::abort_setup();
         return;
+    }
+    if flight.as_ref().is_some_and(crate::route::flight::Flight::is_track) {
+        // SAFETY: the caller's promise; the title's size is its image's.
+        if let Err(why) = unsafe { crate::route::virage::boot::install(base, info.size_of_image as usize) } {
+            tracing::error!("VIrage track: the direct start did not install: {why}");
+            crate::route::flight::abort_setup();
+            return;
+        }
     }
     let tour = (!downtown && flight.is_none())
         .then(crate::route::tour::Switches::asked)
@@ -2295,6 +2321,7 @@ unsafe fn install(
         )
         .chain(FLIGHT_NATIVES.iter().take(if flight { FLIGHT_NATIVES.len() } else { 0 }))
         .chain(LOADING_NATIVES.iter().filter(|_| startup))
+        .chain(TRACK_NATIVES.iter().filter(|_| crate::route::virage::boot::installed()))
         .chain(STARTUP_NATIVES.iter().filter(|n| startup || player_camera(n.0)))
         .chain(CAMERA_NATIVES.iter().filter(|_| camera || flight || checking_view))
         .chain(DRIVING_NATIVES.iter().filter(|n| flight || (seat && matches!(n.0, Native::SeatOccupant))))

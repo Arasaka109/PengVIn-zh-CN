@@ -396,6 +396,8 @@ pub(crate) struct TrackedTexture {
     told_since_evicted: std::sync::atomic::AtomicBool,
     husk: bool,
     released: bool,
+    /// The store's newest entry when the title released this one.
+    newest_at_release: u64,
     told_since_covered: std::sync::atomic::AtomicBool,
     cover_named: std::sync::atomic::AtomicU8,
     gpu_writes: std::sync::atomic::AtomicU64,
@@ -468,6 +470,7 @@ impl TrackedTexture {
             told_since_evicted: std::sync::atomic::AtomicBool::new(false),
             husk: false,
             released: false,
+            newest_at_release: 0,
             told_since_covered: std::sync::atomic::AtomicBool::new(false),
             cover_named: std::sync::atomic::AtomicU8::new(0),
             gpu_writes: std::sync::atomic::AtomicU64::new(0),
@@ -1323,6 +1326,24 @@ impl Store {
                 Some((id, runs))
             })
             .collect()
+    }
+
+    /// Whether a released image's wait is over and the title gave its memory to a render target or depth image it made
+    /// afterwards. Its descriptors can still name the old image, but on the console they'd show the new one's pixels.
+    fn reused_since_release(&self, id: u64, frame: u64) -> bool {
+        /// Placed resources start at multiples of this, so a smaller overlap is only padding.
+        const PLACED: u64 = 64 << 10;
+        let Some(e) = self.entries.get(&id).filter(|e| e.released && !e.from_memory() && !e.bound_in_place()) else { return false };
+        if e.credit_through != 0 && !e.credit_expired(frame) {
+            return false;
+        }
+        let end = e.va.saturating_add(e.live_reach());
+        let mut reused = false;
+        self.visit_overlapping(e.va, e.live_reach(), |other, x| {
+            let shared = end.min(x.va.saturating_add(x.live_reach())).saturating_sub(e.va.max(x.va));
+            reused |= other > e.newest_at_release && x.owners != 0 && !x.released && x.desc.flags & 0x3 != 0 && shared >= PLACED;
+        });
+        reused
     }
 
     fn dead_by(&self, id: u64, witness: u64) -> bool {
@@ -2503,7 +2524,10 @@ pub(crate) fn destroyed(texture: TextureId) {
                     super::slot_map::res_pass(|r| r.released_unmapped_at_release += 1);
                 }
             }
-            store.entries.get_mut(&id).unwrap().set_released(id, true);
+            let newest = store.next;
+            let e = store.entries.get_mut(&id).unwrap();
+            e.set_released(id, true);
+            e.newest_at_release = newest;
             super::slot_map::res_note(|r| r.released_kept += 1);
             return;
         }
@@ -2585,7 +2609,7 @@ fn retire_released(frame: u64) {
         .iter()
         .copied()
         .collect();
-    let mut unmapped = Vec::new();
+    let mut given_up = Vec::new();
     let mut bytes = 0;
     for chunk in ids.chunks(256) {
         let entries: Vec<_> = {
@@ -2594,8 +2618,8 @@ fn retire_released(frame: u64) {
                 .iter()
                 .filter_map(|&id| {
                     let e = store.entries.get(&id).filter(|e| e.released)?;
-                    if !title_mapped(e) {
-                        unmapped.push(id);
+                    if !title_mapped(e) || e.held() != 0 && store.reused_since_release(id, frame) {
+                        given_up.push(id);
                         return None;
                     }
                     Some((id, e.native?.image, e.credit_expired(frame)))
@@ -2621,7 +2645,7 @@ fn retire_released(frame: u64) {
             }
         }
     }
-    bytes += retire_unmapped_released(&unmapped);
+    bytes += retire_given_up(&given_up, frame);
     if bytes >= SEND_AT_BYTES && let Err(res) = sync::send_prologue_now() {
         tracing::warn!(res, "the descriptors of released images were not cleared on the card ahead of the title's next submission");
     }
@@ -2631,18 +2655,25 @@ fn retire_released(frame: u64) {
 /// over a second, and its new images have no room on a full card before then.
 const SEND_AT_BYTES: u64 = 256 << 20;
 
-fn retire_unmapped_released(ids: &[u64]) -> u64 {
-    static NAMED: Mutex<Vec<(Vec<u64>, u64, u64, Box<dyn std::any::Any + Send>)>> = Mutex::new(Vec::new());
+/// Lets go of released images whose memory the title unmapped or uses for something else, though its descriptors still name them.
+fn retire_given_up(ids: &[u64], frame: u64) -> u64 {
+    static NAMED: Mutex<Vec<(Vec<u64>, u64, u64, bool, Box<dyn std::any::Any + Send>)>> = Mutex::new(Vec::new());
     let mut named = NAMED.lock().unwrap_or_else(|e| e.into_inner());
     for chunk in ids.chunks(64) {
         let mut store = write_store();
         for &id in chunk {
-            let Some(e) = store.entries.get(&id).filter(|e| e.released && !title_mapped(e)) else { continue };
+            let Some(e) = store.entries.get(&id).filter(|e| e.released) else { continue };
+            let unmapped = !title_mapped(e);
+            let why = match unmapped {
+                true => "the title released it and unmapped its memory",
+                false if store.reused_since_release(id, frame) => "the title released it and reused its memory",
+                false => continue,
+            };
             let bytes = e.held();
             let images = images_of(&e.vk_image, &e.twin, &e.stencil_twin);
             let images = images.into_iter().map(super::slot_map::image_id).collect();
-            if let Some((parts, born)) = store.take_out(id, &|| "the title released it and unmapped its memory".into()) {
-                named.push((images, bytes, born, Box::new(parts)));
+            if let Some((parts, born)) = store.take_out(id, &|| why.into()) {
+                named.push((images, bytes, born, unmapped, Box::new(parts)));
             }
         }
     }
@@ -2652,16 +2683,17 @@ fn retire_unmapped_released(ids: &[u64]) -> u64 {
     let left = super::slot_map::zero_slots(named.iter().flat_map(|(images, ..)| images).copied().collect());
     let settled = sync::settled();
     let mut gone = 0;
-    for (_, bytes, born, parts) in named.extract_if(.., |(images, ..)| !images.iter().any(|id| left.contains(id))) {
+    for (_, bytes, born, unmapped, parts) in named.extract_if(.., |(images, ..)| !images.iter().any(|id| left.contains(id))) {
         gone += bytes;
-        // the title sends some lists it recorded once in every frame, which keeps `settled` at the first of them
-        sync::retire_since(parts, settled.max(born));
+        // the title sends some lists it recorded once in every frame, which keeps `settled` at the first of them. Memory that is
+        // still mapped waits for every list that could draw to the image, as one that isn't queued now can be sent again
+        sync::retire_since(parts, if unmapped { settled.max(born) } else { born });
     }
-    UNMAPPED_NAMED.store(!named.is_empty(), std::sync::atomic::Ordering::Relaxed);
+    GIVEN_UP_NAMED.store(!named.is_empty(), std::sync::atomic::Ordering::Relaxed);
     gone
 }
 
-pub(crate) static UNMAPPED_NAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+pub(crate) static GIVEN_UP_NAMED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 static RELEASED: Mutex<std::collections::BTreeSet<u64>> =
     Mutex::new(std::collections::BTreeSet::new());

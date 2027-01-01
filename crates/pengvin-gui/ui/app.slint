@@ -4,10 +4,12 @@ export { GraphicsImpact, GraphicsPicture, GraphicsHelp }
 import { Ink, Motion, Modal, Theme, Tone, Locale, Pressable, Glyph, Action, Button, ActionKind, Card, Toggle, Select, ChoiceList, MenuCard, Buttons, ButtonCell, Notches, Pill, PillVariant, Icon, TextLink, MonoText, TextField, TextArea, PrimaryButton, Segmented, Row, Tab, IconButton, PageTitle, SectionTitle, BodyText, Caption } from "kit.slint";
 import { Optimizer, SetupChoice, GraphicsChange, TrialResult, OptimizerModal } from "optimizer.slint";
 export { Optimizer, SetupChoice, GraphicsChange, TrialResult }
-import { ModsPage, DropFolderModal, RemoveModsModal, Mods, ModEntry, RemovalChoice, ModSetting, ModSettingKind, StylePack, ModPack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource } from "mods.slint";
-export { Mods, ModEntry, RemovalChoice, ModSetting, ModSettingKind, StylePack, ModPack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource }
+import { ModsPage, DropFolderModal, RemoveModsModal, Mods, ModEntry, RemovalChoice, ModSetting, ModSettingKind, StylePack, ModPack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource, BrowserVersion } from "mods.slint";
+export { Mods, ModEntry, RemovalChoice, ModSetting, ModSettingKind, StylePack, ModPack, KeroseneSettings, BlockKind, ReadmeBlock, ModPicture, BrowserMod, BrowserDep, BrowserStatus, BrowserSource, BrowserVersion }
 import { ScrollView, ListView } from "kit.slint";
 import { LogPane } from "log.slint";
+import { NewYear, NewYearFrame, NewYearScene, NewYearCountdown, NewYearShow } from "new-year.slint";
+export { NewYear, NewYearFrame }
 import { FramedWindow, TitleBar, WindowAction } from "window.slint";
 import { Replay, ReplayArg, ReplayFigure, ReplayMetric, ReplayScene } from "replay.slint";
 export { Replay, ReplayArg, ReplayFigure, ReplayMetric, ReplayScene }
@@ -15,7 +17,7 @@ import { BenchmarkDetailsPage, StatTile, FrametimeGraph, FactsCard, RunStat, Run
 import { ExperimentsIntro } from "experiments-intro.slint";
 import { ExperimentsPage } from "experiments.slint";
 import { Lab, Dashboard } from "experiment-model.slint";
-export { Lab, StudyShot, StudyFrame, StudyPass, Comparison, ExperimentGraph, ExperimentMetric, FrameStatus, ActivityRow, RunOffer, RunResult, StudioMachine, RunStatus, RunSteps, Dashboard, ExperimentViews, ExperimentNav, ExperimentDetail, AdminRun, AdminExperiment, Destination, IndexRow } from "experiment-model.slint";
+export { Lab, StudyShot, StudyFrame, StudyPass, Comparison, ExperimentGraph, ExperimentMetric, FrameStatus, ActivityRow, RunOffer, RunResult, StudioMachine, RunStatus, RunSteps, Dashboard, ReportRow, SharedReport, ExperimentViews, ExperimentNav, ExperimentDetail, AdminRun, AdminExperiment, Destination, IndexRow } from "experiment-model.slint";
 import { ShaderCard, ShaderTotals } from "shaders.slint";
 import { ResearchAccess, Privacy, PrivacyPage, Permission, Record, LocalFile, FieldRow, DataRow } from "privacy.slint";
 import { Reports, ReportsPage, ReviewModal, DataModal, ReportItem, Note, TeamMessage, Cover, Offer } from "reports.slint";
@@ -43,6 +45,12 @@ export global Nav {
     out property <string> right-shoulder: root.controller-family == ControllerFamily.play-station || root.controller-family == ControllerFamily.steam ? "R1" : root.controller-family == ControllerFamily.nintendo ? "R" : "RB";
 }
 export struct PreviousBuild { id: string, short: string, date: string, subject: string, notes: string }
+export struct SeedItem { name: string, size: string, connections: int, uploaded: string }
+export struct SeedActivity {
+    status: string, uploading: bool, warning: bool, timed: bool, files: [SeedItem], release: string,
+    connections: int, speed: string, uploaded: string, network: string, uptime: string, last: string,
+    today: string, week: string, total: string, peak: string, line: string,
+}
 export enum UpdateStage { sync, verify, build, install }
 // `detail-value` fills the only placeholder in `detail`; `count` is the English "{done} of {total} tasks", filled
 // from `done` and `total`.
@@ -74,7 +82,9 @@ export struct LogItem { name: string, path: string, when: string, live: bool, la
 // `own` for a file photo mode saved, which the launcher may delete; the phone camera's photos are the title's.
 export struct PhotoItem { path: string, when: string, thumb: image, own: bool }
 export struct BenchmarkSummary { shown: bool, fps: string, low: string, when: string, setup: string, best: string, best-when: string }
-export struct BenchmarkRunItem { id: string, name: string, when: string, preset: string, kept: string, output: string, fps: string, low: string, shown: string, delta: string, baseline: string, problem: string, instrumented: bool, replay: bool }
+export struct BenchmarkRunItem { id: string, name: string, when: string, preset: string, kept: string, output: string, fps: string, low: string, shown: string, delta: string, baseline: string, problem: string, instrumented: bool, replay: bool,
+    // The page a mod's benchmark wrote for it.
+    report: string }
 
 
 // One label of the Controls drawing and the button it points at, in drawing units. Align: 0 left, 1 centre, 2 right.
@@ -297,6 +307,9 @@ export global App {
     in property <bool> notify-updates;
     in property <bool> auto-update;
     in property <bool> seed-releases;
+    in property <SeedActivity> seed-activity;
+    in property <int> seed-limit;
+    in property <bool> seed-pause-playing;
     in property <bool> unstable-updates;
     in property <string> update-offer;
     in property <string> update-notes;
@@ -460,21 +473,15 @@ export global App {
     callback remove-shortcut();
     callback add-shortcut();
     in property <bool> has-shortcut;
-    in property <bool> priority-offered;
-    in property <bool> priority-on;
-    in property <bool> priority-old;
-    in property <bool> priority-asking;
-    in property <bool> priority-invite;
-    in property <string> priority-other;
-    in property <bool> priority-pauses;
-    callback change-priority(bool);
-    callback dismiss-priority();
     callback restart();
     callback set-update-notice(bool);
     callback set-auto-update(bool);
     callback set-seed-releases(bool);
+    callback set-seed-limit(int);
+    callback pause-seed(int);
+    callback pause-seed-playing(bool);
+    callback retry-seed();
     callback set-unstable-updates(bool);
-    // Where updates come from: BitTorrent (signed), GitHub, GitLab or custom; fetch with git, gh or a command.
     in property <int> update-host;
     in property <string> update-address;
     in property <int> update-fetch;
@@ -557,6 +564,7 @@ export global App {
     callback set-language(int);
     callback set-snow(bool);
     callback set-christmas-splash(bool);
+    callback set-fireworks(bool);
     // What the launcher does while Play runs the title, by its place in the list.
     in property <int> while-playing: 1;
     callback set-while-playing(int);
@@ -880,8 +888,8 @@ component Wordmark inherits Rectangle {
     height: self.size; width: self.size * 2166 / 577;
     preferred-width: self.width; preferred-height: self.height;
     Image {
-        // Under the Christmas wordmark, which fades over it: crossfading both would show the page through them.
-        width: parent.width; height: parent.height; opacity: Ink.festive >= 1 ? 0 : 1;
+        // Under the Christmas or New Year wordmark, which fades over it: crossfading both would show the page through them.
+        width: parent.width; height: parent.height; opacity: Ink.festive >= 1 || Ink.gala >= 1 ? 0 : 1;
         source: Ink.theme == Theme.light || (Ink.fade < 1 && Ink.from-theme == Theme.light) ? @image-url("../assets/pengvin-wordmark-ink.svg") : @image-url("../assets/brand/wordmark-pengvin.svg");
         image-fit: contain; accessible-role: AccessibleRole.none;
     }
@@ -889,6 +897,12 @@ component Wordmark inherits Rectangle {
     if Ink.festive > 0: Image {
         width: parent.width; height: parent.height; opacity: Ink.festive;
         source: @image-url("../assets/brand/wordmark-pengvin-xmas.svg");
+        image-fit: contain; accessible-role: AccessibleRole.none;
+    }
+    // New Year: the V and the I turn gold.
+    if Ink.gala > 0: Image {
+        width: parent.width; height: parent.height; opacity: Ink.gala;
+        source: @image-url("../assets/brand/wordmark-pengvin-new-year.svg");
         image-fit: contain; accessible-role: AccessibleRole.none;
     }
 }
@@ -1558,26 +1572,27 @@ component ShaderProgress inherits ShaderCard {
     }
 }
 
-// Home's line on an NVIDIA card, whatever its driver.
+// Home's line on an NVIDIA card that still needs something before it can play.
 component PreviewNote inherits HorizontalLayout {
     alignment: start; spacing: Ink.space-2; height: 22px;
-    VerticalLayout { alignment: center; Pill { label: Locale.t("NVIDIA preview"); variant: PillVariant.warn; } }
+    VerticalLayout { alignment: center; Pill { label: "NVIDIA"; variant: PillVariant.warn; } }
     Text {
         text: App.preview-undone != "" ? Locale.t(App.preview-undone)
-            : App.preview == PreviewStage.nightly ? Locale.t("Not ready to play. Only on Nightly.")
+            : App.preview == PreviewStage.nightly ? Locale.t("Only on Nightly.")
             : App.preview == PreviewStage.card ? Locale.t("Needs a GTX 16, RTX 20, RTX 30, RTX 40 or RTX 50 card.")
             : App.preview == PreviewStage.kernel ? Locale.t("Needs Linux 7.2, 7.3 or 7.4.")
             : App.preview == PreviewStage.firmware ? Locale.t("Your card needs newer firmware.")
             : App.preview == PreviewStage.update ? Locale.t("Needs a driver update.")
+            : App.preview == PreviewStage.driver ? Locale.t("NVIDIA’s own driver is running.")
             : App.preview == PreviewStage.keep ? Locale.t("Keep this driver, or your PC restarts with NVIDIA’s.")
             : App.preview == PreviewStage.picked ? Locale.t("A setting keeps you on NVIDIA’s own driver.")
-            : App.preview == PreviewStage.ready && App.ready ? Locale.t("Expect crashes, broken graphics and low frame rates.")
-            : Locale.t("Not ready to play.");
+            : Locale.t("Not set up yet.");
         color: Ink.text; font-size: Ink.label-size; vertical-alignment: center;
     }
 }
 
 component HomePage inherits Rectangle {
+    property <bool> nvidia-note: App.preview-undone != "" || (App.preview != PreviewStage.none && App.preview != PreviewStage.ready);
     // The page's own fade in, for the penguin: drawn scaled, it does not take the fade of the page around it.
     property <bool> entered;
     property <float> enter: self.entered ? 1 : 0;
@@ -1606,6 +1621,7 @@ component HomePage inherits Rectangle {
             // bands, then the penguin on it. The sun rises into place first in the opening.
             Rectangle {
                 y: (1 - root.sun) * Motion.intro-rise; width: parent.width; height: parent.height;
+                visible: Ink.gala < 1;
                 Image {
                     x: scene.art-x; y: scene.art-y; width: scene.art-width; height: scene.art-height;
                     // The moon keeps the sun's outline, so the horizon and the wash fit either.
@@ -1645,6 +1661,7 @@ component HomePage inherits Rectangle {
                 x: self.from * (1 - root.bands); width: bands.width - self.x;
                 y: 0; height: parent.height;
                 clip: true;
+                visible: Ink.gala < 1;
                 bands := Path {
                     property <float> x0: 480 - scene.art-x / scene.art-width * 1860;
                     // The sun's circle, fitted to the lockup's outline to within two units.
@@ -1700,6 +1717,8 @@ component HomePage inherits Rectangle {
                 background: Ink.page;
                 opacity: 1 - root.sun;
             }
+            // New Year: its own scene in place of the sun and its horizon.
+            if Ink.gala > 0: NewYearScene { width: parent.width; height: parent.height; opacity: root.sun * Ink.gala; }
             // The penguin lands on the sun a moment later: it drops a few pixels into place, grows to full size from
             // its feet and fades in, as one image.
             Image {
@@ -1709,7 +1728,7 @@ component HomePage inherits Rectangle {
                 source: Ink.theme == Theme.light ? @image-url("../assets/pengvin-penguin-inverse.svg") : @image-url("../assets/brand/lockup-penguin.svg");
                 image-fit: contain;
                 // Under the penguin in the hat, which fades over it: crossfading both would show the sun through him.
-                opacity: root.penguin * root.enter * (Ink.festive >= 1 ? 0 : 1);
+                opacity: root.penguin * root.enter * (Ink.festive >= 1 || Ink.gala >= 1 ? 0 : 1);
                 transform-scale: Motion.intro-penguin-scale + (1 - Motion.intro-penguin-scale) * root.penguin;
                 transform-origin: { x: self.width * 0.5, y: self.height };
                 accessible-role: AccessibleRole.none;
@@ -1725,18 +1744,41 @@ component HomePage inherits Rectangle {
                 transform-origin: { x: self.width * 0.5, y: self.height };
                 accessible-role: AccessibleRole.none;
             }
+            // New Year: the penguin in a top hat and a bow tie, in the same place. Its picture reaches 138 units higher for the
+            // hat and 35 lower for the feet, of the lockup's 1274.
+            if Ink.gala > 0: Image {
+                x: scene.art-x; y: scene.art-y - scene.art-height * 138 / 1274 - (1 - root.penguin) * Motion.intro-penguin-rise;
+                width: scene.art-width; height: scene.art-height * 1447 / 1274;
+                source: @image-url("../assets/brand/lockup-penguin-new-year.svg");
+                image-fit: contain;
+                opacity: root.penguin * root.enter * Ink.gala;
+                transform-scale: Motion.intro-penguin-scale + (1 - Motion.intro-penguin-scale) * root.penguin;
+                transform-origin: { x: self.width * 0.5, y: self.height };
+                accessible-role: AccessibleRole.none;
+            }
             VerticalLayout {
                 x: Ink.page-padding;
                 y: max(Ink.space-4, round((scene.band-top - self.preferred-height - Ink.space-3) / 1px) * 1px);
                 width: min(480px, parent.width - Ink.page-padding * 2);
                 height: self.preferred-height;
                 spacing: 0px;
+                if Ink.gala > 0: Rise { t: root.words;
+                    VerticalLayout { padding-bottom: Ink.space-4;
+                        Text {
+                            text: Locale.fill(Locale.t("NEW YEAR / {year}"), "year", Ink.greeted-year);
+                            color: Ink.accent; opacity: Ink.gala; font-size: Ink.section-size; font-weight: Ink.semibold; letter-spacing: 4px;
+                        }
+                    }
+                }
                 Rise { t: root.words;
                     HorizontalLayout { alignment: start; Wordmark { accessible-role: AccessibleRole.none; } }
                 }
+                if Ink.gala > 0 && NewYear.countdown > 0: Rise { t: root.words;
+                    VerticalLayout { padding-top: Ink.space-5; HorizontalLayout { alignment: start; NewYearCountdown { opacity: Ink.gala; } } }
+                }
                 Rectangle { height: Ink.space-5; }
-                if App.preview != PreviewStage.none: Rise { t: root.actions; PreviewNote {} }
-                if App.preview != PreviewStage.none: Rectangle { height: Ink.space-3; }
+                if root.nvidia-note: Rise { t: root.actions; PreviewNote {} }
+                if root.nvidia-note: Rectangle { height: Ink.space-3; }
                 if App.preparing && App.activity == Activity.playing: ShaderProgress { controls: true; }
                 if !App.preparing || App.activity != Activity.playing: Rise { t: root.actions;
                     HorizontalLayout {
@@ -1751,7 +1793,7 @@ component HomePage inherits Rectangle {
                                     font-size: 16px; icon-size: 18px; icon-gap: 7px; optical-offset: 4px;
                                     label: App.preview == PreviewStage.nightly ? Locale.t("Switch to Nightly")
                                         : App.preview == PreviewStage.firmware ? Locale.t("Get the firmware")
-                                        : App.preview == PreviewStage.setup ? Locale.t("Set up the preview")
+                                        : App.preview == PreviewStage.setup ? Locale.t("Set up the driver")
                                         : App.preview == PreviewStage.update ? Locale.t("Update driver")
                                         : App.preview == PreviewStage.driver ? Locale.t("Switch driver")
                                         : App.preview == PreviewStage.keep ? Locale.t("Keep this driver")
@@ -2565,26 +2607,36 @@ component ControlsDrawing inherits Rectangle {
 component AppearanceSection inherits VerticalLayout {
     SettingsHeading { text: (App.settings-searching ? "PengVIn · " : "") + Locale.t("Appearance"); first: !App.settings-searching || App.settings.length == 0; }
     Rectangle {
+        background: Ink.rounded ? Ink.raised : transparent; border-radius: Ink.card-radius;
         TouchArea { enabled: App.settings-searching; mouse-cursor: self.enabled ? MouseCursor.pointer : MouseCursor.default; clicked => { App.select-group("PengVIn"); } }
         VerticalLayout { padding-left: Ink.space-5; padding-right: Ink.space-5;
-            Row { title: Locale.t("Language"); control-width: 340px; divider: false;
+            Row { title: Locale.t("Language"); control-width: 340px; divider: Ink.rounded;
                 Select { accessible-label: Locale.t("Language"); model: App.languages; current-index: App.language-index; max-rows: 5; picked(index) => { App.set-language(index); } }
             }
-            Row { title: Locale.t("Theme"); control-width: 340px; divider: false;
+            Row { title: Locale.t("Theme"); control-width: 440px; divider: Ink.rounded;
                 Segmented {
                     label: Locale.t("Theme");
-                    model: [Locale.t("Original"), Locale.t("Light"), Locale.t("Dark"), Locale.t("Christmas")];
-                    current: Ink.theme == Theme.light ? 1 : Ink.theme == Theme.dark ? 2 : Ink.theme == Theme.christmas ? 3 : 0;
-                    picked(index) => { App.set-theme(index == 1 ? Theme.light : index == 2 ? Theme.dark : index == 3 ? Theme.christmas : Theme.original); }
+                    model: [Locale.t("Original"), Locale.t("Light"), Locale.t("Dark"), Locale.t("Christmas"), Locale.t("New Year")];
+                    current: Ink.theme == Theme.light ? 1 : Ink.theme == Theme.dark ? 2 : Ink.theme == Theme.christmas ? 3 : Ink.theme == Theme.new-year ? 4 : 0;
+                    picked(index) => { App.set-theme(index == 1 ? Theme.light : index == 2 ? Theme.dark : index == 3 ? Theme.christmas : index == 4 ? Theme.new-year : Theme.original); }
                 }
             }
-            if Ink.theme == Theme.christmas: Row { title: Locale.t("Falling snow"); divider: false;
+            if Ink.theme == Theme.christmas: Row { title: Locale.t("Falling snow"); divider: Ink.rounded;
                 HorizontalLayout { alignment: end; Toggle { checked: Ink.snow; label: Locale.t("Falling snow"); toggled(on) => { App.set-snow(on); } } }
             }
-            if Ink.theme == Theme.christmas: Row { title: Locale.t("Christmas splash screen"); help: Locale.t("The title opens with the Christmas logo."); divider: false;
+            if Ink.theme == Theme.new-year: Row { title: Locale.t("Moving fireworks"); help: Locale.t("On the home page. The midnight show still plays."); divider: Ink.rounded;
+                HorizontalLayout { alignment: end; Toggle { checked: Ink.fireworks; label: Locale.t("Moving fireworks"); toggled(on) => { App.set-fireworks(on); } } }
+            }
+            if Ink.theme == Theme.new-year && !Ink.by-processor: Row { title: Locale.t("Midnight show"); help: Locale.t("Starts by itself at midnight on New Year’s Eve."); divider: Ink.rounded;
+                HorizontalLayout { alignment: end; VerticalLayout { alignment: center; Action { label: Locale.t("Watch"); icon: "play"; enabled: App.free; activate => { NewYear.watch(); } } } }
+            }
+            if Ink.theme == Theme.new-year && !Ink.by-processor: Row { title: Locale.t("Show sound"); help: Locale.t("Music, the cannon and the fireworks of the midnight show."); divider: Ink.rounded;
+                HorizontalLayout { alignment: end; Toggle { checked: NewYear.sound; label: Locale.t("Show sound"); toggled(on) => { NewYear.set-sound(on); } } }
+            }
+            if Ink.theme == Theme.christmas: Row { title: Locale.t("Christmas splash screen"); help: Locale.t("The title opens with the Christmas logo."); divider: Ink.rounded;
                 HorizontalLayout { alignment: end; Toggle { checked: Ink.christmas-splash; label: Locale.t("Christmas splash screen"); toggled(on) => { App.set-christmas-splash(on); } } }
             }
-            Row { title: Locale.t("While playing"); control-width: 340px; divider: false;
+            Row { title: Locale.t("While playing"); control-width: 340px; divider: Ink.rounded && App.has-install;
                 Segmented {
                     label: Locale.t("While playing");
                     model: [Locale.t("Stay open"), Locale.t("Hide"), Locale.t("Hide, then quit")];
@@ -2641,10 +2693,14 @@ component SettingsPage inherits Rectangle {
                 activate => { Optimizer.open(); }
             }
             if root.settings && !App.settings-searching && App.group-reset && !root.resetting: VerticalLayout { alignment: center;
-                Action { label: Locale.t("Reset all"); icon: "undo"; kind: ActionKind.quiet; enabled: App.free; activate => { root.resetting = true; } }
+                Action { label: App.group == "Graphics" ? Locale.t("Reset") : Locale.t("Reset all"); icon: "undo"; kind: ActionKind.quiet; enabled: App.free; activate => { root.resetting = true; } }
             }
             if root.settings && !App.settings-searching && root.resetting: HorizontalLayout { spacing: Ink.space-3;
-                Caption { text: Locale.fill(Locale.t("Reset every {group} setting to default?"), "group", Locale.t(App.group)); color: Ink.text; vertical-alignment: center; }
+                Caption {
+                    text: App.group == "Graphics" ? Locale.t("Reset graphics and keep window settings?")
+                        : Locale.fill(Locale.t("Reset every {group} setting to default?"), "group", Locale.t(App.group));
+                    color: Ink.text; vertical-alignment: center;
+                }
                 VerticalLayout { alignment: center; Action { label: Locale.t("Cancel"); kind: ActionKind.quiet; activate => { root.resetting = false; } } }
                 VerticalLayout { alignment: center; Action { label: Locale.t("Reset"); kind: ActionKind.danger; enabled: App.free; activate => { root.resetting = false; App.reset-group(); } } }
             }
@@ -2726,15 +2782,16 @@ component SettingsPage inherits Rectangle {
                     property <bool> first: i == 0 || s.section != App.settings[i - 1].section;
                     property <bool> last: i == App.settings.length - 1 || s.section != App.settings[i + 1].section;
                     property <bool> steam: s.key == "game";
-                    property <bool> priority: s.key == "title.affinity" && App.priority-offered;
-                    property <bool> more: entry.steam || entry.priority;
-                    if entry.first && s.kind == SettingKind.group && i > 0: Rectangle { height: App.settings[i - 1].depth == 0 && App.settings[i - 1].kind == SettingKind.group ? 0px : Ink.space-4; }
+                    if entry.first && s.kind == SettingKind.group && i > 0: Rectangle { height: App.settings[i - 1].depth == 0 && App.settings[i - 1].kind == SettingKind.group && !Ink.rounded ? 0px : Ink.space-4; }
                     if entry.first && s.kind != SettingKind.group: SettingsHeading { text: Locale.t(s.section); note: Locale.t(s.section-note); first: i == 0 && (App.settings-searching || !App.appearance-shown); }
                     Rectangle {
+                        background: Ink.rounded ? Ink.raised : transparent;
+                        border-top-left-radius: entry.first ? Ink.card-radius : 0px; border-top-right-radius: self.border-top-left-radius;
+                        border-bottom-left-radius: entry.last && !entry.steam ? Ink.card-radius : 0px; border-bottom-right-radius: self.border-bottom-left-radius;
                         HorizontalLayout { padding-left: Ink.space-5; padding-right: Ink.space-5;
                             row := SettingRow {
                                 item: s;
-                                divider: false;
+                                divider: Ink.rounded && !(entry.last && !entry.steam);
                                 picked: s.key == App.focus-key;
                                 settings-reset: App.settings-reset;
                                 narrow: root.panel && root.list-width < 640px; room: root.list-width - Ink.space-5 * 2;
@@ -2755,32 +2812,12 @@ component SettingsPage inherits Rectangle {
                             }
                         }
                     }
-                    if entry.priority: Rectangle {
-                        border-bottom-left-radius: entry.last ? Ink.card-radius : 0px; border-bottom-right-radius: self.border-bottom-left-radius;
-                        HorizontalLayout { padding-left: Ink.space-5; padding-right: Ink.space-5;
-                            Row {
-                                title: Locale.t("CPU Priority"); divider: false;
-                                help: App.priority-other != "" ? (App.priority-pauses
-                                        ? Locale.fill(Locale.t("Pauses {program} while you play."), "program", App.priority-other)
-                                        : Locale.fill(Locale.t("Stays off while {program} runs."), "program", App.priority-other))
-                                    : App.priority-old ? Locale.t("This version of PengVIn has a newer one.")
-                                    : Locale.t("Keeps the title smooth while shaders build or other programs run.");
-                                HorizontalLayout { alignment: end; spacing: Ink.space-2;
-                                    if App.priority-asking: Caption { text: Locale.t("Waiting for your password…"); vertical-alignment: center; }
-                                    if App.priority-old && !App.priority-asking: Action { label: Locale.t("Update"); kind: ActionKind.primary; activate => { App.change-priority(true); } }
-                                    if !App.priority-asking: Action {
-                                        label: App.priority-on ? Locale.t("Turn off") : Locale.t("Turn on"); accessible-label: Locale.fill(Locale.t("{action} CPU priority"), "action", self.label); icon: App.priority-on ? "" : "shield";
-                                        activate => { App.change-priority(!App.priority-on); }
-                                    }
-                                }
-                            }
-                        }
-                    }
                     if entry.steam: Rectangle {
+                        background: Ink.rounded ? Ink.raised : transparent;
                         border-bottom-left-radius: entry.last ? Ink.card-radius : 0px; border-bottom-right-radius: self.border-bottom-left-radius;
                         HorizontalLayout { padding-left: Ink.space-5; padding-right: Ink.space-5;
                             Row {
-                                title: Locale.t("Add to Steam"); divider: false;
+                                title: Locale.t("Add to Steam"); divider: Ink.rounded && !entry.last;
                                 HorizontalLayout { spacing: Ink.space-2;
                                     launcher := Action { label: Locale.t("Launcher"); horizontal-stretch: 1; enabled: App.free && !App.adding-to-steam;
                                         // With more than one profile, it asks which one the shortcut opens to.
@@ -2842,20 +2879,35 @@ component NavItem inherits Pressable {
     feedback: false; focus-ring: false;
     accessible-role: AccessibleRole.list-item; accessible-label: root.title; accessible-item-selected: root.selected;
     Rectangle {
-        border-radius: Ink.control-radius;
+        border-radius: Ink.rounded ? self.height / 2 : Ink.control-radius;
         background: !root.selected && root.hovered ? Ink.control : transparent;
         border-width: Ink.focus-visible && root.has-focus ? 2px : 0px; border-color: Ink.focus;
         animate background { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
         HorizontalLayout {
-            padding-left: Ink.space-3; padding-right: Ink.space-3; spacing: Ink.space-3;
+            padding-left: Ink.rounded ? Ink.space-5 : Ink.space-3; padding-right: self.padding-left; spacing: Ink.rounded ? Ink.space-4 : Ink.space-3;
             VerticalLayout { alignment: center; Glyph { name: root.icon; colour: root.selected ? Ink.accent : Ink.muted; } }
             Text {
-                text: root.title; color: root.selected || root.hovered ? Ink.text : Ink.muted;
+                text: root.title; color: root.selected || root.hovered || Ink.rounded ? Ink.text : Ink.muted;
                 font-size: Ink.label-size; font-weight: root.selected ? Ink.semibold : Ink.medium;
                 vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
                 animate color { duration: Motion.quick; easing: Motion.ease-hover; enabled: Ink.motion; }
             }
-            if root.dot: VerticalLayout { alignment: center; Dot { colour: Ink.accent; width: 6px; height: 6px; border-radius: 3px; } }
+            if root.dot && !(Ink.rounded && root.selected): VerticalLayout { alignment: center; Dot { colour: Ink.accent; width: 6px; height: 6px; border-radius: 3px; } }
+        }
+    }
+}
+
+// The name over a group of entries in the Settings sidebar.
+component NavHeading inherits Rectangle {
+    in property <string> text;
+    HorizontalLayout {
+        padding-left: Ink.rounded ? Ink.space-2 : Ink.space-3; spacing: Ink.space-3;
+        Text {
+            text: root.text; color: Ink.rounded ? Ink.muted : Ink.disabled; font-size: Ink.rounded ? Ink.body-size : Ink.caption-size;
+            font-weight: Ink.semibold; vertical-alignment: center;
+        }
+        VerticalLayout { alignment: center; horizontal-stretch: 1;
+            Rectangle { height: 1px; background: Ink.rounded ? @linear-gradient(90deg, Ink.line 0%, Ink.line.transparentize(1) 100%) : transparent; }
         }
     }
 }
@@ -2894,18 +2946,20 @@ component SettingsNav inherits Rectangle {
         x: 0px; width: parent.width; height: root.pitch - 2px;
         y: root.game >= root.games ? root.dev-top + (root.game - root.games) * root.pitch
             : root.game >= 0 ? root.label + root.game * root.pitch : root.own-top + max(0, root.own) * root.pitch;
-        border-radius: Ink.control-radius;
+        border-radius: Ink.rounded ? self.height / 2 : Ink.control-radius;
         background: Ink.selected;
         animate y { duration: 260ms; easing: cubic-bezier(0.22, 1, 0.36, 1); enabled: Ink.motion; }
-        Rectangle { x: 0px; y: Ink.space-2; width: 3px; height: parent.height - Ink.space-2 * 2; border-radius: 1.5px; background: Ink.accent; }
+        if !Ink.rounded: Rectangle { x: 0px; y: Ink.space-2; width: 3px; height: parent.height - Ink.space-2 * 2; border-radius: 1.5px; background: Ink.accent; }
+        if Ink.rounded: Rectangle { x: Ink.space-5 + (Ink.icon-size - self.width) / 2; width: 30px; height: 30px; border-radius: 15px; background: Ink.page.transparentize(0.55); }
+        if Ink.rounded: Dot { x: parent.width - self.width - Ink.space-4; y: (parent.height - self.height) / 2; colour: Ink.accent; width: 8px; height: 8px; border-radius: 4px; }
     }
-    Text { x: Ink.space-3; y: 0px; height: root.label; text: Locale.t("Title"); color: Ink.disabled; font-size: Ink.caption-size; font-weight: Ink.semibold; vertical-alignment: center; }
+    NavHeading { x: 0px; y: 0px; width: parent.width; height: root.label; text: Locale.t("Title"); }
     if App.config-error != "": NavItem { x: 0px; y: root.label; width: parent.width; title: Locale.t("Configuration"); icon: "alert"; selected: root.settings && App.settings-section == 0;
         activate => { root.go(0); } }
     Rectangle {
         x: 0px; y: root.own-top + root.owns * root.pitch; width: parent.width; height: root.dev-block * root.dev-open;
         clip: true;
-        if root.devs > 0: Text { x: Ink.space-3; y: root.gap; height: root.label; text: Locale.t("Developer"); color: Ink.disabled; font-size: Ink.caption-size; font-weight: Ink.semibold; vertical-alignment: center; }
+        if root.devs > 0: NavHeading { x: 0px; y: root.gap; width: parent.width; height: root.label; text: Locale.t("Developer"); }
         for g[i] in App.config-error == "" ? App.groups : []: NavItem {
             x: 0px; y: root.gap + root.label + (i - root.games) * root.pitch; width: parent.width; visible: i >= root.games;
             title: Locale.t(g); selected: i == root.game;
@@ -2924,9 +2978,9 @@ component SettingsNav inherits Rectangle {
     Rectangle {
         x: 0px; y: root.switch-y; width: parent.width; height: root.pitch - 2px;
         HorizontalLayout {
-            padding-left: Ink.space-3; padding-right: Ink.space-2; spacing: Ink.space-3;
+            padding-left: Ink.rounded ? Ink.space-5 : Ink.space-3; padding-right: Ink.space-2; spacing: Ink.rounded ? Ink.space-4 : Ink.space-3;
             VerticalLayout { alignment: center; Glyph { name: "code"; colour: Ink.muted; } }
-            Text { text: Locale.t("Dev options"); color: Ink.muted; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
+            Text { text: Locale.t("Dev options"); color: Ink.rounded ? Ink.text : Ink.muted; font-size: Ink.label-size; font-weight: Ink.medium; vertical-alignment: center; overflow: elide; horizontal-stretch: 1; }
             VerticalLayout { alignment: center; Toggle { checked: App.show-diagnostics && !root.closing; label: Locale.t("Dev options");
                 toggled(v) => {
                     if v { root.closing = false; collapse.running = false; App.toggle-diagnostics(true); }
@@ -2935,7 +2989,7 @@ component SettingsNav inherits Rectangle {
                 } } }
         }
     }
-    Text { x: Ink.space-3; y: root.own-top - root.label; height: root.label; text: "PengVIn"; color: Ink.disabled; font-size: Ink.caption-size; font-weight: Ink.semibold; vertical-alignment: center; }
+    NavHeading { x: 0px; y: root.own-top - root.label; width: parent.width; height: root.label; text: "PengVIn"; }
     NavItem { x: 0px; y: root.own-top; width: parent.width; title: Locale.t("Profiles"); icon: "list"; selected: root.own == 0; activate => { Nav.go(Page.profiles); } }
     NavItem { x: 0px; y: root.own-top + root.pitch; width: parent.width; title: Locale.t("Import and export"); icon: "save"; selected: root.own == 1; activate => { root.go(1); } }
     NavItem { x: 0px; y: root.own-top + root.pitch * 2; width: parent.width; title: Locale.t("Updates"); icon: "download"; dot: App.announce-update; selected: root.own == 2; activate => { Nav.go(Page.updates); } }
@@ -3233,7 +3287,7 @@ component PreviewFact inherits HorizontalLayout {
     in property <string> text;
     in property <string> detail;
     spacing: Ink.space-3;
-    VerticalLayout { alignment: start; padding-top: 2px; Glyph { name: root.glyph; colour: Ink.warn-text; } }
+    VerticalLayout { alignment: start; padding-top: 2px; Glyph { name: root.glyph; colour: Ink.muted; } }
     VerticalLayout { spacing: 2px; horizontal-stretch: 1; alignment: center;
         Text { text: root.text; color: Ink.text; font-size: Ink.body-size; font-weight: Ink.medium; wrap: word-wrap; }
         if root.detail != "": Text { text: root.detail; color: Ink.muted; font-size: Ink.caption-size; wrap: word-wrap; }
@@ -3242,7 +3296,6 @@ component PreviewFact inherits HorizontalLayout {
 
 // Read before the first session on an NVIDIA card, and again after one that lost the card or stopped the computer.
 component PreviewModal inherits Modal {
-    property <bool> understood;
     dim: 0.75;
     TouchArea {}
     FocusScope {
@@ -3265,8 +3318,8 @@ component PreviewModal inherits Modal {
             padding: Ink.space-5; spacing: Ink.space-4;
             HorizontalLayout {
                 spacing: Ink.space-3;
-                VerticalLayout { alignment: center; Glyph { width: 22px; height: 22px; name: "alert"; colour: Ink.warn; } }
-                Text { text: Locale.t("NVIDIA support is not ready to play"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; vertical-alignment: center; horizontal-stretch: 1; }
+                VerticalLayout { alignment: center; Glyph { width: 22px; height: 22px; name: App.preview-trouble != "" ? "alert" : "info"; colour: App.preview-trouble != "" ? Ink.warn : Ink.muted; } }
+                Text { text: Locale.t("Before you start"); color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold; vertical-alignment: center; horizontal-stretch: 1; }
             }
             if App.preview-trouble != "": Card {
                 background: Ink.warn.transparentize(88%);
@@ -3281,21 +3334,15 @@ component PreviewModal inherits Modal {
             Rectangle { height: 1px; background: Ink.line-soft; }
             VerticalLayout {
                 spacing: Ink.space-4;
-                PreviewFact { glyph: "alert"; text: Locale.t("Your whole PC can freeze or restart"); detail: Locale.t("Save your work and close everything else first."); }
-                PreviewFact { glyph: "activity"; text: Locale.t("Crashes, broken graphics and low frame rates"); }
                 PreviewFact { glyph: "cpu"; text: Locale.t("NVIDIA’s driver is replaced until you restart"); detail: Locale.t("CUDA and NVENC stop working meanwhile."); }
                 PreviewFact { glyph: "flag"; text: Locale.t("Crash reports are sent"); detail: Locale.t("This turns on stability reports in Privacy."); }
             }
             Rectangle { height: 1px; background: Ink.line-soft; }
             HorizontalLayout {
                 spacing: Ink.space-3;
-                VerticalLayout { alignment: center; Toggle { label: Locale.t("I saved my work and my PC may crash"); checked: root.understood; toggled(on) => { root.understood = on; } } }
-                Rectangle { horizontal-stretch: 1;
-                    Text { width: parent.width; height: parent.height; text: Locale.t("I saved my work and my PC may crash"); color: Ink.text; font-size: Ink.label-size; vertical-alignment: center; wrap: word-wrap; }
-                    TouchArea { mouse-cursor: pointer; clicked => { root.understood = !root.understood; } }
-                }
+                Rectangle { horizontal-stretch: 1; }
                 VerticalLayout { alignment: center; Action { label: Locale.t("Go back"); kind: ActionKind.quiet; activate => { root.leave(); } } }
-                VerticalLayout { alignment: center; Action { label: Locale.t("Start anyway"); kind: ActionKind.danger; enabled: root.understood && App.free; activate => { root.leave(); App.accept-preview(); } } }
+                VerticalLayout { alignment: center; Action { label: Locale.t("Continue"); kind: ActionKind.primary; enabled: App.free; activate => { root.leave(); App.accept-preview(); } } }
             }
         }
     }
@@ -3322,11 +3369,11 @@ component DriverSwitchModal inherits Modal {
         switch-body := VerticalLayout {
             padding: Ink.space-5; spacing: Ink.space-4;
             Text {
-                text: App.driver-switch-back ? Locale.t("Go back to NVIDIA’s driver?") : Locale.t("Switch to the preview’s driver?");
+                text: App.driver-switch-back ? Locale.t("Go back to NVIDIA’s driver?") : Locale.t("Switch to PengVIn’s driver?");
                 color: Ink.text; font-size: Ink.section-size; font-weight: Ink.semibold;
             }
             Rectangle { height: 1px; background: Ink.line-soft; }
-            BodyText { text: Locale.t("Your programs close and you are logged out."); }
+            BodyText { text: Locale.t("Save your work. Your programs close and you are logged out."); }
             if !App.driver-switch-back: BodyText { text: Locale.t("Confirm the switch before and after you log in. If the screen stays dark, wait: your PC restarts with NVIDIA’s driver."); }
             if !App.driver-switch-back && App.driver-switch-slower != "": Card {
                 background: Ink.warn.transparentize(88%);
@@ -3618,7 +3665,7 @@ component WelcomeComponent inherits Rectangle {
     property <bool> nvidia: App.preview != PreviewStage.none;
     property <string> about:
         root.item.component == Component.mesa ? (root.nvidia ? Locale.t("The graphics driver the title runs on. Required on NVIDIA cards.") : Locale.t("The graphics driver the title runs on. Required on AMD cards."))
-        : root.item.component == Component.nouveau ? Locale.t("The kernel side of the NVIDIA preview.")
+        : root.item.component == Component.nouveau ? Locale.t("The kernel side of the NVIDIA driver.")
         : root.item.component == Component.fsr4 ? Locale.t("AMD's upscaler: a sharper picture from a lower render resolution.")
         : root.item.component == Component.fsr-mfg ? Locale.t("Adds up to three generated frames for each one rendered.")
         : root.item.component == Component.ray-regeneration ? Locale.t("Cleaner reflections, indirect light and shadows on Radeon RX 6000 cards and newer.")
@@ -3943,6 +3990,118 @@ component PreviousBuilds inherits Card {
     }
 }
 
+component SeedFileRow inherits HorizontalLayout {
+    in property <SeedItem> item;
+    in property <bool> heading;
+    property <color> tone: root.heading ? Ink.muted : Ink.text;
+    height: 24px; spacing: Ink.space-4;
+    Text {
+        text: root.heading ? Locale.fill(Locale.t("Release {version}"), "version", App.seed-activity.release) : root.item.name;
+        color: root.tone; font-size: Ink.caption-size; vertical-alignment: center; overflow: elide; horizontal-stretch: 1;
+    }
+    Text { width: 112px; text: root.heading ? Locale.t("Size") : root.item.size; color: root.tone; font-size: Ink.caption-size; horizontal-alignment: right; vertical-alignment: center; }
+    Text { width: 110px; text: root.heading ? Locale.t("Connections") : root.item.connections; color: root.tone; font-size: Ink.caption-size; horizontal-alignment: right; vertical-alignment: center; }
+    Text { width: 112px; text: root.heading ? Locale.t("Uploaded") : root.item.uploaded; color: root.tone; font-size: Ink.caption-size; horizontal-alignment: right; vertical-alignment: center; }
+}
+
+component SeedStats inherits Card {
+    in property <bool> paused;
+    property <bool> open;
+    property <SeedActivity> stats: App.seed-activity;
+    property <color> tone: root.stats.warning ? Ink.warn-text : root.stats.uploading ? Ink.ok : Ink.muted;
+    vertical-stretch: 0;
+    VerticalLayout {
+        Pressable {
+            height: 72px; feedback-radius: Ink.card-radius;
+            accessible-role: button; accessible-label: Locale.t("Sharing details"); accessible-expandable: true; accessible-expanded: root.open;
+            activate => { root.open = !root.open; }
+            HorizontalLayout {
+                padding-left: Ink.space-5; padding-right: Ink.space-5; spacing: Ink.space-4;
+                HorizontalLayout {
+                    spacing: Ink.space-4; horizontal-stretch: 2;
+                    VerticalLayout { alignment: center;
+                        Rectangle { width: Ink.space-8; height: Ink.space-8; border-radius: Ink.card-radius; background: root.tone.transparentize(89%);
+                            Glyph { name: root.stats.warning ? "alert" : "arrow-up"; colour: root.tone; width: Ink.space-5; height: Ink.space-5; }
+                        }
+                    }
+                    PlayStat { label: "BitTorrent"; alignment: center;
+                        value: root.paused ? Locale.t("Sharing paused") : root.stats.status == "" ? Locale.t("No files to share") : Locale.t(root.stats.status);
+                    }
+                }
+                if root.stats.files.length > 0: PlayStat { alignment: center; label: Locale.t("Files"); value: root.stats.files.length; }
+                if root.stats.files.length > 0: PlayStat { alignment: center; label: Locale.t("Connections"); value: root.stats.connections; }
+                if root.stats.files.length > 0: PlayStat { alignment: center; label: Locale.t("Upload speed"); value: root.stats.speed; }
+                if root.stats.files.length > 0: PlayStat { alignment: center; label: Locale.t("Uploaded this session"); value: root.stats.uploaded; }
+                VerticalLayout { alignment: center; Glyph { name: root.open ? "chevron-down" : "chevron-right"; colour: Ink.muted; } }
+            }
+        }
+        if root.open: VerticalLayout {
+            padding-left: Ink.space-5; padding-right: Ink.space-5; padding-bottom: Ink.space-5; spacing: Ink.space-4;
+            Rectangle { height: 1px; background: Ink.line-soft; }
+            VerticalLayout {
+                spacing: Ink.space-2;
+                HorizontalLayout {
+                    Caption { text: Locale.t("Upload speed over the last 5 minutes"); horizontal-stretch: 1; }
+                    Caption { text: Locale.fill(Locale.t("Peak: {speed}"), "speed", root.stats.peak); horizontal-alignment: right; }
+                }
+                Rectangle {
+                    height: self.width / 10; background: Ink.well; border-radius: Ink.control-radius; clip: true;
+                    Rectangle { y: parent.height / 2; height: 1px; background: Ink.line-soft; }
+                    Path { viewbox-width: 1000; viewbox-height: 100; commands: root.stats.line + " V100 H0 Z"; fill: Ink.ok.with-alpha(0.14); }
+                    Path {
+                        x: -self.stroke-width / 2; y: -self.stroke-width / 2;
+                        width: parent.width + self.stroke-width; height: parent.height + self.stroke-width;
+                        viewbox-width: 1000; viewbox-height: 100;
+                        commands: root.stats.line; stroke: Ink.ok; stroke-width: 2px;
+                    }
+                }
+            }
+            HorizontalLayout {
+                spacing: Ink.space-4;
+                PlayStat { label: Locale.t("Today"); value: root.stats.today; }
+                PlayStat { label: Locale.t("This week"); value: root.stats.week; }
+                PlayStat { label: Locale.t("All time"); value: root.stats.total; }
+                PlayStat { label: Locale.t("Last upload"); value: root.stats.last; }
+                if root.stats.uptime != "": PlayStat { label: Locale.t("Active for"); value: root.stats.uptime; }
+            }
+            if root.stats.files.length > 0: VerticalLayout {
+                spacing: Ink.space-1;
+                Rectangle { height: 1px; background: Ink.line-soft; }
+                SeedFileRow { heading: true; }
+                for file in root.stats.files: SeedFileRow { item: file; }
+            }
+            if root.stats.network != "" || root.stats.warning: HorizontalLayout {
+                spacing: Ink.space-2;
+                VerticalLayout { alignment: center; Glyph { name: "globe"; colour: root.stats.warning ? Ink.warn-text : Ink.muted; } }
+                Caption { text: Locale.t(root.stats.network); color: root.stats.warning ? Ink.warn-text : Ink.muted; vertical-alignment: center; horizontal-stretch: 1; }
+                if root.stats.warning && root.stats.files.length == 0: Button { label: Locale.t("Try again"); activate => { App.retry-seed(); } }
+            }
+            Rectangle { height: 1px; background: Ink.line-soft; }
+            HorizontalLayout {
+                spacing: Ink.space-3;
+                Text { text: Locale.t("Upload limit"); color: Ink.text; font-size: Ink.label-size; vertical-alignment: center; }
+                Select {
+                    width: 132px; accessible-label: Locale.t("Upload limit"); current-index: App.seed-limit;
+                    model: ["64 KiB/s", "128 KiB/s", "256 KiB/s", "512 KiB/s", "1 MiB/s", "2 MiB/s", "5 MiB/s", "10 MiB/s", Locale.t("Unlimited")];
+                    picked(index) => { App.set-seed-limit(index); }
+                }
+                Rectangle { horizontal-stretch: 1; }
+                Text { text: Locale.t("Pause while playing"); color: Ink.text; font-size: Ink.label-size; vertical-alignment: center; }
+                VerticalLayout { alignment: center; Toggle {
+                    label: Locale.t("Pause while playing"); checked: App.seed-pause-playing;
+                    toggled(value) => { App.pause-seed-playing(value); }
+                } }
+                if root.stats.timed: Button { label: Locale.t("Resume"); activate => { App.pause-seed(0); } }
+                if !root.stats.timed: Select {
+                    width: 142px; accessible-label: Locale.t("Pause"); display-value: Locale.t("Pause"); enabled: !root.paused;
+                    model: [Locale.t("15 minutes"), Locale.t("1 hour")];
+                    picked(index) => { App.pause-seed(index == 0 ? 15 : 60); }
+                }
+            }
+        }
+    }
+}
+
 component UpdatesPage inherits ScrollView {
     content-width: self.visible-width;
     content-height: max(contents.preferred-height, self.visible-height);
@@ -4010,6 +4169,7 @@ component UpdatesPage inherits ScrollView {
                 Tooltip { text: @markdown("\{Locale.t("Others can download PengVIn from your PC while the launcher is open.")}"); }
             }
         }
+        if App.has-install && App.update-host == 0 && App.seed-releases: SeedStats { paused: root.busy; }
         Card {
             vertical-stretch: 0;
             VerticalLayout {
@@ -4103,28 +4263,30 @@ component UpdatesPage inherits ScrollView {
                     }
                 }
                 Row { title: Locale.t("Update source"); control-width: 200px;
-                    help: App.update-host == 0 ? Locale.t("Other players can see your IP address during downloads and uploads.") : Locale.t("PengVIn can’t verify updates from this source.");
+                    help: App.update-host == 0 ? Locale.t("Other players can see your IP address during downloads and uploads.")
+                        : Privacy.radicle ? Locale.t("PengVIn’s P2P network is off while Radicle is selected.")
+                        : Locale.t("PengVIn can’t verify updates from this source.");
                     Select {
                         accessible-label: Locale.t("Update source"); 
-                        model: [Locale.t("Default"), "GitHub", "GitLab", Locale.t("Custom")]; current-index: App.update-host; enabled: App.free;
+                        model: [Locale.t("Default"), "Radicle", "GitHub", "GitLab", Locale.t("Custom")]; current-index: App.update-host; enabled: App.free;
                         picked(index) => { App.set-update-source(index, App.update-address, App.update-fetch, App.update-command); }
                     }
                 }
-                if App.update-host > 0: Row { title: Locale.t("Address"); control-width: 360px;
+                if App.update-host > 1: Row { title: Locale.t("Address"); control-width: 360px;
                     TextField {
                         label: Locale.t("Update address"); mono: true; enabled: App.free; text: App.update-address;
-                        placeholder: App.update-host == 1 ? "https://github.com/owner/repo" : App.update-host == 2 ? "https://gitlab.com/owner/repo" : "https://host/owner/repo";
+                        placeholder: App.update-host == 2 ? "https://github.com/owner/repo" : App.update-host == 3 ? "https://gitlab.com/owner/repo" : "https://host/owner/repo";
                         edited(text) => { App.set-update-source(App.update-host, text, App.update-fetch, App.update-command); }
                     }
                 }
-                if App.update-host > 0: Row { title: Locale.t("Fetch with"); control-width: 200px;
+                if App.update-host > 1: Row { title: Locale.t("Fetch with"); control-width: 200px;
                     Select {
                         accessible-label: Locale.t("Fetch with"); 
                         model: ["git", "gh", Locale.t("Custom command")]; current-index: App.update-fetch; enabled: App.free;
                         picked(index) => { App.set-update-source(App.update-host, App.update-address, index, App.update-command); }
                     }
                 }
-                if App.update-host > 0 && App.update-fetch == 2: Row { title: Locale.t("Fetch command"); control-width: 360px;
+                if App.update-host > 1 && App.update-fetch == 2: Row { title: Locale.t("Fetch command"); control-width: 360px;
                     help: Locale.t("Updates come from what it fetches. $1 is the mirror folder, $2 the address.");
                     TextField {
                         label: Locale.t("Fetch command"); mono: true; enabled: App.free; text: App.update-command;
@@ -4413,6 +4575,7 @@ component SettingsShell inherits Rectangle {
             width: Nav.sidebar-width; padding-left: Ink.page-padding - Ink.space-2; padding-top: Ink.space-6; padding-bottom: Ink.space-5; spacing: Ink.space-3;
             TextField {
                 text <=> App.settings-query; placeholder: Locale.t("Search settings"); label: Locale.t("Search settings"); search: true;
+                corner-radius: Ink.rounded ? self.height / 2 : Ink.control-radius;
                 edited(text) => {
                     App.settings-section = 0;
                     if App.page != Page.settings { Nav.go(Page.settings); }
@@ -4423,11 +4586,13 @@ component SettingsShell inherits Rectangle {
                 vertical-stretch: 1;
                 content-width: self.visible-width;
                 content-height: nav.height;
-                nav := SettingsNav { width: parent.width - 16px; }
+                nav := SettingsNav { x: Ink.rounded ? 0px : 8px; width: parent.width - (Ink.rounded ? Ink.space-5 : Ink.space-4); }
             }
         }
-        Rectangle {
-            horizontal-stretch: 1;
+        Rectangle { horizontal-stretch: 1; Rectangle {
+            // Well clear of the sidebar where the window has the room.
+            x: Ink.rounded ? clamp(parent.width - 800px, 0px, 30px) : 0px;
+            width: parent.width - self.x;
             if App.page == Page.settings: PageIn { SettingsPage {} }
             if App.page == Page.profiles: PageIn { ProfilesPage {} }
             if App.page == Page.logs: PageIn { LogsPage {} }
@@ -4438,7 +4603,7 @@ component SettingsShell inherits Rectangle {
                 back => { Nav.go(Page.settings); }
                 erased => { Reports.clear-draft(); }
             } }
-        }
+        } }
     }
 }
 
@@ -4480,12 +4645,12 @@ component HistoryCells inherits Rectangle {
             if root.item.baseline != "": Tooltip { text: @markdown("\{Locale.fill(Locale.t("Compared with {run}"), "run", root.item.baseline)}"); }
         }
         VerticalLayout { width: 36px; alignment: center;
-            if !root.heading: IconButton { icon: "trash"; size: 36px; quiet: true; colour: Ink.muted; accessible-label: Locale.t("Delete run");
+            if !root.heading && root.item.id != "": IconButton { icon: "trash"; size: 36px; quiet: true; colour: Ink.muted; accessible-label: Locale.t("Delete run");
                 activate => { App.delete-benchmark(root.item.id); }
                 Tooltip { text: @markdown("\{Locale.t("Delete run")}"); }
             }
         }
-        VerticalLayout { width: Ink.icon-size; alignment: center; if !root.heading: Glyph { name: "chevron-right"; colour: Ink.muted; } }
+        VerticalLayout { width: Ink.icon-size; alignment: center; if !root.heading && (root.item.id != "" || root.item.report != ""): Glyph { name: "chevron-right"; colour: Ink.muted; } }
     }
 }
 
@@ -4494,11 +4659,12 @@ component BenchmarkRow inherits Pressable {
     in property <bool> divider: true;
     height: Ink.row-height;
     accessible-role: AccessibleRole.list-item; accessible-label: (root.item.name != "" ? root.item.name + " " : "") + root.item.when + " " + Locale.t(root.item.problem) + " " + root.item.fps + " FPS";
-    activate => { App.open-benchmark(root.item.id); }
+    // A mod's run has no ID here: its details are the mod's own page.
+    activate => { if root.item.id != "" { App.open-benchmark(root.item.id); } else if root.item.report != "" { Mods.open-report(root.item.report); } }
     cells := HistoryCells { item: root.item; }
     // The first cell renames the run in place; the rest of the row still opens it.
     property <bool> editing;
-    if !root.editing: TouchArea {
+    if !root.editing && root.item.id != "": TouchArea {
         x: Ink.space-5; width: cells.run-width; mouse-cursor: text;
         clicked => { root.editing = true; }
     }
@@ -4537,28 +4703,36 @@ component BenchmarkFigure inherits Card {
 component BenchmarkPage inherits Rectangle {
     property <bool> save-images;
     property <bool> show-log;
+    // A mod's benchmark is picked: the runs are its own, and PengVIn's choices don't apply.
+    property <bool> by-mod: Mods.benchmark-pick > 0;
+    property <ModEntry> benchmark-mod: Mods.benchmarks[Mods.benchmark-pick - 1];
     VerticalLayout {
         padding-left: Ink.page-padding; padding-right: Ink.page-padding; padding-top: Ink.space-6; padding-bottom: Ink.page-padding;
         spacing: Ink.space-5;
         // The page's name and its actions, as on Mods.
         HorizontalLayout { height: Ink.control-height; spacing: Ink.space-3;
             PageTitle { text: Locale.t("Benchmarks"); vertical-alignment: center; }
-            if App.benchmark-runs.length > 0 && (root.width >= 1180px || App.output-name != "pengvin benchmark"): Text { text: App.benchmark-runs.length == 1 ? Locale.t("1 run") : Locale.fill(Locale.t("{count} runs"), "count", App.benchmark-runs.length); color: Ink.muted; font-size: Ink.body-size; vertical-alignment: center; }
+            if App.benchmark-runs.length > 0 && Mods.benchmarks.length == 0 && (root.width >= 1180px || App.output-name != "pengvin benchmark"): Text { text: App.benchmark-runs.length == 1 ? Locale.t("1 run") : Locale.fill(Locale.t("{count} runs"), "count", App.benchmark-runs.length); color: Ink.muted; font-size: Ink.body-size; vertical-alignment: center; }
             Rectangle { horizontal-stretch: 1; }
             if App.output != "" && App.output-name == "pengvin benchmark": Action { kind: ActionKind.quiet; icon: "terminal"; label: root.show-log ? Locale.t("Hide log") : Locale.t("Show log"); activate => { root.show-log = !root.show-log; } }
-            Action { label: Locale.t("Open folder"); icon: "folder"; enabled: App.benchmark-folder != ""; activate => { App.open(App.benchmark-folder); } }
-            if !App.benchmarking: Segmented {
+            Action { label: Locale.t("Open folder"); icon: "folder"; enabled: root.by-mod || App.benchmark-folder != "";
+                activate => { if root.by-mod { Mods.browse(root.benchmark-mod.file); } else { App.open(App.benchmark-folder); } } }
+            if !App.benchmarking && Mods.benchmarks.length > 0: Select {
+                width: 148px; accessible-label: Locale.t("Benchmark"); model: Mods.benchmark-names; current-index: Mods.benchmark-pick; enabled: App.free;
+                picked(index) => { Mods.pick-benchmark(index); }
+            }
+            if !App.benchmarking && !root.by-mod: Segmented {
                 width: 278px; label: Locale.t("Benchmark mode"); model: [Locale.t("Performance"), Locale.t("Frame replay")]; current: App.frame-options ? 1 : 0; enabled: App.free;
                 picked(index) => { App.frame-options = index == 1; }
             }
             if !App.benchmarking: Action {
-                label: App.frame-options ? Locale.t("Record Rush hour") : Locale.t("Start Rush hour");
+                label: root.by-mod ? Locale.fill(Locale.t("Start {benchmark}"), "benchmark", root.benchmark-mod.title) : App.frame-options ? Locale.t("Record Rush hour") : Locale.t("Start Rush hour");
                 kind: ActionKind.primary; icon: "play"; enabled: App.free && App.ready;
-                activate => { if App.frame-options { App.record-frames(root.save-images); } else { App.benchmark(); } }
+                activate => { if root.by-mod { Mods.benchmark(root.benchmark-mod.id); } else if App.frame-options { App.record-frames(root.save-images); } else { App.benchmark(); } }
             }
             if App.benchmarking: StopAction {}
         }
-        if !App.frame-options && !App.benchmarking: VerticalLayout { spacing: Ink.space-3;
+        if !root.by-mod && !App.frame-options && !App.benchmarking: VerticalLayout { spacing: Ink.space-3;
             HorizontalLayout { spacing: Ink.space-2; alignment: start;
                 VerticalLayout { alignment: center; Toggle { checked: App.frame-generation && App.benchmark-frame-generation; enabled: App.free && App.frame-generation; label: Locale.t("Frame generation"); toggled(on) => { App.set-switch("dev.benchmark_allow_fg", on); } } }
                 Caption { text: App.frame-generation ? Locale.t("Keep frame generation on; average FPS still counts only real frames.") : Locale.t("Frame generation is off in Settings."); vertical-alignment: center; }
@@ -4568,7 +4742,7 @@ component BenchmarkPage inherits Rectangle {
                 Caption { text: App.frame-limit ? Locale.t("Keep the Frame Rate Limit on; average FPS can’t go above it.") : Locale.t("Frame Rate Limit is off in Settings."); vertical-alignment: center; }
             }
         }
-        if App.frame-options && !App.benchmarking: Card { VerticalLayout {
+        if !root.by-mod && App.frame-options && !App.benchmarking: Card { VerticalLayout {
             padding: Ink.space-5; spacing: Ink.space-3;
             HorizontalLayout { spacing: Ink.space-4;
                 VerticalLayout { spacing: Ink.space-1; alignment: center; horizontal-stretch: 1;
@@ -4589,6 +4763,10 @@ component BenchmarkPage inherits Rectangle {
         }
         if App.benchmarking && App.preparing: ShaderProgress { vertical-stretch: 0; }
         if App.benchmark-status != "" && !(App.benchmarking && App.preparing): BodyText { text: App.stopping && App.benchmarking ? Locale.t("Stopping…") : Locale.t(App.benchmark-status); }
+        if root.by-mod && !App.benchmarking: VerticalLayout { spacing: Ink.space-1;
+            Caption { text: root.benchmark-mod.description; wrap: word-wrap; }
+            Caption { text: Locale.t("Your saves don’t change."); wrap: word-wrap; }
+        }
         if App.benchmark-summary.shown: HorizontalLayout { spacing: Ink.space-4;
             BenchmarkFigure { label: Locale.t("Latest"); value: App.benchmark-summary.fps; unit: "FPS"; detail: App.benchmark-summary.when + " · " + App.benchmark-summary.setup; }
             BenchmarkFigure { label: Locale.t("1% low"); value: App.benchmark-summary.low != "" ? App.benchmark-summary.low : "—"; unit: App.benchmark-summary.low != "" ? "FPS" : ""; detail: Locale.t("Latest run"); }
@@ -5533,12 +5711,13 @@ export component AppWindow inherits FramedWindow {
     // Each part's progress, 1 once the opening is over. On another page only the shell's fade counts.
     pure function part(run: float) -> float { root.intro-done ? 1 : root.intro-home ? run : root.shell-run }
     property <float> shell: root.intro-done ? 1 : root.intro-home ? 1 : root.shell-run;
-    property <bool> notices: !Privacy.blocked && App.activity != Activity.playing && App.page != Page.privacy && App.page != Page.reports && App.page != Page.bindings;
+    // Notices make way for the midnight show, so the bay stands where the show takes over from it.
+    property <bool> show-near: NewYear.showing || (Ink.gala > 0 && NewYear.countdown > 0 && NewYear.countdown <= 13);
+    property <bool> notices: !root.show-near && !Privacy.blocked && App.activity != Activity.playing && App.page != Page.privacy && App.page != Page.reports && App.page != Page.bindings;
     property <bool> notice-changed: root.notices && Privacy.changed && !Privacy.notice-hidden;
     property <bool> notice-news: root.notices && !root.notice-changed && Reports.news-id != "";
     property <bool> notice-offer: root.notices && !root.notice-changed && !root.notice-news && Reports.offer-title != "";
     property <bool> notice-invite: root.notices && !root.notice-changed && !root.notice-news && !root.notice-offer && Privacy.invite && !Privacy.changed && !Privacy.notice-hidden;
-    property <bool> notice-priority: root.notices && !root.notice-changed && !root.notice-news && !root.notice-offer && !root.notice-invite && App.priority-invite;
     // A switch between the header's tabs: the page fades out, then the asked one fades in. Asking again while it
     // fades only changes where it lands.
     public function switch-tab(page: Page) {
@@ -5577,9 +5756,10 @@ export component AppWindow inherits FramedWindow {
             if p >= 1 { self.running = false; }
         }
     }
-    // The Christmas clock: smooth enough for snow while it falls, slower when only the lights glow.
+    // The holiday clock: smooth enough for snow and fireworks, slower when only the Christmas lights glow. New Year moves
+    // on the home page alone.
     Timer {
-        interval: Ink.snow ? 33ms : 50ms; running: Ink.festive > 0 && Ink.motion && Ink.focused && !Ink.by-processor && !App.title-running;
+        interval: Ink.snow || Ink.gala > 0 ? 33ms : 50ms; running: (Ink.festive > 0 || (Ink.gala > 0 && Ink.fireworks && App.page == Page.home)) && Ink.motion && Ink.focused && !Ink.by-processor && !App.title-running;
         triggered => { Ink.clock += self.interval / 1s; }
     }
     // A click on empty space leaves the field being typed in, as the field takes the focus back on its next click.
@@ -5620,7 +5800,7 @@ export component AppWindow inherits FramedWindow {
             } }
             if App.page == Page.experiments || Lab.ready || Dashboard.available: PageIn {
                 visible: App.page == Page.experiments;
-                if Lab.intro || Privacy.blocked: ExperimentsIntro { privacy => { Nav.go(Page.privacy); } refuse => { Nav.go(Page.home); } }
+                if Lab.intro || Privacy.blocked: ExperimentsIntro { settings => { Nav.go(Privacy.radicle ? Page.updates : Page.privacy); } refuse => { Nav.go(Page.home); } }
                 if !Lab.intro && !Privacy.blocked: ExperimentsPage { privacy => { Nav.go(Page.privacy); } free: App.free; active: App.page == Page.experiments; cancel: Nav.cancel; gpus: Lab.cards; gpu-index: Lab.card; pick-gpu(i) => { Lab.pick-card(i); } }
             }
             if App.page == Page.benchmark: PageIn { BenchmarkPage {} }
@@ -5649,7 +5829,7 @@ export component AppWindow inherits FramedWindow {
         }
         if App.card-warning != "": CardWarning { opacity: root.shell; }
         // The header's update button stands for it when it shows.
-        if App.notify-updates && App.announce-update && App.page != Page.updates && App.page != Page.bindings
+        if !root.show-near && App.notify-updates && App.announce-update && App.page != Page.updates && App.page != Page.bindings
             && !(App.has-install && (App.update-offer != "" || App.restart-offered)): Banner {
             icon: "download"; tone: Ink.accent; title: App.unstable-updates ? Locale.t("Nightly update available") : Locale.t("Update available"); detail: Locale.fill(Locale.t("Build {build}"), "build", App.update-offer);
             if App.update-notes != "": VerticalLayout { alignment: center;
@@ -5678,12 +5858,6 @@ export component AppWindow inherits FramedWindow {
             icon: "shield"; tone: Ink.accent; title: Locale.t("Help find regressions"); detail: Locale.t("Share performance and crash data from your sessions. Off until you turn it on.");
             VerticalLayout { alignment: center; Action { label: Locale.t("Not now"); kind: ActionKind.quiet; activate => { Privacy.notice-hidden = true; Privacy.dismiss(); } } }
             VerticalLayout { alignment: center; Action { label: Locale.t("Choose what to share"); kind: ActionKind.primary; activate => { Nav.go(Page.privacy); } } }
-        }
-        if root.notice-priority: Banner {
-            icon: "activity"; tone: Ink.accent; title: Locale.t("Keep the title smooth while shaders build or other programs run");
-            detail: App.priority-asking ? Locale.t("Waiting for your password…") : Locale.t("Turning it on asks for your password once.");
-            VerticalLayout { alignment: center; Action { label: Locale.t("Not now"); kind: ActionKind.quiet; enabled: !App.priority-asking; activate => { App.dismiss-priority(); } } }
-            VerticalLayout { alignment: center; Action { label: Locale.t("Turn on"); kind: ActionKind.primary; enabled: !App.priority-asking; activate => { App.change-priority(true); } } }
         }
         if App.success != "": Banner {
             icon: "check"; tone: Ink.ok; detail: Locale.t(App.success);
@@ -5722,7 +5896,7 @@ export component AppWindow inherits FramedWindow {
     if App.firmware-open: LicenseModal {
         width: parent.width; height: parent.height;
         heading: Locale.t("Get newer firmware from NVIDIA?");
-        body: Locale.t("Your card didn’t start on the preview’s driver, and newer firmware may fix that (420 MB).");
+        body: Locale.t("Your card didn’t start on PengVIn’s driver, and newer firmware may fix that (420 MB).");
         accepted => { App.accept-firmware(); }
         gone => { App.firmware-open = false; }
     }
@@ -5807,6 +5981,7 @@ export component AppWindow inherits FramedWindow {
         key: GraphicsHelp.preview-key; title: GraphicsHelp.preview-title; value: GraphicsHelp.preview-value;
         edge: GraphicsHelp.preview-x; middle: GraphicsHelp.preview-y;
     }
+    if NewYear.showing: NewYearShow { width: parent.width; height: parent.height; }
     // Holds the focus after a click on empty space; it takes no keys of its own.
     blur := FocusScope { width: 0px; height: 0px; focus-on-click: false; focus-on-tab-navigation: false; }
     // A key ends it too, and so does a click on any control, as a control takes the focus from here. It has no

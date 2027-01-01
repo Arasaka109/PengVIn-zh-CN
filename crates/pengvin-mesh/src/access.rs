@@ -114,6 +114,15 @@ impl Store {
                 event.author == self.home.root,
                 "Only the owner can change access"
             ),
+            Action::Finding { study, .. } | Action::Build { study, .. } => {
+                let e = self.get(study)?;
+                ensure!(
+                    e.author == event.author
+                        && acl.trusted(&e)
+                        && matches!(e.action, Action::Study(_)),
+                    "Only the study author can publish builds and results"
+                );
+            }
             Action::Approve { study } => {
                 let e = self.get(study)?;
                 ensure!(

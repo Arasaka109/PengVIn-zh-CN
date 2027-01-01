@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 use super::apps::{self, Face, Shown};
 use super::lock;
 use super::title::{CLASS_TYPE, Code, Fault, OLD, SCRIPT_CALL, Title, YOUNG, read, write};
+use crate::mods::start::Start;
 
 /// The most calls at once: one on the phone and the others waiting.
 const MOST: usize = 8;
@@ -23,28 +24,10 @@ const PHONE_CODE: u32 = 0x2E_DE2D;
 const RING: u32 = 0x1E_F2FE;
 const DIAL: u32 = 0x1E_F333;
 const TAKE_BACK: u32 = 0x2B_29EB;
-const PLACES: [(u32, [u8; 16]); 3] = [
-    (
-        RING,
-        [
-            0x37, 0xAB, 0x1F, 0x3E, 0x5D, 0x85, 0xDD, 0x0B, 0xDD, 0x0B, 0xE8, 0x21, 0xE0, 0xBB,
-            0xE8, 0x21,
-        ],
-    ),
-    (
-        DIAL,
-        [
-            0x37, 0xAB, 0x6F, 0x3E, 0x5D, 0x85, 0x1A, 0x90, 0xE8, 0x21, 0xE0, 0x00, 0xE8, 0x21,
-            0x11, 0x5E,
-        ],
-    ),
-    (
-        TAKE_BACK,
-        [
-            0x37, 0xAB, 0x25, 0x03, 0x8B, 0x85, 0xC6, 0x06, 0xD5, 0x5D, 0x2A, 0x24, 0x94, 0xA7,
-            0xB6, 0x03,
-        ],
-    ),
+const PLACES: [(u32, Start); 3] = [
+    (RING, Start::new(16, 0xDA7D_9B29_EDBA_635E)),
+    (DIAL, Start::new(16, 0xF061_7518_E4E7_DBF5)),
+    (TAKE_BACK, Start::new(16, 0x2A95_A232_1242_10BA)),
 ];
 /// The manager's own functions, which change its calls: it is left alone while one of them runs.
 const BUSY: [Range<u32>; 4] = [
@@ -165,10 +148,7 @@ struct Function {
 const FUNCTIONS: [Code; 1] = [(
     "script call",
     SCRIPT_CALL,
-    &[
-        0x41, 0x57, 0x41, 0x56, 0x41, 0x54, 0x56, 0x57, 0x55, 0x53, 0x48, 0x83, 0xEC, 0x30, 0x48,
-        0x8B, 0x41, 0x08, 0x48, 0x89,
-    ],
+    Start::new(20, 0x11EB_12A9_0515_1A67),
 )];
 
 /// What became of a call. All but the first two are its end.
@@ -523,7 +503,7 @@ fn is_known(program: u64) -> bool {
     read::<u32>(program + PROGRAM_CODE_SIZE) == Some(PHONE_CODE)
         && PLACES
             .iter()
-            .all(|&(place, start)| read::<[u8; 16]>(code + u64::from(place)) == Some(start))
+            .all(|&(place, start)| start.mapped(code as usize + place as usize).is_some())
 }
 
 fn is_a(program: u64, kind: u64, object: u64) -> bool {

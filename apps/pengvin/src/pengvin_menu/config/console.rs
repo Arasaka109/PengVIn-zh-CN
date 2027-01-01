@@ -7,6 +7,7 @@ use crate::settings::{
 use pengvin_core::config::shown;
 use pengvin_core::hud::{Corner, Level};
 use pengvin_game::haptics::{HapticsGain, HapticsStrength, SpeakerGain};
+use pengvin_game::population::Population;
 use pengvin_game::pad_effects::{self, LightBarBrightness, TriggerStrength};
 use pengvin_game::resolution::Upscaler;
 use pengvin_hle::settings::{FsrSharpness, RumbleStrength};
@@ -140,6 +141,8 @@ bindings! { s;
         draft::set_dlss_sr, s.display.dlss_preset;
     SID_DLSS_PRESET, shared::RECONSTRUCTION, super::dlss_selection().1 =>
         draft::set_dlss_rr, s.display.ray_reconstruction;
+    SID_APEX_RR, shared::APEX_RR, super::apex_rr() =>
+        draft::set_apex_rr, s.display.apex_ray_reconstruction;
     SID_SHARPNESS, shared::FSR_SHARPNESS, super::fsr_sharpness() =>
         draft::set_fsr_sharpness, step(s.display.fsr_sharpness.get(), FsrSharpness::STEPS[2])?;
     SID_FG_BACKEND, shared::FRAME_GENERATION, FrameGeneration::at(super::frame_gen_backend()) =>
@@ -190,6 +193,8 @@ bindings! { s;
         draft::set_rumble_strength, step(s.input.rumble_strength.get(), RumbleStrength::STEPS[2])?;
     SID_STEAM_HAPTICS, shared::STEAM_HAPTICS, super::steam_haptics() =>
         draft::set_steam_haptics, s.input.steam_haptics;
+    SID_POPULATION, shared::POPULATION, super::population() =>
+        draft::set_population, step(s.title.population.get(), Population::STEPS[2])?;
     SID_HAPTICS_STRENGTH, shared::HAPTICS_STRENGTH, super::haptics_strength() =>
         draft::set_haptics_strength, step(s.input.haptics_strength.get(), HapticsStrength::STEPS[2])?;
     SID_MOUSE_SENSITIVITY, SENSITIVITY_KEYS[0], super::mouse_sensitivity() =>

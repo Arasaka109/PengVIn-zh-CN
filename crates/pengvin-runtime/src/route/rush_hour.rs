@@ -433,6 +433,8 @@ struct Driver {
     fast_seconds: f32,
     peak_kmh: f32,
     contact: Option<(f32, f32)>,
+    /// When the car last lost much speed while it touched something.
+    crashed: Option<f32>,
 }
 
 impl Driver {
@@ -443,10 +445,10 @@ impl Driver {
         t: f32,
         dt: f32,
         p: Point,
-    ) -> Result<(), (Failure, String)> {
+    ) {
         let (before, after) = drive(n, car, t, n.coords(car), p);
         if t >= DURATION {
-            return Ok(());
+            return;
         }
         if t >= LAUNCH {
             let kmh = before * 3.6;
@@ -471,13 +473,15 @@ impl Driver {
             lost_speed = *accumulated;
         }
         if lost_speed > 6. || self.contact.is_some() && lost_speed > 4. {
-            let why = format!(
-                "The car lost {:.0} km/h in a collision at {t:.1} s",
-                lost_speed * 3.6
-            );
-            return Err((Failure::Crash, why));
+            // The car cannot break and has its speed back with the next tick. The lap only ends if it is off the route.
+            let contact = self.contact.is_some();
+            if !contact || self.crashed.is_none_or(|at| t - at > 1.) {
+                tracing::warn!(t, contact, kmh = lost_speed * 3.6, "Rush hour: the car lost speed");
+            }
+            if contact {
+                self.crashed = Some(t);
+            }
         }
-        Ok(())
     }
 }
 
@@ -726,8 +730,9 @@ fn walk(
 
 /// Whether the check that fell due at `due` may give its verdict at `t`. A long frame throws the car and the player
 /// back, because the route's clock went on and the title's world did not, and for the half second after it ended
-/// they are still catching up: a verdict then would end the run for the frame, not for what the gameplay does. It
-/// is given 0.9 s after it fell due at the latest, so that every second keeps its verdict.
+/// they are still catching up: a verdict then would end the run for the frame, not for what the gameplay does. A
+/// collision counts like one. The verdict is given 0.9 s after it fell due at the latest, so that every second keeps
+/// its verdict.
 fn settled(due: f32, long_frame_ended: Option<f32>, t: f32) -> bool {
     t >= due && (long_frame_ended.is_none_or(|end| t - end >= 0.5) || t - due >= 0.9)
 }
@@ -828,7 +833,7 @@ pub(super) struct Run {
     checks: Checks,
     /// When the last frame of 100 ms or more ended.
     long_frame_ended: Option<f32>,
-    settled: Option<Instant>,
+    settled: Option<u32>,
     driver: Driver,
     lane: lane::Lane,
     stick: LookStick,
@@ -996,13 +1001,18 @@ impl Run {
                 "collision around the car"
             } else if self.pursuit.arming() {
                 "the weapons"
+            } else if distance(n.coords(car), CAR) > 2. {
+                "the car at the starting point"
             } else {
                 let Some(settled) = self.settled else {
                     controls(Some(Pad::default()));
-                    self.settled = Some(Instant::now());
+                    self.settled = Some(title_clock(n));
                     return Ok(Step::Settling);
                 };
-                let delay = settled.elapsed().as_secs_f32();
+                let delay = title_clock(n).wrapping_sub(settled) as f32 / 1000.;
+                if self.waiting.elapsed() > LOAD_WAIT && delay < 4.5 {
+                    return Err((Failure::Loading, "The title paused before the start".into()));
+                }
                 if (1.35..2.52).contains(&delay) {
                     controls(Some(Pad {
                         buttons: PAD_LEFT_SHOULDER,
@@ -1156,16 +1166,24 @@ impl Run {
             let start = if t >= LAUNCH { LAUNCH } else { DEPARTURE };
             let goal = road(t);
             if self.await_boarding(n, car, at, t, start, !out)? {
-                self.driver.steer(n, car, t, dt, goal)?;
+                self.driver.steer(n, car, t, dt, goal);
             }
             goal.at
         };
-        let ended = self.long_frame_ended;
+        let in_car = vehicle_of(n, self.ped) == car;
+        let crashed = self.driver.crashed.filter(|at| t - at < 3.);
+        // Only a car that is still driven can catch up after a collision.
+        let ended = match (self.long_frame_ended, crashed.filter(|_| in_car)) {
+            (Some(frame), Some(crash)) => Some(frame.max(crash)),
+            (frame, crash) => frame.or(crash),
+        };
         let turn = self.checks.turn(t, ended, t >= DURATION);
+        // No look follows the last second, so a collision in it is judged at the finish.
+        let finish = t >= DURATION && last < DURATION && crashed.is_some();
         if (0.0..DURATION).contains(&t) {
             super::advance((t * 1000. / DURATION) as u32);
         }
-        if !turn.judges() {
+        if !turn.judges() && !finish {
             return Ok(Step::Playing(elapsed));
         }
         let [camera, _, _, forward] = rendered_camera(n)
@@ -1186,7 +1204,6 @@ impl Run {
             nearby_vehicles: Some(traffic),
             police_engaged: Some(self.pursuit.police_engaged()),
         };
-        let in_car = vehicle_of(n, self.ped) == car;
         let driving = (DRIVE as f32..PARK).contains(&t) || t >= LAUNCH;
         if turn.look {
             tracing::info!(
@@ -1222,6 +1239,7 @@ impl Run {
         let left = !view.valid()
             || !downtown::visible(n, true)
             || (driving && !in_car && !self.waiting_entry)
+            || (crashed.is_some() && flag(n, Native::IsUpsideDown, &car))
             || ((53.0..APPROACH).contains(&t) && in_car);
         match self.checks.rule(&turn, t, ended, left) {
             // A view is only reported once it has passed: the host takes one outside the limits as a broken reading.
@@ -1234,10 +1252,24 @@ impl Run {
             }
             Ruling::Waits => {}
             Ruling::Left => {
+                let what = if !view.valid() {
+                    "off the route"
+                } else if !downtown::visible(n, true) {
+                    "gameplay not visible"
+                } else if in_car {
+                    "still in the car"
+                } else {
+                    "not in the car"
+                };
                 let why = format!(
-                    "Gameplay diverged at {t:.1} s: player {at:?}, target {target:?}, camera {camera:?}, driving {in_car}"
+                    "Gameplay diverged at {t:.1} s, {what}: player {at:?}, target {target:?}, camera {camera:?}, driving {in_car}"
                 );
-                return Err((Failure::Strayed, why));
+                let kind = if crashed.is_some() && driving {
+                    Failure::Crash
+                } else {
+                    Failure::Strayed
+                };
+                return Err((kind, why));
             }
         }
         Ok(Step::Playing(elapsed))

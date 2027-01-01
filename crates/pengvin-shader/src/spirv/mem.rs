@@ -5845,6 +5845,8 @@ pub(super) fn native_buffers_allowed(opts: &super::ShaderOptions) -> bool {
         && !opts.strip_custom_ext_for_validation
         // The title's addresses are the card's.
         && opts.target.addresses == super::Addresses::Identity
+        // Indexed descriptors keep the raw buffer words only on RADV.
+        && (opts.target.descriptors == super::Descriptors::Raw || opts.target.turns)
 }
 
 fn buffer_atomic_op_kind(name: &str) -> Option<u32> {

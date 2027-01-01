@@ -98,6 +98,7 @@ pub(super) fn compiler_profile(hash: &mut blake3::Hasher, target: &pengvin_shade
     hash.update(&super::pro_shadows::shader_key());
     hash.update(&super::raindrops::shader_key());
     hash.update(&super::highlights::shader_key());
+    hash.update(&super::cables::shader_key());
     hash.update(&super::sun_rays::shader_key());
     hash.update(&super::cloud_detail::shader_key());
     hash.update(&pengvin_shader::hit_sun::shader_key());
@@ -1645,6 +1646,9 @@ impl FixedState {
         opts.ps_output_kinds = output_kinds(targets, written);
         opts.ps_dual_source = self.dual_source(targets);
         let host = backend::shader_target();
+        if host.lane_ir && (host.nvk_ir || host.nvidia_shapes) {
+            opts.ps_added = self.added_outputs(targets, written);
+        }
         if host.nvk_ir && host.lane_ir {
             opts.ps_normalized = self.normalized_outputs(targets, written);
             if host.tunes(17) && !opts.ps_dual_source && !self.alpha_to_coverage() {
@@ -1684,6 +1688,28 @@ impl FixedState {
         unused
     }
 
+    /// The targets of small floats whose blend keeps what is there and adds the pixel's own.
+    fn added_outputs(&self, targets: &Targets, written: u8) -> u8 {
+        use crate::vk::ffi::*;
+        const ZERO: u32 = 1;
+        const ONE: u32 = 2;
+        const ADD: u32 = 1;
+        let independent = u32_at(&self.blend, 4) != 0;
+        let mut added = 0;
+        for (k, &format) in targets.colors.iter().take(usize::from(targets.count)).enumerate() {
+            let at = 8 + 40 * if independent { k } else { 0 };
+            let [enable, from, onto, op] = [0, 8, 12, 16].map(|i| u32_at(&self.blend, at + i));
+            if written & (1 << k) != 0 && blend_enabled(enable, format) && op == ADD
+                && (onto == ONE || from == ONE && onto != ZERO)
+                && matches!(format, VK_FORMAT_R16_SFLOAT | VK_FORMAT_R16G16_SFLOAT | VK_FORMAT_R16G16B16A16_SFLOAT
+                    | VK_FORMAT_B10G11R11_UFLOAT_PACK32)
+            {
+                added |= 1 << k;
+            }
+        }
+        added
+    }
+
     fn normalized_outputs(&self, targets: &Targets, written: u8) -> u8 {
         use crate::vk::ffi::*;
         if self.alpha_to_coverage() || self.dual_source(targets) {
@@ -1710,14 +1736,28 @@ impl FixedState {
                 normalized |= 1 << k;
             }
         }
-        if written == u8::MAX && matches!(targets.count, 1 | 5 | 6) {
-            const MATERIAL_COLORS: u8 = 0b10_1111;
-            let bound = MATERIAL_COLORS & ((1 << targets.count) - 1);
+        // A material's targets keep the same colors whichever of them are bound, and what goes to the others is dropped.
+        const MATERIAL_COLORS: u8 = 0b10_1111;
+        if written & 0b1111 == 0b1111 && matches!(targets.count, 1 | 5 | 6) {
+            let bound = MATERIAL_COLORS & written & ((1 << targets.count) - 1);
             if normalized & bound == bound {
-                return MATERIAL_COLORS;
+                return MATERIAL_COLORS & written;
             }
         }
         normalized
+    }
+
+    /// The export format each of `targets` wants of a pixel stage with this blending.
+    fn export_formats(&self, targets: &Targets) -> [u32; 8] {
+        let independent = u32_at(&self.blend, 4) != 0;
+        std::array::from_fn(|k| {
+            let format = if k < usize::from(targets.count) { targets.colors[k] } else { 0 };
+            let at = |i: usize| u32_at(&self.blend, 8 + 40 * if independent { k } else { 0 } + 4 * i);
+            let blended = blend_enabled(at(0), format);
+            let uses_alpha = k == 0 && self.alpha_to_coverage()
+                || blended && [2, 3, 5, 6].into_iter().any(|i| matches!(at(i), 5 | 6 | 11 | 18 | 19));
+            export_format(format, blended, uses_alpha)
+        })
     }
 
     fn dual_source(&self, targets: &Targets) -> bool {
@@ -2318,6 +2358,7 @@ fn used_in_title(stages: &[MadeStage], own: bool, programs: &str, kind: &str, va
         } else {
             "compiled on demand"
         };
+        crate::d3d12x::precompile::tell_other_target();
         let (variant, before) = journal.get_or_insert_with(|| {
             let key = variant.take().map_or([0; 32], |key| key());
             let before = if super::first_use::used_before(&key) { "used in an earlier run" } else { "first used in this run" };
@@ -3685,14 +3726,15 @@ struct Staging<'a> {
 /// The channels the title's six material targets do not keep: without their last one, and for either format of the fifth.
 const MATERIAL_UNUSED: [u32; 3] = [0xfffc_0000, 0xff0c_0000, 0xff00_0000];
 
-/// What a pixel stage may leave out instead of `unused` channels, most first: what the title's material targets do not
-/// keep, then nothing of the first n targets, for each n.
-fn wider(unused: u32) -> impl Iterator<Item = u32> {
-    let materials = MATERIAL_UNUSED.into_iter().filter(move |left| left & !unused == 0);
+/// What a pixel stage that writes the targets `written` may leave out instead of `unused` channels, most first: what the
+/// title's material targets do not keep, then nothing of the first n targets, for each n.
+fn wider(unused: u32, written: u8) -> impl Iterator<Item = u32> {
+    let channels = (0..8).filter(|k| written & (1 << k) != 0).fold(0u32, |all, k| all | 0xf << (4 * k));
+    let materials = MATERIAL_UNUSED.map(|left| left & channels);
     let after = (0..8u32).filter(move |target| unused >> (4 * target) & 0xf != 0)
         .map(move |target| unused & u32::MAX.checked_shl(4 * target + 4).unwrap_or(0))
-        .filter(|left| !MATERIAL_UNUSED.contains(left));
-    materials.filter(move |&left| left != unused).chain(after)
+        .filter(move |left| *left == 0 || !materials.contains(left));
+    materials.into_iter().filter(move |&left| left != 0 && left & !unused == 0 && left != unused).chain(after)
 }
 
 fn another<'a>(recipe: &Recipe<'a>) -> Recipe<'a> {
@@ -3746,45 +3788,29 @@ fn rdna2_32bit_blend_safe(format: u32) -> bool {
     )
 }
 
-fn spi_col_format_for_dxgi(dxgi: u32, blended: bool, uses_alpha: bool) -> u32 {
-    match dxgi {
-        9 | 10 | 23 | 24 | 26..=29 | 31 | 33 | 34 | 48 | 49 | 51 | 53 | 54 | 60 | 61 | 63 | 65 | 67
-        | 85..=93 | 115..=117 | 189 | 190 => 4, // FP16_ABGR
-        12 | 25 | 30 | 36 | 50 | 57 | 62 | 191 => 7, // UINT16_ABGR
-        14 | 32 | 38 | 52 | 59 | 64 => 8,            // SINT16_ABGR
-        11 | 35 | 56 if !blended => 5,               // UNORM16_ABGR
-        13 | 37 | 58 if !blended => 6,               // SNORM16_ABGR
-        56 | 58 => if uses_alpha { 3 } else { 1 },   // 32_AR / 32_R
-        35 | 37 => if uses_alpha { 9 } else { 2 },   // 32_ABGR / 32_GR
-        1..=8 | 11 | 13 | 15..=19 | 39 | 41..=44 => 9, // 32_ABGR
+/// The `SPI_SHADER_COL_FORMAT` a target of `format` keeps all of, 0 for no colour target.
+fn export_format(format: u32, blended: bool, uses_alpha: bool) -> u32 {
+    use crate::vk::ffi::*;
+    match format {
+        VK_FORMAT_R4G4_UNORM_PACK8 | VK_FORMAT_A4R4G4B4_UNORM_PACK16 | VK_FORMAT_R5G6B5_UNORM_PACK16
+        | VK_FORMAT_A1R5G5B5_UNORM_PACK16 | VK_FORMAT_R8_UNORM | VK_FORMAT_A8_UNORM_KHR | VK_FORMAT_R8_SNORM
+        | VK_FORMAT_R8G8_UNORM | VK_FORMAT_R8G8_SNORM | VK_FORMAT_R8G8B8A8_UNORM | VK_FORMAT_R8G8B8A8_SNORM
+        | VK_FORMAT_R8G8B8A8_SRGB | VK_FORMAT_B8G8R8A8_UNORM | VK_FORMAT_B8G8R8A8_SRGB
+        | VK_FORMAT_A2B10G10R10_UNORM_PACK32 | VK_FORMAT_A2B10G10R10_SNORM_PACK32 | VK_FORMAT_R16_SFLOAT
+        | VK_FORMAT_R16G16_SFLOAT | VK_FORMAT_R16G16B16A16_SFLOAT | VK_FORMAT_B10G11R11_UFLOAT_PACK32
+        | VK_FORMAT_E5B9G9R9_UFLOAT_PACK32 => 4, // FP16_ABGR
+        VK_FORMAT_R8_UINT | VK_FORMAT_R8G8_UINT | VK_FORMAT_R8G8B8A8_UINT | VK_FORMAT_A2B10G10R10_UINT_PACK32
+        | VK_FORMAT_R16_UINT | VK_FORMAT_R16G16_UINT | VK_FORMAT_R16G16B16A16_UINT => 7, // UINT16_ABGR
+        VK_FORMAT_R8_SINT | VK_FORMAT_R8G8_SINT | VK_FORMAT_R8G8B8A8_SINT | VK_FORMAT_R16_SINT
+        | VK_FORMAT_R16G16_SINT | VK_FORMAT_R16G16B16A16_SINT => 8, // SINT16_ABGR
+        VK_FORMAT_R16_UNORM | VK_FORMAT_R16G16_UNORM | VK_FORMAT_R16G16B16A16_UNORM if !blended => 5, // UNORM16_ABGR
+        VK_FORMAT_R16_SNORM | VK_FORMAT_R16G16_SNORM | VK_FORMAT_R16G16B16A16_SNORM if !blended => 6, // SNORM16_ABGR
+        VK_FORMAT_R16_UNORM | VK_FORMAT_R16_SNORM => if uses_alpha { 3 } else { 1 }, // 32_AR / 32_R
+        VK_FORMAT_R16G16_UNORM | VK_FORMAT_R16G16_SNORM => if uses_alpha { 9 } else { 2 }, // 32_ABGR / 32_GR
+        VK_FORMAT_R16G16B16A16_UNORM | VK_FORMAT_R16G16B16A16_SNORM
+        | VK_FORMAT_R32_UINT..=VK_FORMAT_R32G32B32A32_SFLOAT => 9, // 32_ABGR
         _ => 0,
     }
-}
-
-fn target_export_formats(state: &FixedState) -> ([u32; 8], bool) {
-    let independent = u32_at(&state.blend, 4) != 0;
-    let count = state.rtv_count.min(8) as usize;
-    let dual = count != 0
-        && blend_enabled(u32_at(&state.blend, 8), backend::dxgi_to_vk_format(state.rtv_formats[0]))
-        && [2, 3, 5, 6].into_iter().any(|i| (16..=19).contains(&u32_at(&state.blend, 8 + 4 * i)));
-    let formats = std::array::from_fn(|k| {
-        if k >= count {
-            return 0;
-        }
-        let dxgi = state.rtv_formats[k];
-        if dxgi == 0 {
-            return 0;
-        }
-        let at = 8 + 40 * if independent { k } else { 0 };
-        let blended = blend_enabled(u32_at(&state.blend, at), backend::dxgi_to_vk_format(dxgi));
-        let uses_alpha = (k == 0 && state.alpha_to_coverage())
-            || (blended
-                && [2, 3, 5, 6]
-                    .into_iter()
-                    .any(|i| matches!(u32_at(&state.blend, at + 4 * i), 5 | 6 | 11 | 18 | 19)));
-        spi_col_format_for_dxgi(dxgi, blended, uses_alpha)
-    });
-    (formats, dual)
 }
 
 fn color_fits(kind: u32, format: u32) -> bool {
@@ -3895,7 +3921,15 @@ impl<'a> Staging<'a> {
                     opts.mesh_rows &= targets.mesh_rows && !targets.mesh_statistics && targets.compact_mesh_rows();
                     opts.mesh_table = targets.mesh_table;
                 }
-                (*stage, code.bytes(), opts)
+                let mut code = code.bytes();
+                if let Some(endings) = opts.endings.take() {
+                    let made = opts.ps_col_format;
+                    (opts.ps_col_format, opts.ps_shader_mask) = endings.formats(&state.export_formats(targets), opts.ps_dual_source);
+                    if opts.ps_col_format != made {
+                        endings.write(code.to_mut(), opts.ps_col_format);
+                    }
+                }
+                (*stage, code, opts)
             })
             .collect();
         reuse_composite_noise(&mut staged, targets);
@@ -3958,7 +3992,7 @@ impl<'a> Staging<'a> {
             return;
         }
         let mut lay = another(pixel);
-        (lay.options.ps_unused_channels, lay.options.ps_normalized) = (EVERY_CHANNEL, 0);
+        (lay.options.ps_unused_channels, lay.options.ps_normalized, lay.options.ps_added) = (EVERY_CHANNEL, 0, 0);
         lay.select();
         let mut shade = another(pixel);
         shade.options.db_shader_control |= DEPTH_BEFORE_SHADER;
@@ -4009,7 +4043,7 @@ impl<'a> Staging<'a> {
             return None;
         }
         let mut again = Self { stands_in: true, ..Self::new(self.programs, self.state, &self.targets, self.mip_bias) };
-        wider(self.staged[at].unused()?).any(|unused| {
+        wider(self.staged[at].unused()?, written_slots(self.programs)).any(|unused| {
             again.staged[at].set_unused(unused);
             ready(&again)
         }).then_some(again)
@@ -4949,12 +4983,14 @@ fn container_stages(
             stages[*ps].2.ps_in_control = link.in_control;
         }
     }
-    if let Some((ps, pixel, _)) = pixel {
-        let (target_formats, dual) = target_export_formats(state);
-        if let Some((col, mask)) = pixel.apply_export_patches(&mut stages[ps].1, &target_formats, dual) {
-            stages[ps].2.ps_col_format = col;
-            stages[ps].2.ps_shader_mask = mask;
-        }
+    // The state names no targets where the title leaves them out, and those of a draw can differ from
+    // it: [`Staging`] ends the program for the targets it is drawn into.
+    if let Some((ps, pixel, _)) = pixel && let Some(endings) = pengvin_shader::native::ExportEndings::of(&pixel) {
+        let (_, code, opts) = &mut stages[ps];
+        let declared = declared_targets(state, true).unwrap_or_default();
+        (opts.ps_col_format, opts.ps_shader_mask) = endings.formats(&state.export_formats(&declared), state.dual_source(&declared));
+        endings.write(code, opts.ps_col_format);
+        opts.endings = Some(Arc::new(endings));
     }
     Ok(stages)
 }
@@ -5196,7 +5232,8 @@ pub(crate) fn origin_named_files(payload: &[u8]) -> Vec<(FileId, FilePlace)> {
     pieces.into_iter().filter(|(_, size, _)| size & NAMED_FILE != 0).map(|(_, size, bytes)| named_file(size, bytes)).collect()
 }
 
-/// `payload` with each shader file named instead of held, where `places` has them all.
+/// `payload` with each shader file named instead of held, where `places` has them all. What is left holds input layouts,
+/// about a hundred bytes each: anything bigger could be code.
 pub(crate) fn origin_naming_files(payload: &[u8], places: &HashMap<FileId, FilePlace>) -> Option<Vec<u8>> {
     let (desc, pieces) = origin_parts(payload)?;
     let mut named = Vec::with_capacity(pieces.len());
@@ -5206,8 +5243,10 @@ pub(crate) fn origin_naming_files(payload: &[u8], places: &HashMap<FileId, FileP
             let mut name = id.1.to_vec();
             name.extend(places.get(&id)?.iter().flat_map(|n| n.to_le_bytes()));
             (at, size | NAMED_FILE, Cow::Owned(name))
-        } else {
+        } else if bytes.len() <= 1024 {
             (at, size, Cow::Borrowed(bytes))
+        } else {
+            return None;
         });
     }
     Some(origin_from_parts(desc, &named))

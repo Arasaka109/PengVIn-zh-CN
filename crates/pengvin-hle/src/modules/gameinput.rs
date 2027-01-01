@@ -9,6 +9,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, Ordering};
 use std::sync::{LazyLock, PoisonError};
 use pengvin_probe::{Condvar, Mutex, MutexGuard};
+use pengvin_linux::input::steam::grips;
 use std::thread::ThreadId;
 use std::time::{Duration, Instant};
 
@@ -898,6 +899,8 @@ struct Slot {
     sequence: u64,
     history: VecDeque<Ref>,
     seen: u64,
+    /// How far the triggers were pulled in the last reading the title took.
+    pulled: [f32; 2],
     read_at: Option<u64>,
     told: u64,
     benchmark_escape: bool,
@@ -906,8 +909,14 @@ struct Slot {
 
 impl Slot {
     fn read(&mut self, sequence: u64, now: u64) {
-        self.seen = self.seen.max(sequence);
         self.read_at = Some(now);
+        if sequence < self.seen {
+            return;
+        }
+        self.seen = sequence;
+        if let Some(Value::Pad(pad)) = self.history.iter().rev().find(|r| r.sequence == sequence).map(|r| &r.value) {
+            self.pulled = [pad.left_trigger, pad.right_trigger];
+        }
     }
 
     fn keep_unseen(&mut self, index: usize, value: Value, now: u64) -> Value {
@@ -920,9 +929,16 @@ impl Slot {
         let sequence = last.sequence;
         let (kept, added) = match (value, &last.value) {
             (Value::Pad(mut pad), Value::Pad(old)) => {
-                let added = old.buttons & !pad.buttons != 0;
+                let fresh = pad;
                 pad.buttons |= old.buttons;
-                (Value::Pad(pad), added)
+                // Only a pull further than the title knows of is kept, so letting go is never late.
+                if old.left_trigger > self.pulled[0] {
+                    pad.left_trigger = pad.left_trigger.max(old.left_trigger);
+                }
+                if old.right_trigger > self.pulled[1] {
+                    pad.right_trigger = pad.right_trigger.max(old.right_trigger);
+                }
+                (Value::Pad(pad), pad != fresh)
             }
             (Value::Keys(mut keys), Value::Keys(old)) => {
                 // A synthetic transition key expires even if the title missed the down sample.
@@ -3243,6 +3259,8 @@ struct Rumble {
     id: u64,
     /// Last known controller behind this connection. Steam can change it without closing the device.
     ids: Ids,
+    /// Grip playback can identify the controller even when Steam supplies no IDs here.
+    had_grips: bool,
     title: Motors,
     /// Last levels sent to the ordinary motors, excluding any levels played as audio.
     sent: (u16, u16),
@@ -3273,7 +3291,7 @@ impl Shaking {
                 motors.set((0.0, 0.0), (0, 0));
             }
             if self.grips.is_some() {
-                pengvin_linux::input::steam::grips::set_motors((0, 0));
+                grips::set_motors((0, 0));
             }
             self.owner = owner;
             self.mods.fill((0, 0));
@@ -3291,8 +3309,8 @@ impl Shaking {
                     && match (pad.ids, ids) {
                         (Some(old), Some(new)) => old == new,
                         // The first complete IDs can rule out a grip route already in use.
-                        (None, Some(new)) if self.grips == Some(id) => {
-                            pengvin_linux::input::steam::grips::matches_ids(new)
+                        (None, Some(new)) if pad.had_grips => {
+                            grips::matches_ids(new)
                         }
                         _ => true,
                     }
@@ -3309,7 +3327,19 @@ impl Shaking {
                 continue;
             }
             self.connections[slot] = self.connections[slot].wrapping_add(1);
-            *seat = next.map(|(id, ids)| Rumble { id, ids, title: Motors::default(), sent: (0, 0) });
+            *seat = next.map(|(id, ids)| Rumble { id, ids, had_grips: false, title: Motors::default(), sent: (0, 0) });
+        }
+    }
+
+    fn set_grips(&mut self, grips: Option<u64>) {
+        if self.grips != grips {
+            self.grips = grips;
+            grips::set_motors((0, 0));
+        }
+        if let Some(id) = grips
+            && let Some(pad) = self.seats.iter_mut().flatten().find(|pad| pad.id == id)
+        {
+            pad.had_grips = true;
         }
     }
 
@@ -3328,9 +3358,16 @@ impl Shaking {
             if let Some(r) = fresh {
                 pad.title = r.motors;
             }
+            // A sustained effect may have no further request. Forget it on mute
+            // so returning to ordinary rumble cannot bring it back.
+            if grips::title_muted()
+                && (pad.had_grips || pad.ids.is_some_and(grips::matches_ids))
+            {
+                pad.title = Motors::default();
+            }
             let mut title = pad.title;
             if self.grips == Some(id) {
-                pengvin_linux::input::steam::grips::set_motors(title.levels(strength));
+                grips::set_motors(title.levels(1.0));
                 title = Motors::default();
             }
             // Each motor runs at the most the title or any mod asks (`input_more.rumble`).
@@ -3673,18 +3710,23 @@ mod x11_host {
             let mods = pengvin_runtime::mods::mod_rumble(Instant::now());
             let seats = self.pad_slots.map(|slot| slot.map(|id| (id, self.pads.ids(id))));
             self.shaking.seat(seats, |id| self.pads.rumble(id, 0, 0));
-            let grips = if pengvin_linux::input::steam::grips::enabled() {
+            let grips = if grips::enabled() {
                 let strength = owner.map_or(0.0, |_| self.motor_strength());
                 // Steam can replace a controller before the grip worker rechecks its slot.
                 // Keep the last known IDs through a partial metadata read.
                 let eligible = self.shaking.seats.each_ref().map(|seat| {
                     let pad = seat.as_ref()?;
-                    pad.ids.is_none_or(pengvin_linux::input::steam::grips::matches_ids).then_some(pad.id)
+                    // A second pad must not change which effects the title produces for the player.
+                    if self.in_hand.pad.is_some_and(|active| active != pad.id) {
+                        return None;
+                    }
+                    pad.ids.is_none_or(grips::matches_ids).then_some(pad.id)
                 });
                 self.pads.steam_grips(&eligible, strength)
             } else {
                 None
             };
+            pengvin_game::haptics::update_layers();
             let haptics = self.pad_slots.iter().flatten().find_map(|&id| {
                 let pad = self.pads.plugged(id)?;
                 sony_pad::audio_motors(&pad).map(|motors| (id, motors))
@@ -3705,10 +3747,7 @@ mod x11_host {
                 motors.resume_haptics();
                 self.waiting_for_stop = false;
             }
-            if self.shaking.grips != grips {
-                self.shaking.grips = grips;
-                pengvin_linux::input::steam::grips::set_motors((0, 0));
-            }
+            self.shaking.set_grips(grips);
             if let Some(asked) = mods {
                 for (slot, levels) in self.shaking.mods.iter_mut().enumerate() {
                     *levels = asked.get(slot).copied().unwrap_or_default();

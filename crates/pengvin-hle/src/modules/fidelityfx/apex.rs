@@ -3,12 +3,39 @@ use pengvin_gpu::vk::dlssg::apex;
 use pengvin_loader::{ImportResolver, Provenance, Resolution};
 use pengvin_pe::ImportSymbol;
 use pengvin_win32 as win;
-use std::{ffi::c_void, path::Path};
+use std::ffi::c_void;
+use std::path::{Path, PathBuf};
+use std::sync::OnceLock;
+
+static OFFERED: OnceLock<PathBuf> = OnceLock::new();
+static ATTACHED: OnceLock<Result<(), String>> = OnceLock::new();
+
+pub fn offer(dir: &Path) {
+    if let Ok(abs) = std::path::absolute(dir) {
+        let _ = OFFERED.set(abs);
+        pengvin_gpu::external::apex::offer();
+    }
+}
+
+pub fn request(dir: &Path) {
+    offer(dir);
+    pengvin_gpu::external::apex::request();
+}
+
+pub(super) fn offered_dir() -> Option<&'static Path> {
+    OFFERED.get().map(PathBuf::as_path)
+}
 
 pub fn attach(dir: &Path) -> Result<(), String> {
+    ATTACHED
+        .get_or_init(|| attach_once(dir))
+        .clone()
+}
+
+fn attach_once(dir: &Path) -> Result<(), String> {
     if !apex::has_models(dir) {
         return Err(format!(
-            "Apex NR FG V.B20 models missing from {}",
+            "Apex NR 0.2.0 models missing from {}",
             dir.display()
         ));
     }
@@ -20,7 +47,7 @@ pub fn attach(dir: &Path) -> Result<(), String> {
     let module = modules
         .iter()
         .find(|m| m.base == base)
-        .ok_or("another nvngx_dlssg.dll is already loaded")?;
+        .ok_or("another anr.dll is already loaded")?;
     if !module.bound.missing.is_empty() {
         return Err(format!(
             "Apex NR missing imports: {:?}",
@@ -28,7 +55,12 @@ pub fn attach(dir: &Path) -> Result<(), String> {
         ));
     }
     crate::runtime::set_image_path(base, &dir.join(apex::DLL));
-    unsafe { apex::install(|name| pengvin_loader::proc_address(base, name, &|_, _| None)) }
+    unsafe {
+        apex::install(
+            |name| pengvin_loader::proc_address(base, name, &|_, _| None),
+            dir,
+        )
+    }
 }
 
 struct Compat(crate::HleResolver);
@@ -39,6 +71,12 @@ impl ImportResolver for Compat {
     }
 
     fn resolve(&self, dll: &str, symbol: &ImportSymbol) -> Resolution {
+        if dll.eq_ignore_ascii_case("d3d12.dll") || dll.eq_ignore_ascii_case("dxgi.dll") {
+            return Resolution::Found {
+                address: unsupported_hresult as *const () as usize,
+                provenance: Provenance::Hle,
+            };
+        }
         let name = symbol.to_string();
         let address = match name.as_str() {
             "GetModuleHandleExA" => module_a as *const (),
@@ -49,12 +87,17 @@ impl ImportResolver for Compat {
             "HeapReAlloc" => heap_resize as *const (),
             "VirtualProtect" => super::win::vprotect as *const (),
             "FindClose" => win::fs::FindClose as *const (),
+            "CreateWaitableTimerW" => create_waitable_timer as *const (),
+            "SetWaitableTimer" => win::sync::SetWaitableTimer as *const (),
             "AreFileApisANSI" => ansi as *const (),
             "GetEnvironmentStringsW" => environment as *const (),
             "FreeEnvironmentStringsW" => free_environment as *const (),
             "CreateToolhelp32Snapshot" | "GetTimeZoneInformation" => invalid as *const (),
             "FreeLibraryAndExitThread" => exit_thread as *const (),
             "GetUserDefaultLCID" => locale as *const (),
+            "DisplayConfigGetDeviceInfo"
+            | "GetDisplayConfigBufferSizes"
+            | "QueryDisplayConfig" => win32_not_supported as *const (),
             "GetAsyncKeyState"
             | "GetKeyNameTextA"
             | "MapVirtualKeyA"
@@ -99,6 +142,12 @@ extern "win64" fn unsupported() -> usize {
     win::thread::set_last_error(50);
     0
 }
+extern "win64" fn unsupported_hresult() -> u32 {
+    0x8000_4001 // E_NOTIMPL
+}
+extern "win64" fn win32_not_supported() -> u32 {
+    50 // ERROR_NOT_SUPPORTED
+}
 extern "win64" fn invalid() -> usize {
     win::thread::set_last_error(50);
     usize::MAX
@@ -118,6 +167,14 @@ unsafe extern "win64" fn free_environment(p: *mut c_void) -> i32 {
 }
 extern "win64" fn exit_thread(_: usize, code: u32) -> ! {
     win::thread::ExitThread(code)
+}
+unsafe extern "win64" fn create_waitable_timer(
+    attrs: *const c_void,
+    manual_reset: i32,
+    name: *const u16,
+) -> *mut c_void {
+    let flags = if manual_reset != 0 { 1 } else { 0 };
+    unsafe { win::sync::CreateWaitableTimerExW(attrs, name, flags, 0x1F_0003) }
 }
 unsafe extern "win64" fn heap_free(heap: usize, _: u32, p: *mut c_void) -> i32 {
     if heap != process_heap() {
@@ -141,10 +198,14 @@ unsafe extern "win64" fn heap_resize(
     if heap != process_heap() || p.is_null() || flags & 16 != 0 {
         return std::ptr::null_mut();
     }
-    let old = unsafe { libc::malloc_usable_size(p) };
-    let result = unsafe { libc::realloc(p, n.max(1)) };
-    if !result.is_null() && flags & 8 != 0 && n > old {
-        unsafe { result.cast::<u8>().add(old).write_bytes(0, n - old) };
+    let old = if flags & 8 != 0 {
+        unsafe { libc::malloc_usable_size(p) }
+    } else {
+        0
+    };
+    let grown = unsafe { libc::realloc(p, n.max(1)) };
+    if !grown.is_null() && flags & 8 != 0 && n > old {
+        unsafe { std::ptr::write_bytes(grown.cast::<u8>().add(old), 0, n - old) };
     }
-    result
+    grown
 }

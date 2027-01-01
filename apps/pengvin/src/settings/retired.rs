@@ -176,6 +176,7 @@ pub(crate) const RETIRED: &[Retired] = &[
     Retired { key: "display.detail_distance", now: Now::Computed(detail_distance) },
     Retired { key: "display.grass_distance", now: Now::Computed(grass_distance) },
     Retired { key: "graphics.preset", now: Now::Computed(console_preset) },
+    Retired { key: "title.docked_power", now: Now::Gone(Kind::Bool, "PengVIn no longer changes the power limit") },
     Retired { key: "title.fast_lighting", now: Now::Always(Lit::Bool(false)) },
     Retired { key: "display.advanced_graphics", now: Now::Always(Lit::Bool(true)) },
 ];

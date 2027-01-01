@@ -12,11 +12,11 @@ pub(crate) use mods::keep_one_kerosene;
 #[cfg(test)]
 pub(crate) use mods::kerosene_test_library;
 mod neural;
+mod new_year;
 mod notices;
 mod optimizer;
 mod photos;
 mod preview;
-mod priority;
 mod privacy;
 mod research;
 mod reports;
@@ -25,6 +25,7 @@ mod replay;
 mod transfer;
 pub(crate) mod preferences;
 pub(crate) mod shaders;
+mod seed;
 mod space;
 mod updates;
 mod view;
@@ -42,7 +43,7 @@ use pengvin_gpu::console::Console;
 use pengvin_gui::slint::winit_030::{EventResult, WinitWindowAccessor, winit};
 use pengvin_gui::slint::{self, CloseRequestResponse, ComponentHandle, Model, ModelRc, VecModel};
 use pengvin_gui::{
-    Activity as Shown, App as Ui, AppWindow, BenchmarkRunItem, BenchmarkSummary, Component, FrameBand, Ink, LogItem, Page, PreviewStage, RunFact,
+    Activity as Shown, App as Ui, AppWindow, BenchmarkRunItem, BenchmarkSummary, Component, FrameBand, Ink, LogItem, NewYear, Page, PreviewStage, RunFact,
     RunScene, RunStat, SettingItem, StepState, Theme, locale::{self, en}, Locale,
 };
 
@@ -89,6 +90,8 @@ enum Activity {
     Removing(Step),
     Updating,
     Benchmarking(BenchmarkMode),
+    /// A mod's own benchmark.
+    ModBenchmarking,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -110,6 +113,7 @@ enum Done {
         offered: Option<String>,
     },
     Benchmarked(Result<ExitCode, String>),
+    ModBenchmarked,
     Tuned(Box<optimizer::Outcome>),
     Panicked,
 }
@@ -161,6 +165,8 @@ struct State {
     benchmark_report: Option<String>,
     /// Whether that report has FPS results.
     benchmark_measured: bool,
+    /// How the mod's benchmark ended, until its run is over.
+    mod_benchmarked: Option<run::benchmark_mod::ModBenchmarked>,
     output: Output,
     progress: f32,
     shaders: shaders::Preparation,
@@ -243,7 +249,9 @@ struct App {
     update_timer: slint::Timer,
     experiment_timer: slint::Timer,
     popup_timer: slint::Timer,
-    christmas_timer: slint::Timer,
+    holiday_timer: slint::Timer,
+    new_year_timer: slint::Timer,
+    show: new_year::Show,
     experiment_shaders: std::cell::RefCell<shaders::Preparation>,
     experiments: RefCell<Option<Arc<experiments::Session>>>,
     studio_data: RefCell<experiments::Studio>,
@@ -256,11 +264,12 @@ struct App {
     capture: RefCell<Option<Arc<crate::light::Capture>>>,
     replay: RefCell<replay::Session>,
     mods: RefCell<mods::Shelf>,
+    /// The keys that are down in the window, by their evdev codes.
+    keys_down: RefCell<Vec<u32>>,
     transfer: RefCell<transfer::TransferState>,
     optimizer: RefCell<Option<optimizer::Dialog>>,
     desk: RefCell<reports::Desk>,
-    /// Ephemeral BitTorrent seeder spawned when "Help seed releases" is enabled; stops when the launcher exits.
-    seeder: RefCell<Option<std::process::Child>>,
+    seeder: RefCell<seed::Panel>,
 }
 
 thread_local! {
@@ -293,7 +302,7 @@ fn in_short(item: &SettingItem) -> String {
 }
 
 /// What a search finds the launcher's own look and language by.
-const APPEARANCE: &str = "appearance language theme original light dark christmas falling snow splash screen while playing stay open hide quit application menu shortcut";
+const APPEARANCE: &str = "appearance language theme original light dark christmas new year falling snow moving fireworks splash screen while playing stay open hide quit application menu shortcut midnight show sound music";
 
 /// Puts each section that starts closed under a row of its own.
 fn close_sections(items: &mut Vec<SettingItem>) {
@@ -624,7 +633,6 @@ impl App {
             post(move |app| app.loaded(id, snapshot));
         });
         self.read_monitors();
-        self.read_priority();
     }
 
     /// Asks the event loop for the monitors. The window's own list is wrong on Wayland: it holds every monitor
@@ -1022,7 +1030,6 @@ impl App {
             groups.first().copied().unwrap_or_default().to_owned()
         };
         let own = snapshot.own();
-        // Offered only where it changes a value; it still removes every key the page shows.
         app.set_group_reset(snapshot.loaded.as_ref().is_ok_and(|loaded| {
             snapshot.reset(&group).iter().any(|key| loaded.resettable.contains(key))
         }));
@@ -1468,16 +1475,20 @@ impl App {
         }
         state.history_loading = true;
         self.app().set_reading_history(true);
-        std::thread::spawn(|| {
-            let rows = benchmark::history(&benchmark::folder());
+        let picked = self.picked_benchmark();
+        std::thread::spawn(move || {
+            let rows = match picked {
+                Some((id, data)) => benchmark::mod_history(&id, &data),
+                None => benchmark::history(&benchmark::folder()),
+            };
             post(move |app| {
                 let pending = {
                     let mut state = app.state.borrow_mut();
                     state.history_loading = false;
                     std::mem::take(&mut state.history_pending)
                 };
-                app.show_history(rows);
-                if pending { app.fill_benchmarks(); }
+                // Another benchmark may be picked by now.
+                if pending { app.fill_benchmarks(); } else { app.show_history(rows); }
             });
         });
     }
@@ -1510,6 +1521,7 @@ impl App {
             problem: s(row.problem),
             instrumented: row.instrumented,
             replay: row.replay,
+            report: s(row.report.map(|page| page.display().to_string()).unwrap_or_default()),
         }).collect();
         app.set_reading_history(false);
         app.set_benchmark_folder(if dir.is_dir() { s(dir.to_string_lossy()) } else { s("") });
@@ -1772,7 +1784,7 @@ impl App {
             Activity::SettingUp(step) => (Shown::SettingUp, en("Installing…"), format!("pengvin setup {}", step.name())),
             Activity::Removing(step) => (Shown::SettingUp, en("Removing…"), format!("pengvin setup --remove {}", step.name())),
             Activity::Updating => (Shown::Updating, en("Checking for updates"), "pengvin update".to_owned()),
-            Activity::Benchmarking(_) => (Shown::Benchmarking, en("Starting benchmark…"), "pengvin benchmark".to_owned()),
+            Activity::Benchmarking(_) | Activity::ModBenchmarking => (Shown::Benchmarking, en("Starting benchmark…"), "pengvin benchmark".to_owned()),
         };
         app.set_stopping(false);
         app.set_force_available(false);
@@ -1807,7 +1819,7 @@ impl App {
         self.fill_notices();
         std::thread::spawn(move || {
             let (found, refreshed, fallback_error) =
-                check_available(mode, |refresh| install::available(channel, &source, refresh));
+                check_available(mode, |refresh| install::available(channel, &source, refresh, mode == CheckMode::AutoUpdate));
             if let Some(failure) = fallback_error {
                 eprintln!("pengvin: {failure}");
             }
@@ -1835,7 +1847,9 @@ impl App {
                 {
                     app.start(Activity::Updating);
                 }
-                if mode == CheckMode::Notify && app.state.borrow().notices.enabled {
+                if (mode == CheckMode::Notify || refreshed && source.host == install::Host::BitTorrent)
+                    && app.state.borrow().notices.enabled
+                {
                     app.sync_quietly(channel, source);
                 }
             });
@@ -1893,12 +1907,25 @@ impl App {
             return;
         }
         let ended = Arc::new(AtomicBool::new(false));
+        let continuous = state.notices.enabled;
         state.notices.sync = Some(ended.clone());
         drop(state);
         self.fill_notices();
         std::thread::spawn(move || {
             let stop = || ended.load(Ordering::Relaxed) || run::session::run_locked(&home);
-            let found = install::available_quietly(channel, &source, &stop);
+            let found = install::available_quietly(channel, &source, continuous, &stop, |releases| {
+                let ended = ended.clone();
+                post(move |app| {
+                    if !ended.load(Ordering::Relaxed) {
+                        let check = app.found(releases, true);
+                        let mut state = app.state.borrow_mut();
+                        state.notices.check = check;
+                        state.notices.checked_at = Some(std::time::SystemTime::now());
+                        drop(state);
+                        app.fill_notices();
+                    }
+                });
+            });
             let stopped = found.is_err() && stop();
             if let Err(failure) = &found
                 && !stopped
@@ -1943,7 +1970,6 @@ impl App {
             && app.get_confirm().is_empty()
             && !app.get_achievements_reset_confirm()
             && !app.get_adding_to_steam()
-            && !app.get_priority_asking()
             && !app.get_driver_asking()
             && !self.ui.get_modal_open()
             && state.preferences.still_auto_updating(state.notices.channel, &state.notices.source, &offer.commit)
@@ -1966,10 +1992,17 @@ impl App {
     }
 
     fn start(&self, activity: Activity) {
-        self.start_job(activity, None, Vec::new(), None);
+        self.start_job(activity, None, Vec::new(), None, None);
     }
 
-    fn start_job(&self, activity: Activity, restore: Option<String>, flags: Vec<settings::Flag>, model: Option<PathBuf>) {
+    fn start_job(
+        &self,
+        activity: Activity,
+        restore: Option<String>,
+        flags: Vec<settings::Flag>,
+        model: Option<PathBuf>,
+        benchmark_mod: Option<String>,
+    ) {
         if !self.flush_quick(false) { return; }
         let (profile, gpu, config, offered) = {
             let mut state = self.state.borrow_mut();
@@ -2022,8 +2055,10 @@ impl App {
         }
         let app = self.app();
         app.set_message(s(""));
+        if matches!(activity, Activity::Updating | Activity::Playing | Activity::Benchmarking(_) | Activity::ModBenchmarking) {
+            self.sync_seeder();
+        }
         if activity == Activity::Updating {
-            self.stop_seeder(false);
             app.set_previous_builds(Default::default());
             app.set_installed_notes(s(""));
             self.start_update(restore.as_deref());
@@ -2041,10 +2076,20 @@ impl App {
             Activity::Idle => {}
             Activity::Playing => work(move || {
                 if let Some(session) = &experiments { session.stop_for_play(); }
-                let _ = run::play(Asked { file: config, profile, flags }, gpu, &reporter);
+                let _ = run::play(Asked { file: config, profile, flags }, gpu, None, &reporter);
                 if let Some(session) = &experiments { session.resume(); }
                 Done::Played
             }),
+            Activity::ModBenchmarking => {
+                app.set_benchmark_status(s(en("Starting benchmark…")));
+                app.set_page(Page::Benchmark);
+                work(move || {
+                    if let Some(session) = &experiments { session.stop_for_play(); }
+                    let _ = run::play(Asked { file: config, profile, flags }, gpu, benchmark_mod.as_deref(), &reporter);
+                    if let Some(session) = &experiments { session.resume(); }
+                    Done::ModBenchmarked
+                });
+            }
             Activity::SettingUp(step) => {
                 app.set_checks_open(false);
                 app.set_setup_open(true);
@@ -2157,7 +2202,7 @@ impl App {
                         state.stage = line;
                         let shown = worded(&self.ui, &stage, &[("name", &name)]);
                         app.set_job(s(&shown));
-                        if matches!(state.activity, Activity::Playing | Activity::Benchmarking(_)) {
+                        if matches!(state.activity, Activity::Playing | Activity::Benchmarking(_) | Activity::ModBenchmarking) {
                             app.set_shader_stage(s(shown));
                         }
                         stepped = true;
@@ -2211,6 +2256,7 @@ impl App {
                         let message = match (phase, stage) {
                             (Phase::Shaders, Stage::Started) => en("Checking shader cache…"),
                             (Phase::Shaders, Stage::Finished) => en("Launching…"),
+                            (Phase::Title, Stage::Started) if state.activity == Activity::ModBenchmarking => en("Benchmark running"),
                             (Phase::Title, Stage::Started) => en("Playing"),
                             (Phase::Warmup, Stage::Started) => en("Warming up…"),
                             (Phase::Measured, Stage::Started) => en("Measuring…"),
@@ -2218,7 +2264,7 @@ impl App {
                             (_, Stage::Finished) => en("Finishing…"),
                         };
                         app.set_job(s(message));
-                        if matches!(state.activity, Activity::Benchmarking(_)) {
+                        if matches!(state.activity, Activity::Benchmarking(_) | Activity::ModBenchmarking) {
                             app.set_benchmark_status(s(message));
                         }
                         app.set_job_progress(0.0);
@@ -2233,6 +2279,10 @@ impl App {
                     }
                     Said::Event(Event::Bench(benched)) => state.output.line(&benched.to_string()),
                     Said::Event(Event::Scene(scened)) => state.output.line(&scened.to_string()),
+                    Said::Event(Event::ModBenchmark(benchmarked)) => {
+                        state.output.line(&benchmarked.to_string());
+                        state.mod_benchmarked = Some(benchmarked);
+                    }
                     Said::Event(Event::Ended { code, outcome, record, cause, .. }) => {
                         state.title_failed = !matches!(outcome, Outcome::Exited | Outcome::Interrupted);
                         let outcome = pengvin_core::config::name(&outcome);
@@ -2317,9 +2367,10 @@ impl App {
                 .then(|| state.benchmark_report.clone()).flatten()
         };
         let mut restart = matches!(&done, Done::Updated { result: Ok(Updated::To(_)), .. }) && !stopped;
-        let was_updating = self.state.borrow().activity == Activity::Updating;
+        let previous = self.state.borrow().activity;
+        let was_updating = previous == Activity::Updating;
         let changed_components = matches!(&done, Done::SetUp(..) | Done::Removed(..));
-        let recorded = matches!(&done, Done::Played | Done::Benchmarked(_))
+        let recorded = matches!(&done, Done::Played | Done::Benchmarked(_) | Done::ModBenchmarked)
             || matches!(&done, Done::Panicked) && self.state.borrow().activity == Activity::Playing;
         let unsaved = app.get_page() == Page::Bindings && app.get_bindings_dirty();
         let closing = {
@@ -2328,7 +2379,7 @@ impl App {
             let failed = state.title_failed || matches!(done, Done::Panicked);
             let quits = state.away == Away::Hidden && state.preferences.while_playing() == WhilePlaying::Quit && !failed && !unsaved;
             // Cancellation and failures can skip the title's Finished event.
-            if matches!(state.activity, Activity::Playing | Activity::Benchmarking(_)) {
+            if matches!(state.activity, Activity::Playing | Activity::Benchmarking(_) | Activity::ModBenchmarking) {
                 pengvin_gui::controller::title_running(false);
             }
             state.activity = Activity::Idle;
@@ -2429,6 +2480,19 @@ impl App {
                     state.output.line(&format!("pengvin: {error}"));
                     app.set_benchmark_status(s(error));
                 }
+                Done::ModBenchmarked => {
+                    let ended = state.mod_benchmarked.take();
+                    app.set_benchmark_status(if stopped {
+                        s(en("Benchmark cancelled"))
+                    } else {
+                        match ended.map(|ended| ended.trouble()) {
+                            Some(None) => s(en("Benchmark finished")),
+                            Some(Some(why)) => s(worded(&self.ui, en("Benchmark failed: {error}"), &[("error", &why)])),
+                            // It never started, and the message says why.
+                            None => s(""),
+                        }
+                    });
+                }
                 Done::Panicked => app.set_message(s(en("An unexpected error occurred."))),
             }
             state.closing || signalled || quits
@@ -2465,6 +2529,8 @@ impl App {
                 if let Some(session) = self.experiments.borrow().as_ref() {
                     session.resume();
                 }
+            }
+            if !restarted && matches!(previous, Activity::Updating | Activity::Playing | Activity::Benchmarking(_) | Activity::ModBenchmarking) {
                 self.sync_seeder();
             }
             self.refresh();
@@ -2481,6 +2547,7 @@ impl App {
     fn window_event(&self, event: &winit::event::WindowEvent) {
         if let winit::event::WindowEvent::Focused(focused) = event {
             self.ui.global::<Ink>().set_focused(*focused);
+            self.new_year_check();
         }
         if matches!(event, winit::event::WindowEvent::Focused(true)) && self.state.borrow().pending_quick.is_empty() {
             self.refresh();
@@ -3141,37 +3208,83 @@ impl App {
         true
     }
 
-    fn christmas_check(&self) {
-        self.christmas_on(local_date());
+    /// On December 25 the theme turns Christmas, and on December 31 or January 1 New Year, in a slow fade.
+    fn holiday_check(&self) {
+        let date = local_date();
+        self.ui.global::<Ink>().set_greeted_year(preferences::greeted_year(date));
+        let (christmas, new_year) = {
+            let preferences = &self.state.borrow().preferences;
+            (preferences.christmas_due(date), preferences.new_year_due(date))
+        };
+        self.holiday(Theme::Christmas, christmas, |preferences| preferences.christmas_day(date));
+        self.holiday(Theme::NewYear, new_year, |preferences| preferences.new_year_day(date));
     }
 
-    /// On December 25 the theme turns Christmas in a slow fade. The fade starts before the choice is saved, so the
-    /// save never holds it up; with the Christmas theme already on, nothing changes on screen.
-    fn christmas_on(&self, date: (i32, u32, u32)) {
-        let shown = self.state.borrow().preferences.christmas_due(date);
-        if shown {
-            show_theme(&self.ui, Theme::Christmas, CHRISTMAS_FADE);
+    /// The fade starts before the choice is saved, so the save never holds it up; with the theme already on, nothing
+    /// changes on screen.
+    fn holiday(&self, theme: Theme, due: bool, save: impl FnOnce(&mut Preferences) -> Result<bool, Failure>) {
+        if !due {
+            return;
         }
-        let switched = self.state.borrow_mut().preferences.christmas_day(date);
-        if let Err(failure) = &switched {
-            tracing::warn!(why = %failure.message(), "christmas theme not saved");
+        show_theme(&self.ui, theme, HOLIDAY_FADE);
+        let saved = save(&mut self.state.borrow_mut().preferences);
+        if let Err(failure) = &saved {
+            tracing::warn!(why = %failure.message(), "holiday theme not saved");
         }
         // Another window may have turned it on, and the player off again, first: then the saved theme comes back.
-        if switched.as_ref().is_ok_and(|&on| on) || shown {
-            self.take_preferences();
+        self.take_preferences();
+    }
+
+    /// Counts down on December 31 by the player's clock and starts the show for midnight. A player who is in the title or
+    /// away then sees it on coming back to the launcher during January 1.
+    fn new_year_check(&self) {
+        let date = local_date();
+        let left = new_year::seconds_left();
+        let ink = self.ui.global::<Ink>();
+        let on = ink.get_theme() == Theme::NewYear;
+        self.ui.global::<NewYear>().set_countdown(left.filter(|_| on).map_or(0, |left| left.ceil() as i32));
+        let from = match left {
+            Some(left) => (left <= new_year::COUNTDOWN).then_some(-left),
+            None => ((date.1, date.2) == (1, 1)).then_some(new_year::LATE),
+        };
+        let free = ink.get_focused() && ink.get_motion() && self.app().get_free() && !self.app().get_title_running()
+            && self.ui.get_intro_over() && !self.ui.get_modal_open();
+        let from = from.filter(|_| on && self.state.borrow().preferences.show_due(date));
+        if let Some(from) = from && free && !self.show.running() {
+            self.show.begin(&self.ui, from);
+            let saved = self.state.borrow_mut().preferences.show_seen(date);
+            if let Err(failure) = saved {
+                tracing::warn!(why = %failure.message(), "new year show not saved");
+            }
         }
+        // On the second while it counts, soon while the show waits for the player, and otherwise often enough to notice the
+        // day or a clock set anew.
+        let next = left.filter(|_| on).map_or(if from.is_some() { 1.0 } else { 60.0 }, |left| left.fract() + 0.002);
+        self.new_year_timer.start(slint::TimerMode::SingleShot, std::time::Duration::from_secs_f32(next.max(0.02)), || post(App::new_year_check));
     }
 
     /// OpenGL has no graphics card to draw with, as after a switch to Nouveau without NVK for the desktop.
     fn drawn_by_processor(&self) {
         self.ui.global::<Ink>().set_by_processor(true);
-        if let Some((text, name)) = nouveau::drawn_by_processor() {
-            self.app().set_message(s(said(text, &[("name", name)])));
-        }
+        std::thread::spawn(|| {
+            if let Some((text, name)) = nouveau::drawn_by_processor() {
+                post(move |app| app.app().set_message(s(said(text, &[("name", &name)]))));
+            }
+        });
     }
 
     fn set_snow(&self, on: bool) {
         let saved = self.state.borrow_mut().preferences.set_snow(on);
+        self.preference_saved(saved);
+    }
+
+    fn set_fireworks(&self, on: bool) {
+        let saved = self.state.borrow_mut().preferences.set_fireworks(on);
+        self.preference_saved(saved);
+    }
+
+    fn set_new_year_sound(&self, on: bool) {
+        let saved = self.state.borrow_mut().preferences.set_new_year_sound(on);
         self.preference_saved(saved);
     }
 
@@ -3214,6 +3327,7 @@ impl App {
             (p.theme(), p.notify_updates(), p.update_channel(), p.update_source().clone())
         };
         show_theme(&self.ui, theme, THEME_FADE);
+        self.new_year_check();
         let spoken = self.ui.global::<Locale>().get_language();
         show_language(&self.ui, self.state.borrow().preferences.language());
         // The welcome's lists, the pages and the notices about reports hold words filled in Rust: a new language fills
@@ -3224,12 +3338,15 @@ impl App {
             self.show_reports();
         }
         self.ui.global::<Ink>().set_snow(self.state.borrow().preferences.snow());
+        self.ui.global::<Ink>().set_fireworks(self.state.borrow().preferences.fireworks());
+        self.ui.global::<NewYear>().set_sound(self.state.borrow().preferences.new_year_sound());
         self.ui.global::<Ink>().set_christmas_splash(self.state.borrow().preferences.christmas_splash());
         self.app().set_while_playing(self.state.borrow().preferences.while_playing() as i32);
         show_update_source(&self.ui, &source);
         let mut state = self.state.borrow_mut();
-        // A new source clears the last check without starting one: its address is typed a key at a time.
         let moved = state.notices.source != source;
+        let network_changed = (state.notices.source.host == install::Host::Radicle) != (source.host == install::Host::Radicle);
+        let signed = source.host.signed();
         let switched = state.notices.channel != channel;
         let changed = switched || state.notices.enabled != enabled;
         state.notices.enabled = enabled;
@@ -3253,83 +3370,19 @@ impl App {
             self.app().set_update_message(s(""));
             self.app().set_update_error(s(""));
         }
-        if changed {
+        self.sync_seeder();
+        if network_changed {
+            let blocked = self.read_access() == pengvin_link::Access::Blocked;
+            if blocked {
+                self.close_experiments();
+            }
+            self.connect_research();
+            self.read_diagnostics(!blocked);
+        }
+        if changed || moved && signed && enabled {
             self.check_updates(if switched { CheckMode::Manual } else { CheckMode::Notify });
         }
         self.fill_notices();
-        self.sync_seeder();
-    }
-
-    fn stop_seeder(&self, wait: bool) {
-        let Some(mut child) = self.seeder.borrow_mut().take() else { return };
-        let pid = child.id() as i32;
-        if pid > 0 {
-            unsafe { libc::kill(pid, libc::SIGTERM) };
-        }
-        let mut reap = move || {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(2);
-            loop {
-                match child.try_wait() {
-                    Ok(Some(_)) | Err(_) => return,
-                    Ok(None) if std::time::Instant::now() >= deadline => {
-                        let _ = child.kill();
-                        let _ = child.wait();
-                        return;
-                    }
-                    Ok(None) => std::thread::sleep(std::time::Duration::from_millis(50)),
-                }
-            }
-        };
-        if wait {
-            reap();
-        } else {
-            std::thread::spawn(reap);
-        }
-    }
-
-    fn sync_seeder(&self) {
-        let want = {
-            let state = self.state.borrow();
-            state.preferences.seed_releases()
-                && !state.closing
-                && state.activity != Activity::Updating
-                && state.preferences.update_source().host == install::Host::BitTorrent
-                && install::installed().is_some()
-                && pengvin_dist::paths::latest_record_path().is_file()
-        };
-        if !want {
-            self.stop_seeder(false);
-            return;
-        }
-        let mut slot = self.seeder.borrow_mut();
-        if let Some(child) = slot.as_mut()
-            && matches!(child.try_wait(), Ok(None))
-        {
-            return;
-        }
-        *slot = None;
-        let Ok(exe) = std::env::current_exe() else { return };
-        let launcher_pid = std::process::id();
-        let mut cmd = std::process::Command::new(exe);
-        cmd.args(["dist", "seed", "--watch-pid", &launcher_pid.to_string()])
-            .stdin(std::process::Stdio::null())
-            .stdout(std::process::Stdio::null())
-            .stderr(std::process::Stdio::null());
-        use std::os::unix::process::CommandExt;
-        // SAFETY: async-signal-safe calls only between fork and exec.
-        unsafe {
-            cmd.pre_exec(move || {
-                libc::prctl(libc::PR_SET_PDEATHSIG, libc::SIGTERM);
-                if libc::getppid() as u32 != launcher_pid {
-                    libc::raise(libc::SIGTERM);
-                }
-                Ok(())
-            });
-        }
-        match cmd.spawn() {
-            Ok(child) => *slot = Some(child),
-            Err(error) => tracing::warn!(%error, "could not start BitTorrent release seeder"),
-        }
     }
 
     fn wire(self: &Rc<Self>) {
@@ -3403,12 +3456,14 @@ impl App {
                 Page::Privacy | Page::Reports => me.read_diagnostics(false),
                 Page::Setup => me.show_output(),
                 Page::Updates => {
+                    me.poll_seed();
                     me.show_output();
                     me.measure_space();
                     me.check_stale_updates();
                 }
                 Page::Benchmark => {
                     me.fill_benchmarks();
+                    me.fill_mods(None);
                     me.show_output();
                 }
                 _ => {}
@@ -3500,7 +3555,6 @@ impl App {
         let me = self.clone();
         app.on_record_frames(move |images| me.start(Activity::Benchmarking(BenchmarkMode::Record { images })));
         self.connect_replay();
-        self.wire_priority();
         self.wire_experiments();
         let me = self.clone();
         app.on_export_benchmark(move |id| me.export_benchmark(&id));
@@ -3575,7 +3629,7 @@ impl App {
         app.on_choose_model(move || {
             let title = worded(&me.ui, en("Choose nvngx_dlssnr.dll {versions}, or its ZIP"), &[("versions", &said(setup::dlssnr::VERSIONS, &[]))]);
             if let Some(file) = pengvin_gui::pick_file(&title) {
-                me.start_job(Activity::SettingUp(Step::Dlssnr), None, Vec::new(), Some(file));
+                me.start_job(Activity::SettingUp(Step::Dlssnr), None, Vec::new(), Some(file), None);
             }
         });
         let me = self.clone();
@@ -3589,7 +3643,7 @@ impl App {
         let me = self.clone();
         app.on_restore_build(move |index| {
             if let Some(build) = me.app().get_previous_builds().row_data(index as usize) {
-                me.start_job(Activity::Updating, Some(build.id.to_string()), Vec::new(), None);
+                me.start_job(Activity::Updating, Some(build.id.to_string()), Vec::new(), None, None);
             }
         });
         let me = self.clone();
@@ -3622,11 +3676,7 @@ impl App {
             let saved = me.state.borrow_mut().preferences.set_auto_update(enabled);
             me.preference_saved(saved);
         });
-        let me = self.clone();
-        app.on_set_seed_releases(move |enabled| {
-            let saved = me.state.borrow_mut().preferences.set_seed_releases(enabled);
-            me.preference_saved(saved);
-        });
+        self.wire_seed();
         let me = self.clone();
         app.on_set_unstable_updates(move |unstable| {
             let channel = if unstable { Channel::Unstable } else { Channel::Stable };
@@ -3645,12 +3695,15 @@ impl App {
         let me = self.clone();
         app.on_set_christmas_splash(move |on| me.set_christmas_splash(on));
         let me = self.clone();
+        app.on_set_fireworks(move |on| me.set_fireworks(on));
+        let me = self.clone();
         app.on_set_while_playing(move |index| me.set_while_playing(index));
         let me = self.clone();
         app.on_set_update_source(move |host, address, fetch, command| {
-            use install::{Fetch, Host};
+            use install::Fetch;
+            let Some(&host) = UPDATE_HOSTS.get(host as usize) else { return };
             let source = install::UpdateSource {
-                host: [Host::BitTorrent, Host::GitHub, Host::GitLab, Host::Custom].get(host as usize).copied().unwrap_or_default(),
+                host,
                 address: address.to_string(),
                 fetch: [Fetch::Git, Fetch::Gh, Fetch::Custom].get(fetch as usize).copied().unwrap_or_default(),
                 command: command.to_string(),
@@ -3948,6 +4001,9 @@ impl App {
         self.ui.window().on_winit_window_event(move |_, event| {
             pengvin_gui::controller::window_event(&me.ui, event);
             me.window_event(event);
+            if me.hotkey_event(event) {
+                return EventResult::PreventDefault;
+            }
             if me.app().get_page() == Page::Experiments && me.experiment_back(event) {
                 return EventResult::PreventDefault;
             }
@@ -4037,9 +4093,21 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         if page == Page::Captures { app.fill_captures(true); }
         if page == Page::Mods { app.fill_mods_now(); }
         if page == Page::Benchmark {
+            app.fill_mods_now();
             app.show_history(benchmark::history(&benchmark::folder()));
         }
         capture(name)?;
+    }
+    // A mod's benchmark picked, when a mod that is on has one.
+    let mods = app.ui.global::<pengvin_gui::Mods>();
+    if mods.get_benchmarks().row_count() > 0 {
+        app.app().set_page(Page::Benchmark);
+        mods.set_benchmark_pick(1);
+        if let Some((id, data)) = app.picked_benchmark() {
+            app.show_history(benchmark::mod_history(&id, &data));
+        }
+        capture("benchmark-mod")?;
+        mods.set_benchmark_pick(0);
     }
     if app.app().get_group() == settings::layout::GRAPHICS {
         app.app().set_page(Page::Settings);
@@ -4075,23 +4143,9 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         println!("{}", path.display());
     }
     app.show_photo(-1, true);
-    use crate::priority::{State as Priority, Status};
     app.ui.global::<pengvin_gui::Privacy>().set_notice_hidden(true);
-    app.app().set_page(Page::Home);
-    app.show_priority(Status { state: Priority::Off, other: None, pauses: false });
-    app.app().set_priority_invite(true);
-    let path = folder.join("home-priority.png");
-    surface.save(&path)?;
-    println!("{}", path.display());
     app.edit_setting("title.affinity");
-    for (name, state) in [("settings-hardware", Priority::Missing), ("settings-priority-off", Priority::Off), ("settings-priority-on", Priority::On)] {
-        app.show_priority(Status { state, other: None, pauses: false });
-        app.app().set_priority_invite(false);
-        let path = folder.join(format!("{name}.png"));
-        surface.save(&path)?;
-        println!("{}", path.display());
-    }
-    app.show_priority(Status::default());
+    capture("settings-hardware")?;
     // The Controls section is not out yet; its picture goes with the work in progress.
     app.app().set_page(Page::Settings);
     app.app().set_controls_ready(true);
@@ -4165,15 +4219,14 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     // Another update source, on GitHub with a custom fetch.
     let restart = app.app().get_restart_offered();
     app.app().set_restart_offered(false);
-    app.app().set_update_host(1);
+    app.app().set_update_host(2);
     app.app().set_update_fetch(2);
     app.app().set_page(Page::Updates);
     let path = folder.join("updates-source.png");
     surface.save(&path)?;
     println!("{}", path.display());
     app.app().set_restart_offered(restart);
-    app.app().set_update_host(0);
-    app.app().set_update_fetch(0);
+    show_update_source(&app.ui, app.state.borrow().preferences.update_source());
     app.app().set_page(Page::Settings);
     app.app().set_settings_section(0);
     app.app().set_page(Page::Home);
@@ -4286,7 +4339,7 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
     }
     app.app().set_driver_switch_slower(s(""));
     app.app().set_driver_switch_mode_warning(s(said(
-        en("{display} is set to {size} at {hz} Hz. The preview’s driver may lose signal at this refresh rate; lower it in your display settings before switching."),
+        en("{display} is set to {size} at {hz} Hz. PengVIn’s driver may lose signal at this refresh rate; lower it in your display settings before switching."),
         &[("display", "DP-1"), ("size", "3840x2160"), ("hz", "120")],
     )));
     let path = folder.join("nvidia-switch-mode-warning.png");
@@ -4322,6 +4375,36 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         println!("{}", path.display());
         app.app().set_deleting_profile(s(""));
     }
+    if !app.privacy().get_blocked() {
+        experiment_screenshots(app, surface, folder)?;
+    }
+    if let Some(export) = benchmark::exports(&benchmark::folder()).first() {
+        app.app().set_page(Page::Benchmark);
+        app.app().set_frame_options(true);
+        surface.save(&folder.join("benchmark-frames.png"))?;
+        app.app().set_frame_options(false);
+        app.show_details(&export.run_id, true);
+        let replay = app.ui.global::<pengvin_gui::Replay>();
+        if replay.get_shown() {
+            surface.save(&folder.join("frame-replay.png"))?;
+            replay.set_shown(false);
+        }
+        let path = folder.join("details.png");
+        surface.save(&path)?;
+        println!("{}", path.display());
+    }
+    // Home's Quick settings card, open.
+    app.app().set_page(Page::Home);
+    pengvin_gui::navigation::activate(&app.ui, "Quick settings")?;
+    let path = folder.join("quick-settings.png");
+    surface.save(&path)?;
+    println!("{}", path.display());
+    pengvin_gui::navigation::dismiss_popup(&app.ui);
+    app.ui.global::<Ink>().set_active_popup(0);
+    reports::screenshots(app, surface, folder)
+}
+
+fn experiment_screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> std::io::Result<()> {
     app.app().set_page(Page::Experiments);
     app.lab().set_gpu(s("AMD Radeon RX 9070 XT"));
     app.lab().set_ready(true);
@@ -4378,42 +4461,22 @@ fn screenshots(app: &App, surface: &pengvin_gui::Offscreen, folder: &Path) -> st
         },
         tasks: None,
     });
-    surface.save(&folder.join("experiments-running.png"))?;
-    if let Some(export) = benchmark::exports(&benchmark::folder()).first() {
-        app.app().set_page(Page::Benchmark);
-        app.app().set_frame_options(true);
-        surface.save(&folder.join("benchmark-frames.png"))?;
-        app.app().set_frame_options(false);
-        app.show_details(&export.run_id, true);
-        let replay = app.ui.global::<pengvin_gui::Replay>();
-        if replay.get_shown() {
-            surface.save(&folder.join("frame-replay.png"))?;
-            replay.set_shown(false);
-        }
-        let path = folder.join("details.png");
-        surface.save(&path)?;
-        println!("{}", path.display());
-    }
-    // Home's Quick settings card, open.
-    app.app().set_page(Page::Home);
-    pengvin_gui::navigation::activate(&app.ui, "Quick settings")?;
-    let path = folder.join("quick-settings.png");
-    surface.save(&path)?;
-    println!("{}", path.display());
-    pengvin_gui::navigation::dismiss_popup(&app.ui);
-    app.ui.global::<Ink>().set_active_popup(0);
-    reports::screenshots(app, surface, folder)
+    surface.save(&folder.join("experiments-running.png"))
 }
 
+const UPDATE_HOSTS: [install::Host; 5] = [
+    install::Host::BitTorrent,
+    install::Host::Radicle,
+    install::Host::GitHub,
+    install::Host::GitLab,
+    install::Host::Custom,
+];
+
 fn show_update_source(ui: &AppWindow, source: &install::UpdateSource) {
-    use install::{Fetch, Host};
+    use install::Fetch;
     let app = ui.global::<Ui>();
-    app.set_update_host(match source.host {
-        Host::BitTorrent => 0,
-        Host::GitHub => 1,
-        Host::GitLab => 2,
-        Host::Custom => 3,
-    });
+    ui.global::<pengvin_gui::Privacy>().set_radicle(source.host == install::Host::Radicle);
+    app.set_update_host(UPDATE_HOSTS.iter().position(|&host| host == source.host).unwrap() as i32);
     app.set_update_address(s(&source.address));
     app.set_update_fetch(match source.fetch {
         Fetch::Git => 0,
@@ -4551,15 +4614,17 @@ fn renderer(api: &slint::GraphicsAPI<'_>) -> String {
     if renderer.is_null() { String::new() } else { unsafe { std::ffi::CStr::from_ptr(renderer) }.to_string_lossy().into_owned() }
 }
 
-/// How long a theme picked by hand takes to fade in, and the Christmas theme turning itself on.
+/// How long a theme picked by hand takes to fade in, and a holiday theme turning itself on.
 const THEME_FADE: std::time::Duration = std::time::Duration::from_millis(450);
-const CHRISTMAS_FADE: std::time::Duration = std::time::Duration::from_secs(5);
+const HOLIDAY_FADE: std::time::Duration = std::time::Duration::from_secs(5);
 
 /// The launcher's state around its window, wired to it and with the parts that never change filled in.
 fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, profile: Option<String>, group: Option<String>) -> Rc<App> {
     show_language(&ui, preferences.language());
     ui.global::<Ink>().set_theme(preferences.theme());
     ui.global::<Ink>().set_snow(preferences.snow());
+    ui.global::<Ink>().set_fireworks(preferences.fireworks());
+    ui.global::<NewYear>().set_sound(preferences.new_year_sound());
     ui.global::<Ink>().set_christmas_splash(preferences.christmas_splash());
     ui.global::<pengvin_gui::App>().set_while_playing(preferences.while_playing() as i32);
     show_update_source(&ui, preferences.update_source());
@@ -4580,6 +4645,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
         desk: RefCell::default(),
         seeder: RefCell::default(),
         mods: RefCell::new(mods::Shelf::new(pengvin_core::paths::mods())),
+        keys_down: RefCell::default(),
         capture: RefCell::default(),
         replay: RefCell::default(),
         ui,
@@ -4605,6 +4671,7 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
             history_pending: false,
             benchmark_report: None,
             benchmark_measured: false,
+            mod_benchmarked: None,
             output: Output::default(),
             progress: 0.0,
             shaders: shaders::Preparation::default(),
@@ -4650,7 +4717,9 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
         update_timer: slint::Timer::default(),
         experiment_timer: slint::Timer::default(),
         popup_timer: slint::Timer::default(),
-        christmas_timer: slint::Timer::default(),
+        holiday_timer: slint::Timer::default(),
+        new_year_timer: slint::Timer::default(),
+        show: Default::default(),
         later_rows: RefCell::default(),
         rows_timer: slint::Timer::default(),
         experiment_shaders: Default::default(),
@@ -4665,14 +4734,33 @@ fn assemble(ui: AppWindow, preferences: Preferences, config: Option<PathBuf>, pr
     shown.set_fluxer_url(s(FLUXER_URL));
     shown.set_settings(ModelRc::from(app.settings.clone()));
     shown.set_log_levels(strings(logs::LEVELS.map(|(label, _)| label)));
-    // December 25 puts on the Christmas theme once, also when it comes while the launcher is open.
-    app.christmas_check();
+    // A holiday puts on its theme once, also when it comes while the launcher is open.
+    app.holiday_check();
     let me = Rc::downgrade(&app);
-    app.christmas_timer.start(slint::TimerMode::Repeated, std::time::Duration::from_secs(60), move || {
+    app.holiday_timer.start(slint::TimerMode::Repeated, std::time::Duration::from_secs(60), move || {
         if let Some(app) = me.upgrade() {
-            app.christmas_check();
+            app.holiday_check();
         }
     });
+    let me = Rc::downgrade(&app);
+    app.ui.global::<NewYear>().on_watch(move || {
+        if let Some(app) = me.upgrade() {
+            app.show.begin(&app.ui, -new_year::COUNTDOWN);
+        }
+    });
+    let me = Rc::downgrade(&app);
+    app.ui.global::<NewYear>().on_set_sound(move |on| {
+        if let Some(app) = me.upgrade() {
+            app.set_new_year_sound(on);
+        }
+    });
+    let me = Rc::downgrade(&app);
+    app.ui.global::<NewYear>().on_skip(move || {
+        if let Some(app) = me.upgrade() {
+            app.show.skip();
+        }
+    });
+    app.new_year_check();
     app
 }
 
@@ -4807,6 +4895,7 @@ fn opened(args: Args) -> Result<(), String> {
     let window = app.ui.as_weak();
     let mut waiting = true;
     let report = args.report_opened;
+    let show = Rc::downgrade(&app);
     let notified = app.ui.window().set_rendering_notifier(move |state, api| {
         if matches!(state, slint::RenderingState::RenderingSetup) {
             left_out.take();
@@ -4815,6 +4904,10 @@ fn opened(args: Args) -> Result<(), String> {
             if ["llvmpipe", "softpipe"].iter().any(|name| renderer.contains(name)) {
                 post(App::drawn_by_processor);
             }
+        }
+        if let Some(app) = show.upgrade() && app.show.paint(&state, api, &app.ui) {
+            // Not while the window is being drawn.
+            slint::Timer::single_shot(std::time::Duration::ZERO, move || app.show.end(&app.ui));
         }
         if matches!(state, slint::RenderingState::RenderingTeardown) {
             keep_egl(api);

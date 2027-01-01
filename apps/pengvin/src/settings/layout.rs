@@ -104,6 +104,7 @@ rows! {
             "display.upscaler_quality" Both Live 1,
             "display.dlss_preset" Both Live 1,
             "display.ray_reconstruction" Both NextLaunch 1,
+            "display.apex_ray_reconstruction" Both Live 1,
             "display.fsr4_model" Both Live 1,
             "display.fsr_sharpness" Both Live 1,
             "display.ray_regeneration" Both Live 1,
@@ -183,7 +184,6 @@ rows! {
         "Hardware": [
             "title.console" Launcher NextLaunch,
             "title.affinity" Launcher NextLaunch,
-            "title.docked_power" Launcher NextLaunch,
             "driver.vulkan" Launcher NextLaunch,
             "driver.gpu" Hidden NextLaunch,
             "driver.env" Hidden NextLaunch,
@@ -194,6 +194,7 @@ rows! {
         ],
         "Engine": [
             "title.fast_simulation" Both NextLaunch,
+            "title.population" Both Live,
             "display.fast_shaders" Both NextLaunch,
         ],
         "Shaders": [
@@ -236,6 +237,7 @@ rows! {
             "display.detailed_clouds" Both NextLaunch,
             "display.fog_smoothing" Both Live,
             "display.softer_highlights" Both NextLaunch,
+            "display.smooth_power_cables" Both NextLaunch,
             "display.colour_filter" Both Live,
             "display.clean_detail_changes" Both NextLaunch,
             "display.smoother_hair" Both NextLaunch,

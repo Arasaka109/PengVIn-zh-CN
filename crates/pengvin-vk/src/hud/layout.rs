@@ -13,11 +13,12 @@ use crate::d3d12x::{
 };
 use crate::vk::framegen::FrameGen;
 
-/// Memory reported by the host's allocator.
-const PARTS: [(&str, Colour); 3] = [
+/// Memory reported by the host's allocator, and what is left of the card's memory in use.
+const PARTS: [(&str, Colour); 4] = [
     ("Images", ACCENT),
     ("Title", OK),
     ("Host", MUTED),
+    ("Other", DISABLED),
 ];
 /// The process's resident set: `/proc/self/status` VmRSS, its anon, file-backed and shared pages.
 const RAM_LABEL: &str = "Process RSS";
@@ -33,7 +34,7 @@ pub(crate) struct Stats {
     pub card_mhz: Option<u32>,
     pub vram_used: u64,
     pub vram_total: u64,
-    /// Allocator origins in the order of [`PARTS`].
+    /// Allocator origins in the order of [`PARTS`], without its "Other".
     pub vram_parts: [u64; 3],
     pub evicted: u64,
     /// VmRSS: the resident anon, file-backed and shared pages of this process.
@@ -288,17 +289,19 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
     let head = y + px(34.0);
     let fps_w = c.text(ix - px(1.0), head, Font::Display, &format!("{:.0}", times.fps), TEXT, Align::Left, 0);
     // With frame generation, the frames shown a second sit over "FPS": the title's rate (shown).
+    let mut x = ix + fps_w + px(8.0);
     if let Some(shown) = times.shown_fps {
-        let mut x = ix + fps_w + px(8.0);
         x += c.text(x, head - px(18.0), Font::Label, "(", DISABLED, Align::Left, 0);
         x += c.text(x, head - px(18.0), Font::Label, &format!("{shown:.0}"), ACCENT, Align::Left, 0);
         x += c.text(x, head - px(18.0), Font::Label, ")", DISABLED, Align::Left, 0);
-        // The frames made a second, real and generated: over the shown count, the screen dropped the rest.
-        if let Some(made) = times.made_fps {
-            x += c.text(x, head - px(18.0), Font::Label, " [", DISABLED, Align::Left, 0);
-            x += c.text(x, head - px(18.0), Font::Label, &format!("{made:.0}"), TEXT, Align::Left, 0);
-            c.text(x, head - px(18.0), Font::Label, "]", DISABLED, Align::Left, 0);
-        }
+    }
+    // The frames made a second, real and generated: over the shown count, the screen dropped the rest. Alone where the
+    // surface doesn't report what was shown, as on X11.
+    if let Some(made) = times.made_fps {
+        let open = if times.shown_fps.is_some() { " [" } else { "[" };
+        x += c.text(x, head - px(18.0), Font::Label, open, DISABLED, Align::Left, 0);
+        x += c.text(x, head - px(18.0), Font::Label, &format!("{made:.0}"), TEXT, Align::Left, 0);
+        c.text(x, head - px(18.0), Font::Label, "]", DISABLED, Align::Left, 0);
     }
     c.text(ix + fps_w + px(8.0), head, Font::Caps, "FPS", DISABLED, Align::Left, tracking);
     let ms_w = c.text(right, head - px(18.0), Font::Label, " ms", DISABLED, Align::Right, 0);
@@ -455,10 +458,12 @@ pub(crate) fn lay_out(level: Level, atlas: &'static Atlas, times: &Times, stats:
                 bar(&mut c, y, "VRAM resident", 122.0, &[(stats.vram_used as f64 / total, ACCENT)]);
                 let value = format!("{:.2} / {:.1}", gib(stats.vram_used), gib(stats.vram_total));
                 amount(&mut c, &mut y, "VRAM resident", &value, " GiB", TEXT);
-                c.text(ix, y + px(13.0), Font::Label, "Tracked allocations", DISABLED, Align::Left, 0);
+                c.text(ix, y + px(13.0), Font::Label, "Breakdown", DISABLED, Align::Left, 0);
                 y += px(18.0);
                 let (cell, chip, key_row) = ((iw - px(24.0)) / 2, px(8.0), px(19.0));
-                for (i, ((name, colour), bytes)) in PARTS.into_iter().zip(stats.vram_parts).enumerate() {
+                let [images, title, host] = stats.vram_parts;
+                let other = stats.vram_used.saturating_sub(images + title + host);
+                for (i, ((name, colour), bytes)) in PARTS.into_iter().zip([images, title, host, other]).enumerate() {
                     let (cx, base) = (ix + (i as i32 % 2) * (cell + px(24.0)), y + (i as i32 / 2) * key_row + px(13.0));
                     c.rect(cx, base - chip, chip, chip, colour);
                     c.text(cx + chip + px(8.0), base, Font::Label, name, MUTED, Align::Left, 0);

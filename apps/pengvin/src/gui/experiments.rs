@@ -1,4 +1,5 @@
 mod navigation;
+mod research;
 
 use base64::{Engine, engine::general_purpose::STANDARD};
 use std::{
@@ -25,11 +26,12 @@ use serde_json::Value;
 
 use super::{
     App, post, said,
-    view::{model, s},
+    view::{disk_size, model, s},
 };
 
 #[derive(Default)]
 pub(super) struct Studio {
+    public: Vec<Value>,
     subscription: Option<Subscription>,
     queue: std::collections::HashMap<i64, Value>,
     runs: std::collections::HashMap<i64, Vec<AdminRun>>,
@@ -278,7 +280,7 @@ fn index(
                         }
                 } else {
                     match filter {
-                        1 => e.open,
+                        1 => e.open || e.state == "Public experiment",
                         2 => e.running > 0,
                         3 => e.state == "Waiting",
                         4 => e.state == "Completed",
@@ -440,6 +442,9 @@ fn offer(
                 .join(", "),
         ));
     }
+    if settings.elevated_risk {
+        facts.push(fact(en("Run type"), en("Crash investigation")));
+    }
     facts.push(fact(en("Profile"), profile));
     if bytes > 0 {
         facts.push(fact(en("Download"), disk_size(bytes as u64)));
@@ -539,17 +544,6 @@ fn memory(bytes: &Value) -> String {
         |n| format!("{:.2} GiB", n as f64 / 1073741824.0),
     )
 }
-fn disk_size(bytes: u64) -> String {
-    if bytes < 1024 {
-        format!("{bytes} B")
-    } else if bytes < 1 << 20 {
-        format!("{:.1} KiB", bytes as f64 / 1024.)
-    } else if bytes < 1 << 30 {
-        format!("{:.1} MiB", bytes as f64 / 1048576.)
-    } else {
-        format!("{:.1} GiB", bytes as f64 / 1073741824.)
-    }
-}
 fn capitalized(v: &Value) -> String {
     title_case(label(v))
 }
@@ -609,6 +603,8 @@ fn setups(configs: &[Value], builds: &[Value], launches: bool, labels: &Value) -
                 (_, Value::Array(_)) => dimensions(&config[key]).unwrap_or_default(),
                 (_, Value::Bool(true)) => en("On").into(),
                 (_, Value::Bool(false)) => en("Off").into(),
+                ("upscaler", v) if text(v) == "apex_nr" => "Apex NR".to_owned(),
+                ("upscaler", v) if text(v) == "apex_rr" => "Apex RR".to_owned(),
                 ("upscaler", v) if matches!(text(v), "fsr" | "xess" | "dlss" | "taa") => {
                     text(v).to_ascii_uppercase()
                 }
@@ -1034,6 +1030,26 @@ fn result(row: &Value) -> RunResult {
     if shader_study {
         conditions.push(fact("CPU", text(&hardware["cpu"])));
         conditions.push(fact(en("Cache"), capitalized(&row["settings"]["cache"])));
+    }
+    if let Some(verdict) = row["finding"]["verdict"].as_str() {
+        let metric = match text(&row["finding"]["metric"]) {
+            "fps" => en("Average FPS"),
+            "low1" => en("1% low"),
+            "p99" => en("99th percentile frame time"),
+            "vram" => en("Peak VRAM"),
+            "ram" => en("Peak RAM"),
+            "startup" => en("Startup time"),
+            _ => en("Shader preparation"),
+        };
+        let outcome = match verdict {
+            "improvement" => en("Improved"),
+            "regression" => en("Regressed"),
+            "equivalent" => en("Within the study margin"),
+            "order_sensitive" => en("Varied with run order"),
+            _ => en("Inconclusive"),
+        };
+        conditions.push(fact(en("Study result"), outcome));
+        conditions.push(fact(en("Metric"), metric));
     }
     conditions.push(fact(en("Driver"), text(&hardware["driver"])));
     let mut facts = Vec::new();
@@ -1620,9 +1636,44 @@ impl App {
         self.ui.global::<Lab>()
     }
     pub(super) fn wire_experiments(self: &Rc<Self>) {
+        self.wire_studio();
         self.wire_experiment_navigation();
         let ui = self.lab();
         let me = self.clone();
+        let heat = [0, 70, 80, 85, 90];
+        let disk = [0, 10, 25, 50];
+        let limits = pengvin_experiments::Limits::read().unwrap_or_default();
+        let limit_index =
+            |values: &[u32], n: u32| values.iter().position(|v| *v == n).unwrap_or_default() as i32;
+        ui.set_heat_limit(limit_index(&heat, limits.temperature));
+        ui.set_disk_limit(limit_index(&disk, limits.reserve_gib));
+        ui.set_allow_crashes(limits.crash_studies);
+        ui.set_shared_builds(limits.shared_builds);
+        let weak = Rc::downgrade(self);
+        ui.on_save_limits(move |h, d, risk, builds| {
+            let Some(me) = weak.upgrade() else { return false };
+            let ui = me.lab();
+            let (Some(&temperature), Some(&reserve_gib)) =
+                (heat.get(h as usize), disk.get(d as usize))
+            else {
+                return false;
+            };
+            let limits = pengvin_experiments::Limits {
+                temperature,
+                reserve_gib,
+                crash_studies: risk,
+                shared_builds: builds,
+            };
+            if let Err(error) = limits.save() {
+                ui.set_error(s(error.to_string()));
+                return false;
+            }
+            ui.set_heat_limit(h);
+            ui.set_disk_limit(d);
+            ui.set_allow_crashes(risk);
+            ui.set_shared_builds(builds);
+            true
+        });
         ui.set_profile_confirmed(pengvin_experiments::profile_confirmed());
         ui.on_confirm_profile(move || {
             if let Err(error) = pengvin_experiments::confirm_profile() {
@@ -1657,6 +1708,7 @@ impl App {
         let me = self.clone();
         ui.on_browse(move || {
             if me.save_access(Access::Experiments) == Access::Experiments {
+                me.connect_research();
                 me.browse_experiments();
             }
         });
@@ -1667,6 +1719,10 @@ impl App {
             .global::<Dashboard>()
             .on_command(move |kind, id, before| {
                 let action = if kind.is_empty() {
+                    let lab = me.lab();
+                    if !lab.get_working() && !lab.get_checking() && !lab.get_starting() {
+                        me.experiment_command("refresh", "");
+                    }
                     Action::Refresh
                 } else {
                     let Ok(id) = id.parse() else { return };
@@ -1820,6 +1876,13 @@ impl App {
                     tracing::warn!(?error, "could not start experiments");
                     ui.set_error(s(error.to_string()));
                 }
+            }
+            Event::Public(public) => {
+                self.ui
+                    .global::<Dashboard>()
+                    .set_public_offline(public.is_none());
+                self.studio_data.borrow_mut().public = public.unwrap_or_default();
+                self.request_studio(Action::Refresh);
             }
             Event::Available {
                 unavailable_reason,
@@ -2125,6 +2188,8 @@ impl App {
         let ui = self.ui.global::<Dashboard>();
         self.studio_data.replace(Default::default());
         ui.set_available(false);
+        ui.set_public_offline(false);
+        self.clear_research();
         ui.set_busy(false);
         ui.set_queue(Default::default());
         ui.set_machines(Default::default());
@@ -2143,7 +2208,8 @@ impl App {
         let mut data = self.studio_data.borrow_mut();
         if data.subscription.is_none() {
             let research = pengvin_mesh::Home::project().online();
-            match Subscription::open(move |change| post(move |app| {
+            let services = crate::benchmark::cli::services(None, Vec::new());
+            match Subscription::open(services, move |change| post(move |app| {
                 if !app.privacy().get_blocked() && research == pengvin_mesh::Home::project().online() {
                     app.studio_change(change);
                 }
@@ -2174,7 +2240,29 @@ impl App {
         let data = match change {
             Change::AccessLost => return self.clear_studio(),
             Change::Dashboard(data) => data,
+            Change::Published(id) => {
+                ui.set_publishing(false);
+                ui.set_pane(0);
+                ui.set_error(Default::default());
+                self.success(super::worded(
+                    &self.ui,
+                    en("Experiment {id} published"),
+                    &[("id", &id.to_string())],
+                ));
+                if !self.lab().get_working() {
+                    self.experiment_command("refresh", "");
+                }
+                return;
+            }
+            Change::Report(id, data) => {
+                ui.set_error(Default::default());
+                if ui.get_pane() == 1 {
+                    ui.set_report(research::detail(id, &data));
+                }
+                return;
+            }
             Change::Error(message) => {
+                ui.set_publishing(false);
                 self.cancel_studio_read();
                 ui.set_error(s(message));
                 return;
@@ -2183,11 +2271,15 @@ impl App {
         };
         ui.set_now(UNIX_EPOCH.elapsed().unwrap_or_default().as_secs() as i32);
         ui.set_available(true);
-        ui.set_error(s(""));
+        self.show_research(&data);
+        if ui.get_pane() != 2 {
+            ui.set_error(s(""));
+        }
         let mut cache = self.studio_data.borrow_mut();
         let reset = data["reset"] == true;
         if reset {
             *cache = Studio {
+                public: std::mem::take(&mut cache.public),
                 subscription: cache.subscription.take(),
                 ..Default::default()
             };
@@ -2198,6 +2290,22 @@ impl App {
             if cache.queue.get(&id) != Some(row) {
                 cache.queue.insert(id, row.clone());
                 dirty.insert(id);
+            }
+        }
+        if data["research"] == true {
+            let Studio { public, queue, .. } = &mut *cache;
+            let studies = queue
+                .values()
+                .map(|r| (r["title"].clone(), r["revision"].clone()))
+                .collect::<std::collections::HashSet<_>>();
+            for row in public {
+                let id = number(row, "id");
+                if !queue.contains_key(&id)
+                    && !studies.contains(&(row["title"].clone(), row["revision"].clone()))
+                {
+                    queue.insert(id, row.clone());
+                    dirty.insert(id);
+                }
             }
         }
         for row in items(&data["results"]).iter().rev() {
@@ -2280,7 +2388,7 @@ impl App {
             }
             let mut queue = cache.queue.iter().collect::<Vec<_>>();
             queue.sort_by_key(|(id, row)| {
-                if row["state"] == "open" {
+                if matches!(row["state"].as_str(), Some("open" | "public")) {
                     (
                         false,
                         std::cmp::Reverse(number(row, "priority")),
@@ -2296,7 +2404,10 @@ impl App {
                 .filter_map(|(id, _)| cache.entries.get(id).cloned())
                 .collect::<Vec<_>>();
             for i in 1..entries.len() {
-                if entries[i].open && entries[i - 1].priority == entries[i].priority {
+                if entries[i].open
+                    && entries[i - 1].open
+                    && entries[i - 1].priority == entries[i].priority
+                {
                     entries[i].above = entries[i - 1].key.clone();
                     entries[i - 1].below = entries[i].key.clone();
                 }
@@ -2526,8 +2637,7 @@ fn project(mut entry: AdminExperiment, metric: i32, sort: i32, reference: i32) -
         .filter(|r| r.counted && present(r, k, count))
         .collect::<Vec<_>>();
     entry.samples = sample.len() as i32;
-    entry.medians = model(
-        entry
+    let mut medians = entry
             .choices
             .iter()
             .enumerate()
@@ -2541,8 +2651,19 @@ fn project(mut entry: AdminExperiment, metric: i32, sort: i32, reference: i32) -
                 let label = if n != sample.len() { format!("{label} ({n})") } else { label };
                 fact(&label, display(middle(values)))
             })
-            .collect(),
-    );
+            .collect::<Vec<_>>();
+    if count==2 && sample.len()>1 {
+        let mut seen=std::collections::BTreeSet::new();
+        let pairs=sample.iter().filter_map(|row|{
+            let a=selected(row,k,reference);let b=selected(row,k,1-reference);
+            (a>0. && b>0. && !row.machine.is_empty() && seen.insert(row.machine.to_string())).then_some((f64::from(a),f64::from(b)))
+        }).collect::<Vec<_>>();
+        if pairs.len()>1 && let Some((delta,interval))=pengvin_experiments::paired_summary(&pairs){
+            medians.push(fact(en("Median change per PC"),format!("{delta:+.2}%")));
+            if let Some([low,high])=interval{medians.push(fact(en("95% confidence interval"),format!("{low:+.2}% … {high:+.2}%")));}
+        }
+    }
+    entry.medians = model(medians);
     match sort {
         1 => rows.sort_by(|a, b| a.gpu.cmp(&b.gpu)),
         2 => rows.sort_by(|a, b| a.cpu.cmp(&b.cpu)),
@@ -2601,7 +2722,10 @@ fn admin_run(row: &Value) -> AdminRun {
         ),
         failed: outcome == "failed",
         search: s(search.to_lowercase()),
-        counted: outcome == "completed",
+        counted: outcome == "completed"
+            && row["quality_issue"].is_null()
+            && row["output_mismatch"].is_null()
+            && row["supplemental"] != true,
         machine: s(text(&row["participant"])),
     }
 }
@@ -2703,7 +2827,9 @@ fn admin_experiment(
     let running = activity.iter().filter(|a| a.running).count() as i32;
     let reserved = (number(row, "running") as i32 - running).max(0);
     let state = match text(&row["state"]) {
+        "public" => en("Public experiment"),
         "completed" => en("Completed"),
+        "paused" => en("Paused"),
         "closed" => en("Closed"),
         "expired" => en("Expired"),
         "unsigned" => en("Unsigned"),
@@ -2787,6 +2913,21 @@ fn admin_experiment(
         facts: config,
     } = setups(configs, builds, !device && !compilation, &row["names"]);
     let mut facts = plan_facts(row);
+    if row["state"] == "paused" {
+        facts.insert(
+            0,
+            fact(en("Paused"), en("Four PCs reported the same error")),
+        );
+    }
+    if number(row, "quarantined") > 0 {
+        facts.push(fact(
+            en("GPU models on hold"),
+            number(row, "quarantined").to_string(),
+        ));
+    }
+    if settings["elevated_risk"] == true {
+        facts.push(fact(en("Run type"), en("Crash investigation")));
+    }
     facts.extend(config);
     if !open {
         facts.push(fact(en("Requested"), if target == 1 { said(en("1 machine"), &[]) } else { said(en("{count} machines"), &[("count", &target.to_string())]) }));

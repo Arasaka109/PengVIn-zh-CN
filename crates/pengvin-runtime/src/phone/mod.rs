@@ -64,7 +64,7 @@ use title::{Fault, Title};
 
 use crate::hud::Hotkey;
 
-/// The text hashes of the apps' names; the title has no text of its own in this range.
+/// The text hashes of the names of mods' apps and TV channels; the title has no text of its own in this range.
 pub const LABEL_BASE: u32 = 0x5065_0000;
 
 const REGISTER: u64 = 0xA6F1_6282_0AC1_73A1;
@@ -417,8 +417,8 @@ fn open_apps<R>(f: impl FnOnce(&mut Apps) -> R) -> R {
     r
 }
 
-/// The hash of a text of the apps'; none once there are more than hashes.
-fn new_label(text: &str) -> Option<u32> {
+/// The hash of a text of the apps' or the TV channels'; none once there are more than hashes.
+pub(crate) fn new_label(text: &str) -> Option<u32> {
     let mut labels = lock(&LABELS);
     let text: Vec<u8> = text.bytes().filter(|&b| b != 0).chain([0]).collect();
     let at = labels.iter().position(|l| **l == *text).or_else(|| {
@@ -965,8 +965,9 @@ pub(crate) fn deliver() {
 
 /// The text of an app's name hash, ending in its NUL.
 pub fn label(hash: u32) -> Option<&'static [u8]> {
-    let index = hash.checked_sub(LABEL_BASE)? as usize;
-    lock(&LABELS).get(index).copied()
+    // The title asks for all its texts here: only for ours is there a lock to wait for.
+    let index = hash.checked_sub(LABEL_BASE).filter(|&index| index <= 0xFFFF)?;
+    lock(&LABELS).get(index as usize).copied()
 }
 
 fn name_of(id: u32) -> String {

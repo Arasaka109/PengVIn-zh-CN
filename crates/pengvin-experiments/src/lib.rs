@@ -1,9 +1,14 @@
 use pengvin_core::bench_stats;
 use pengvin_core::mesa::{Driver, part_for};
+mod analysis;
+pub use analysis::paired_summary;
 mod bridge;
 mod cache;
 mod client;
+mod investigation;
 mod lab;
+mod limits;
+pub use limits::Limits;
 mod mesh;
 mod compiler;
 mod confinement;
@@ -15,6 +20,7 @@ mod hardware;
 mod host;
 mod mesa;
 mod model;
+mod preflight;
 mod quality;
 mod sandbox;
 mod save;
@@ -42,8 +48,8 @@ use std::{
 pub use cache::{cache_size, clear_cache};
 pub use evidence::{Diagnosis, ReportIssue};
 pub use executor::Report;
-pub use model::{Config, Effective, crashed};
-pub use sandbox::Profile;
+pub use model::{Config, Effective, ShaderLists, crashed};
+pub use sandbox::{Profile, nvk_llvm};
 pub use study::{Precompile, Scalar};
 type ProfileLoader = dyn Fn(Option<&str>) -> Result<Profile> + Send + Sync;
 
@@ -53,7 +59,9 @@ pub struct Services {
     pub validate: fn(&Config) -> Result<()>,
     pub controls: fn() -> serde_json::Value,
     pub report: fn(std::fs::File, &str) -> Result<Report, ReportIssue>,
-    /// Called after each run that ends: when runs take turns on several graphics cards, the next one starts on the next card.
+    /// How many graphics cards runs take turns on.
+    pub cards: usize,
+    /// Moves to the next of those cards: after each run that ends, and when an automatic one has nothing to run.
     pub next_card: std::sync::Arc<dyn Fn() + Send + Sync>,
 }
 #[derive(Args)]
@@ -105,6 +113,25 @@ enum Command {
         #[arg(long)]
         abba: bool,
     },
+    Investigate(investigation::Request),
+    Advance {
+        investigation: String,
+        #[arg(long)]
+        accept_images: Option<i64>,
+        #[arg(long)]
+        follow: bool,
+    },
+    Alerts {
+        baseline: String,
+        candidate: String,
+    },
+    Analyze {
+        id: i64,
+        #[arg(long,value_enum,default_value_t=analysis::Metric::Fps)]
+        metric: analysis::Metric,
+        #[arg(long, default_value_t = 1.)]
+        margin_pct: f64,
+    },
     Protocol,
     Controls,
     Plan {
@@ -123,6 +150,8 @@ enum Command {
         detailed: bool,
         #[arg(long, value_name = "DIRECTORY")]
         images: Option<PathBuf>,
+        #[arg(long, value_name = "DIRECTORY", help = "Write the shader lists of each run into a folder of its own, for first_use_merge")]
+        shaders: Option<PathBuf>,
     },
     Priority {
         id: i64,
@@ -158,6 +187,10 @@ enum Gpu {
 }
 #[derive(Args, Default)]
 struct Options {
+    #[arg(long, requires = "mesh", conflicts_with = "local")]
+    share_builds: bool,
+    #[arg(long)]
+    elevated_risk: bool,
     #[arg(
         long,
         help = "Build RADV from each setup's Mesa patch even when the patches match"
@@ -344,6 +377,8 @@ struct Spec {
     build_radv: bool,
     min_protocol: Option<u16>,
     title: String,
+    #[serde(default)]
+    elevated_risk: bool,
     #[serde(default)]
     target: Target,
     #[serde(default)]
@@ -579,6 +614,7 @@ impl Spec {
             .collect();
         Self {
             pr: None,
+            elevated_risk: o.elevated_risk,
             instrument: None,
             build_radv: false,
             min_protocol: None,
@@ -705,6 +741,7 @@ impl Spec {
         };
         let request = self.settings;
         let mut settings = Settings {
+            elevated_risk: self.elevated_risk,
             configuration: every(&inputs, "instruments"),
             metrics: request.metrics,
             shots: request.shots,
@@ -748,6 +785,7 @@ impl Spec {
                 match driver {
                     Driver::Radv => "AMD GPUs",
                     Driver::Nvk => "NVIDIA GPUs",
+                    Driver::Anv => "Intel GPUs",
                 }
             );
             target.vendor = Some(vendor);
@@ -763,6 +801,11 @@ impl Spec {
         ensure!(!settings.native() || every(&inputs, "view_checks") && every(&inputs, "instruments"),
             "A build cannot verify the camera. Apply a compatible --instrument revision to every setup.");
         let minimum = model::UDEV_SOURCES
+            .max(if settings.elevated_risk {
+                model::RISK
+            } else {
+                1
+            })
             .max(settings.mesa.as_ref().map_or(1, mesa::Plan::protocol))
             .max(plan.protocol())
             .max(target.max_ram_gib.map_or(1, |_| model::MAX_RAM));
@@ -857,6 +900,7 @@ async fn create(
     mut spec: Spec,
     op: Options,
 ) -> Result<()> {
+    spec.elevated_risk |= op.elevated_risk;
     if let Some(title) = op.title {
         spec.title = title;
     }
@@ -1095,12 +1139,19 @@ async fn create(
         let blobs = tempfile::tempdir()?;
         let (exp, inputs) = spec.prepare(repo, &bases, blobs.path())?;
         require_runtime(&inputs)?;
+        let checked = preflight::verify(&exp, &bases, blobs.path(), &services).await?;
         let id = mesh::publish(exp, blobs.path(), inputs)?;
         println!("{}", mesh::number(&id));
+        if op.share_builds
+            && let Err(e) = checked.share(&id)
+        {
+            eprintln!("Published without the shared build: {e}");
+        }
     } else {
         let host = host::Host::open(path)?;
         let (exp, inputs) = spec.prepare(repo, &bases, &host.blobs)?;
         require_runtime(&inputs)?;
+        preflight::verify(&exp, &bases, &host.blobs, &services).await?;
         println!("{}", host.create(&exp, &inputs)?);
     }
     Ok(())
@@ -1156,6 +1207,13 @@ async fn dispatch(
 ) -> Result<()> {
     match command {
         Command::Host { .. } => unreachable!(),
+        Command::Investigate(req)=>investigation::start(&path,&repo,research,&services,req).await,
+        Command::Advance{investigation,accept_images,follow}=>investigation::advance(&path,&repo,research,&services,&investigation,accept_images,follow).await,
+        Command::Alerts{baseline,candidate}=>export(&investigation::alerts(&baseline,&candidate)?),
+        Command::Analyze{id,metric,margin_pct}=>{
+            let (exp,rows)=if research {lab::Lab::open()?.observations(id)?}else{host::Host::open(&path)?.observations(id)?};
+            export(&analysis::analyze(&exp,&rows,metric,margin_pct)?)
+        },
         Command::Run { source, options } => {
             let spec = if source.ends_with(".toml") {
                 toml::from_str(&std::fs::read_to_string(source)?)?
@@ -1200,11 +1258,13 @@ async fn dispatch(
             participant,
             detailed,
             images,
+            shaders,
         } if research => lab::Lab::open()?.export_results(
             id,
             participant.as_deref(),
             detailed,
             images.as_deref(),
+            shaders.as_deref(),
         ),
         Command::Move { id, before } if research => lab::Lab::open()?.move_before(id, before),
         Command::Close { id } if research => lab::Lab::open()?.close(id),
@@ -1272,11 +1332,13 @@ async fn dispatch(
             participant,
             detailed,
             images,
+            shaders,
         } => host::Host::open(&path)?.export_results(
             id,
             participant.as_deref(),
             detailed,
             images.as_deref(),
+            shaders.as_deref(),
         ),
         Command::Priority { id, priority } => host::Host::open(&path)?.priority(
             id,

@@ -19,11 +19,12 @@ export global Privacy {
     in property <string> research-error;
     in property <string> candidate;
     in property <[ResearchAccess]> researchers;
-    callback set-network(bool, bool);
+    callback set-sharing(bool, bool);
     callback review-card(string);
     callback grant(string);
     callback revoke(string);
 
+    in property <bool> radicle;
     in property <bool> blocked;
     callback set-blocked(bool);
     in property <[Permission]> permissions;
@@ -184,6 +185,9 @@ component SharedData inherits ScrollView {
         Rectangle { height: 1px; background: Ink.line-soft; }
         SectionTitle { text: Locale.t("Mod names"); }
         DataGroup { title: Locale.t("Your mods"); detail: Locale.t("Names and versions of the mods turned on, and which ones were running in a crash."); }
+        Rectangle { height: 1px; background: Ink.line-soft; }
+        SectionTitle { text: Locale.t("Experiments"); }
+        DataGroup { title: Locale.t("What each run sends"); detail: Locale.t("Installation ID, hardware, driver, settings, progress and results, sometimes screenshots of the test scene and memory use. Completed experiments can also share missing shader IDs and settings from the test and your earlier play sessions. Shader code and file paths stay on your PC."); }
     }
 }
 
@@ -221,19 +225,13 @@ component ResearchCard inherits Card {
     property <bool> copied;
     VerticalLayout {
         padding: Ink.space-5; spacing: Ink.space-3;
-        HorizontalLayout {
-            spacing: Ink.space-2;
-            SectionTitle { text: Locale.t("Peer-to-peer research"); horizontal-stretch: 1; vertical-alignment: center; }
-            Toggle { label: Locale.t("Peer-to-peer research"); enabled: !Privacy.blocked || Privacy.research; checked: Privacy.research; toggled(on) => { Privacy.set-network(on, false); } }
-        }
-        Caption { text: Locale.t("Only authorized researchers can read the encrypted reports shared between PCs."); }
-        if Privacy.research: VerticalLayout {
+        SectionTitle { text: Locale.t("Research access"); }
+        VerticalLayout {
             spacing: Ink.space-3;
-            Caption { text: Locale.t("Your previous reports stay on the original network."); }
             HorizontalLayout {
                 spacing: Ink.space-2;
                 Caption { text: Locale.t("Store encrypted reports for others"); horizontal-stretch: 1; vertical-alignment: center; }
-                Toggle { label: Locale.t("Store encrypted reports for others"); enabled: !Privacy.blocked; checked: Privacy.relay; toggled(on) => { Privacy.set-network(true, on); } }
+                Toggle { label: Locale.t("Store encrypted reports for others"); enabled: !Privacy.blocked; checked: Privacy.relay; toggled(on) => { Privacy.set-sharing(Privacy.research, on); } }
             }
             if Privacy.relay: Caption { text: Locale.t("Uses up to 1 GiB for shared files."); }
             HorizontalLayout {
@@ -299,18 +297,23 @@ export component PrivacyPage inherits Rectangle {
                         HorizontalLayout {
                             spacing: Ink.space-3;
                             SectionTitle { text: Locale.t("Block Iroh connections"); horizontal-stretch: 1; vertical-alignment: center; }
-                            Toggle { label: Locale.t("Block Iroh connections"); checked: Privacy.blocked; toggled(on) => { Privacy.set-blocked(on); } }
+                            Toggle { label: Locale.t("Block Iroh connections"); enabled: !Privacy.radicle; checked: Privacy.blocked; toggled(on) => { Privacy.set-blocked(on); } }
                         }
-                        Caption { text: Privacy.blocked
+                        Caption { text: Privacy.radicle ? Locale.t("PengVIn’s P2P network is off while Radicle is selected.") : Privacy.blocked
                             ? Locale.t("Experiments are off. Unblocking resumes sharing and sends pending reports.")
                             : Locale.t("Experiments, diagnostic sharing and problem reports use iroh.link."); }
                     }
                 }
-                ResearchCard {}
+                if !Privacy.radicle: ResearchCard {}
                 Card {
                     VerticalLayout {
                         padding-left: Ink.space-5; padding-right: Ink.space-5; padding-top: Ink.space-4; padding-bottom: Ink.space-2;
-                        SectionTitle { text: Privacy.blocked ? Locale.t("Sharing paused") : Privacy.research ? Locale.t("Share with researchers") : Locale.t("Share with the PengVIn team"); }
+                        SectionTitle { text: Privacy.blocked ? Locale.t("Sharing paused") : Locale.t("Share with the PengVIn team"); }
+                        if !Privacy.radicle: HorizontalLayout {
+                            spacing: Ink.space-3;
+                            Caption { text: Locale.t("Include authorized researchers in new reports"); horizontal-stretch: 1; vertical-alignment: center; }
+                            Toggle { label: Locale.t("Include authorized researchers in new reports"); enabled: !Privacy.blocked && !Privacy.busy; checked: Privacy.research; toggled(on) => { Privacy.set-sharing(on, Privacy.relay); } }
+                        }
                         if Privacy.changed: HorizontalLayout {
                             padding-top: Ink.space-3; spacing: Ink.space-2;
                             VerticalLayout { alignment: center; Glyph { name: "alert"; colour: Ink.warn-text; } }

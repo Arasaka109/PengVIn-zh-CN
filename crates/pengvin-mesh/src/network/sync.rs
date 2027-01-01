@@ -25,6 +25,8 @@ const TIMEOUT: Duration = Duration::from_secs(180);
 struct Hello {
     root: PublicKey,
     instance: String,
+    #[serde(default)]
+    builds: bool,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -38,6 +40,7 @@ struct Exchange {
     from: RecvStream,
     to: SendStream,
     cursor: String,
+    builds: bool,
     config: Config,
     reader: Option<crate::private::Reader>,
 }
@@ -59,7 +62,7 @@ impl Exchange {
     }
 
     fn next(&self, cursor: i64, top: i64) -> Result<Option<Row>> {
-        let one:Option<(i64,Vec<u8>)>=self.db.db.query_row("SELECT seq,body FROM events WHERE seq>? AND seq<=? AND (expires IS NULL OR expires>?) ORDER BY seq LIMIT 1",params![cursor,top,now() as i64],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+        let one:Option<(i64,Vec<u8>)>=self.db.db.query_row("SELECT seq,body FROM events WHERE seq>? AND seq<=? AND (expires IS NULL OR expires>?) AND (? OR kind NOT IN ('build','finding')) ORDER BY seq LIMIT 1",params![cursor,top,now() as i64,self.builds],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
         one.map(|(seq, data)| {
             Ok(Row {
                 seq,
@@ -151,6 +154,10 @@ impl Exchange {
     }
 
     fn subscribed(&self, ev: &Event, acl: &crate::Permissions) -> Result<bool> {
+        if let Action::Build{study,..}=&ev.action {
+            return Ok(!self.config.mail && (self.config.parcels || self.db.home.accepts_builds())
+                && self.db.get(study).is_ok_and(|e|e.author==ev.author && acl.trusted(&e) && matches!(e.action,Action::Study(ref s) if s.until > now())));
+        }
         if let Action::Parcel {
             until,
             mailbox,
@@ -343,9 +350,10 @@ impl Exchange {
         let hello = Hello {
             root: home.root,
             instance: db.instance()?,
+            builds: true,
         };
         let reader = crate::private::Reader::open(&db, config.parcels)?;
-        let subscription = if config.mail {
+        let mut subscription = if config.mail {
             "mail"
         } else if config.parcels {
             "relay"
@@ -353,12 +361,16 @@ impl Exchange {
             reader.as_ref().map_or("player", |r| r.cursor.as_str())
         }
         .to_owned();
+        if !config.mail && !config.parcels && home.accepts_builds() {
+            subscription.push_str(":builds");
+        }
         let mut stream = Self {
             db,
             to,
             from,
             reader,
             cursor: String::new(),
+            builds: false,
             config,
         };
         stream.send(&hello).await?;
@@ -367,6 +379,7 @@ impl Exchange {
             other.root == home.root && hex(&other.instance, 32) && other.instance != hello.instance,
             "Unrelated network or self"
         );
+        stream.builds = other.builds;
         stream.cursor = format!(
             "v2:{}:{}:{}",
             connection.remote_id(),
@@ -384,6 +397,12 @@ impl Exchange {
         stream.send(true).await?;
         ensure!(stream.read::<bool>().await?, "Exchange interrupted");
         stream.to.finish()?;
+        if !stream.config.isolated && !stream.config.mail {
+            stream.db.db.execute(
+                "INSERT OR REPLACE INTO metadata VALUES('last_sync', ?)",
+                [crate::now().to_string()],
+            )?;
+        }
         stream.db.prune()?;
         if incoming {
             let _ = timeout(Duration::from_secs(2), stream.to.stopped()).await;

@@ -37,6 +37,8 @@ pub(super) struct Update {
     pub via: Via,
     /// It replaces PengVIn's own build of a mod that moved to the catalog.
     pub moved: bool,
+    /// The player chose the version in the folder, so only they update it, one mod at a time.
+    pub held: bool,
 }
 
 /// The updates of every mod that has one, while they run in turn.
@@ -147,9 +149,11 @@ fn bring(
 }
 
 impl Shelf {
-    /// The rows that have an update, in the order they are listed, whatever the search hides.
+    /// The rows that have an update, in the order they are listed, whatever the search hides, without
+    /// those held at a version the player chose.
     pub(super) fn updatable(&self) -> impl Iterator<Item = (&ModEntry, &Update)> {
-        self.all.iter().filter_map(|row| Some((row, self.updates.iter().find(|update| row.file == update.file)?)))
+        let due = |row: &ModEntry| self.updates.iter().find(|update| row.file == update.file && !update.held);
+        self.all.iter().filter_map(move |row| Some((row, due(row)?)))
     }
 }
 
@@ -168,6 +172,7 @@ pub(super) fn built(root: &Path, entries: &[Entry], checkout: &Path, refusals: &
                 to,
                 via: Via::Build(spec),
                 moved: false,
+                held: false,
             })
         })
         .collect()
@@ -181,18 +186,19 @@ fn catalogued(rows: &[ModEntry], statuses: &HashMap<String, ModStatus>, root: &P
         .filter_map(|row| {
             // An offer's row, `/<id>`, names no package.
             let (id, _) = row.file.split_once('/')?;
-            let (key, installed_version, latest_version) = statuses.iter().find_map(|(key, status)| match status {
-                ModStatus::UpdateAvailable { installed_version, latest_version } if mod_browser::key_id(key) == id => {
-                    Some((key, installed_version, latest_version))
-                }
-                _ => None,
-            })?;
+            let (key, installed_version, latest_version, held) =
+                statuses.iter().filter(|(key, _)| mod_browser::key_id(key) == id).find_map(|(key, status)| match status {
+                    ModStatus::UpdateAvailable { installed_version, latest_version } => Some((key, installed_version, latest_version, false)),
+                    ModStatus::Held { version, latest_version } => Some((key, version, latest_version, true)),
+                    _ => None,
+                })?;
             Some(Update {
                 file: row.file.to_string(),
                 from: installed_version.clone(),
                 to: latest_version.clone(),
                 via: Via::Catalog(key.clone()),
                 moved: mod_browser::left_behind(root, id),
+                held,
             })
         })
         .collect()
@@ -213,6 +219,7 @@ fn kerosene_moved(rows: &[ModEntry], snapshot: Option<&mod_browser::CatalogSnaps
         to: item.version.clone(),
         via: Via::Kerosene(mod_browser::KEROSENE.to_owned()),
         moved: true,
+        held: false,
     })
 }
 
@@ -222,6 +229,11 @@ impl Update {
         let to = Some(self.to.as_str()).filter(|to| !to.is_empty() && *to != self.from);
         row.update_from = s(&self.from);
         row.update_to = s(to.unwrap_or_default());
+        if self.held {
+            row.held = true;
+            row.update = s(super::browser::held_note(&self.from, &self.to));
+            return;
+        }
         if row.problem.is_empty() {
             row.caption = s(if to.is_some() { en("Update to {to}") } else { en("Update available") });
         }

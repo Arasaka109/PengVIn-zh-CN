@@ -39,6 +39,7 @@ pub mod saves;
 pub mod screens;
 pub mod session;
 pub mod title;
+pub mod tv;
 pub mod vehicles;
 pub mod window;
 
@@ -58,7 +59,7 @@ pub const ABI_VERSION: u32 = 1;
 /// Newest minor ABI version this crate describes: its [`HostApi`] is the 1.`ABI_MINOR` table. A mod
 /// names the interface it needs as `abi = "1.8"` in `mod.toml`; a host refuses one newer than this.
 /// Raise it with the `// ABI v1.N` fields appended to [`HostApi`].
-pub const ABI_MINOR: u32 = 12;
+pub const ABI_MINOR: u32 = 13;
 
 /// NUL-terminated dynamic symbol name exported by native Linux mods.
 pub const ENTRY_SYMBOL: &[u8] = b"pengvin_mod_entry\0";
@@ -239,6 +240,8 @@ pub struct HostApi {
     pub native_textures: native_textures::NativeTexturesApi,
     // ABI v1.12
     pub presents: window::PresentsApi,
+    // ABI v1.13
+    pub tv: tv::TvApi,
 }
 
 /// Callback table populated by a mod inside `pengvin_mod_entry`.
@@ -336,7 +339,10 @@ impl Host {
         let v1_9 = std::mem::offset_of!(HostApi, line);
         let v1_10 = std::mem::offset_of!(HostApi, native_textures);
         let v1_11 = std::mem::offset_of!(HostApi, presents);
-        let known = if size >= v1_11 {
+        let v1_12 = std::mem::offset_of!(HostApi, tv);
+        let known = if size >= v1_12 {
+            v1_12
+        } else if size >= v1_11 {
             v1_11
         } else if size >= v1_10 {
             v1_10
@@ -402,7 +408,10 @@ impl Host {
             if known < v1_11 {
                 (&raw mut (*full).native_textures).write(native_textures::NativeTexturesApi::unsupported(0));
             }
-            (&raw mut (*full).presents).write(window::PresentsApi::unsupported(0));
+            if known < v1_12 {
+                (&raw mut (*full).presents).write(window::PresentsApi::unsupported(0));
+            }
+            (&raw mut (*full).tv).write(tv::TvApi::unsupported(0));
             table.assume_init()
         };
         Some((Self { raw: Arc::as_ptr(&table) }, Some(table)))
@@ -586,6 +595,11 @@ impl Host {
         // SAFETY: plain values.
         let sent = unsafe { (presents.sent)(presents.ctx) };
         (sent != 0).then_some(sent)
+    }
+
+    /// ABI v1.13: games on the title's console, channels on its TVs.
+    pub fn tv(&self) -> tv::Tv<'_> {
+        tv::Tv { api: &self.raw().tv }
     }
 }
 
@@ -811,7 +825,7 @@ mod tests {
     fn rust_and_c_mods_see_the_published_abi_v1_layout() {
         assert_eq!(ABI_VERSION, 1);
         // Appending to HostApi changes the size pinned below and means raising ABI_MINOR with it.
-        assert_eq!(ABI_MINOR, 12);
+        assert_eq!(ABI_MINOR, 13);
         assert_eq!(ENTRY_SYMBOL, b"pengvin_mod_entry\0");
 
         let mut header = String::from("#include <stddef.h>\n#include \"pengvin_mod.h\"\n");
@@ -832,7 +846,7 @@ mod tests {
         assert_eq!(align_of::<HostApi>(), 8);
         assert_eq!(align_of::<ModCallbacks>(), 8);
         assert_eq!(align_of::<Regs>(), 8);
-        layout!(HostApi, pengvin_host_api_t, 1816,
+        layout!(HostApi, pengvin_host_api_t, 1872,
             abi_version: 0, size: 4, title_base: 8, title_image_size: 16, title_timestamp: 20,
             mod_id: 24, data_dir: 40, ctx: 56, log: 64, toast: 72, actions: 80, config: 96,
             natives: 208, memory: 248, hooks: 304, input: 368, audio: 440, events: 616,
@@ -842,7 +856,7 @@ mod tests {
             detours: 1296, code: 1336, input_more: 1392, pause_menu: 1432, native_watch: 1456,
             keyboard: 1480, net: 1512, saves: 1528, detours_more: 1560, window: 1576, http: 1600,
             phone: 1624, files: 1704, calls: 1728, line: 1752, native_textures: 1768,
-            presents: 1800,
+            presents: 1800, tv: 1816,
         );
         layout!(window::PresentsApi, pengvin_presents_api_t, 16, sent: 8);
         layout!(native_textures::NativeTexturesApi, pengvin_native_textures_api_t, 32,
@@ -918,6 +932,18 @@ mod tests {
         ] {
             check(name, value as usize);
         }
+        layout!(tv::TvApi, pengvin_tv_api_t, 56, add: 8, remove: 16, show: 24, leave: 32, volume: 40, wait: 48);
+        layout!(tv::TvProgram, pengvin_tv_program_t, 144,
+            size: 0, flags: 4, name: 8, width: 24, height: 28, shape_width: 32, shape_height: 36,
+            about: 40, detail: 56, art: 72, art_width: 80, art_height: 84, logo: 88,
+            logo_width: 96, logo_height: 100,
+            on_state: 104, on_key: 112, on_mouse: 120, on_pad: 128, user: 136,
+        );
+        check("PENGVIN_TV_PROGRAM_SIZE_V1_13", tv::TvProgram::SIZE_V1_13 as usize);
+        check("PENGVIN_TV_NAME_MOST", tv::TV_NAME_MOST);
+        check("PENGVIN_TV_ABOUT_MOST", tv::TV_ABOUT_MOST);
+        check("PENGVIN_TV_DETAIL_MOST", tv::TV_DETAIL_MOST);
+        check("PENGVIN_TV_ART_MOST", tv::TV_ART_MOST as usize);
         layout!(net::HttpApi, pengvin_http_api_t, 24, get: 8, cancel: 16);
         layout!(net::HttpGet, pengvin_http_get_t, 72,
             size: 0, timeout_ms: 4, connect_timeout_ms: 8, reserved: 12, url: 16, headers: 32,
@@ -1091,6 +1117,14 @@ mod tests {
             ("PENGVIN_WINDOW_OCCLUDED", keyboard::WINDOW_OCCLUDED),
             ("PENGVIN_WINDOW_OCCLUSION_KNOWN", keyboard::WINDOW_OCCLUSION_KNOWN),
             ("PENGVIN_SAVE_BLOB_MOST", saves::SAVE_BLOB_MOST),
+            ("PENGVIN_TV_OFF", tv::TV_OFF),
+            ("PENGVIN_TV_PLAYING", tv::TV_PLAYING),
+            ("PENGVIN_TV_WATCHING", tv::TV_WATCHING),
+            ("PENGVIN_TV_PAUSED", tv::TV_PAUSED),
+            ("PENGVIN_TV_CHANNEL", tv::TV_CHANNEL),
+            ("PENGVIN_TV_CONTROLS", tv::TV_CONTROLS),
+            ("PENGVIN_TV_WIDTH", tv::TV_WIDTH),
+            ("PENGVIN_TV_HEIGHT", tv::TV_HEIGHT),
         ] {
             check(name, value as usize);
         }

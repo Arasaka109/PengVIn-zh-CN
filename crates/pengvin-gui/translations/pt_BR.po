@@ -213,12 +213,8 @@ msgid "View log"
 msgstr "Ver log"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "NVIDIA preview"
-msgstr "Prévia da NVIDIA"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Not ready to play. Only on Nightly."
-msgstr "Ainda não dá para jogar. Só no Nightly."
+msgid "Only on Nightly."
+msgstr "Só no Nightly."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Needs a GTX 16, RTX 20, RTX 30, RTX 40 or RTX 50 card."
@@ -233,20 +229,20 @@ msgid "NVIDIA’s driver comes back in 3 minutes."
 msgstr "O driver da NVIDIA volta em 3 minutos."
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Not ready to play."
-msgstr "Ainda não dá para jogar."
+msgid "NVIDIA’s own driver is running."
+msgstr "O driver próprio da NVIDIA está em uso."
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Expect crashes, broken graphics and low frame rates."
-msgstr "Espere quedas, imagem quebrada e taxa de quadros baixa."
+msgid "Not set up yet."
+msgstr "Ainda não configurado."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Switch to Nightly"
 msgstr "Mudar para o Nightly"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Set up the preview"
-msgstr "Preparar a prévia"
+msgid "Set up the driver"
+msgstr "Preparar o driver"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Switch driver"
@@ -517,6 +513,18 @@ msgid "Christmas"
 msgstr "Natal"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "New Year"
+msgstr "Ano Novo"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Moving fireworks"
+msgstr "Fogos em movimento"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "NEW YEAR / {year}"
+msgstr "ANO NOVO / {year}"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Falling snow"
 msgstr "Neve caindo"
 
@@ -617,26 +625,6 @@ msgstr ""
 "adicionam os grupos Profiling e Dev."
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "CPU Priority"
-msgstr "Prioridade de CPU"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Stays off while {program} runs."
-msgstr "Fica desligada enquanto {program} estiver rodando."
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "This version of PengVIn has a newer one."
-msgstr "Esta versão do PengVIn tem uma mais nova."
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Keeps the title smooth while shaders build or other programs run."
-msgstr "Mantém o jogo fluido enquanto shaders compilam ou outros programas rodam."
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Waiting for your password…"
-msgstr "Aguardando sua senha…"
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "Update"
 msgstr "Atualizar"
 
@@ -647,10 +635,6 @@ msgstr "Desligar"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Turn on"
 msgstr "Ligar"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "{action} CPU priority"
-msgstr "{action} a prioridade de CPU"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Add to Steam"
@@ -851,20 +835,8 @@ msgstr ""
 "ligação subir mais estreita."
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "NVIDIA support is not ready to play"
-msgstr "O suporte à NVIDIA ainda não está pronto para jogar"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Your whole PC can freeze or restart"
-msgstr "Seu PC inteiro pode travar ou reiniciar"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Save your work and close everything else first."
-msgstr "Salve seu trabalho e feche todo o resto antes."
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Crashes, broken graphics and low frame rates"
-msgstr "Quedas, imagem quebrada e taxa de quadros baixa"
+msgid "Before you start"
+msgstr "Antes de começar"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "NVIDIA’s driver is replaced until you restart"
@@ -883,28 +855,20 @@ msgid "This turns on stability reports in Privacy."
 msgstr "Isso liga os relatórios de estabilidade em Privacidade."
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "I saved my work and my PC may crash"
-msgstr "Salvei meu trabalho e sei que meu PC pode travar"
-
-#: crates/pengvin-gui/ui/app.slint
 msgid "Go back"
 msgstr "Voltar"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Start anyway"
-msgstr "Começar mesmo assim"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Go back to NVIDIA’s driver?"
 msgstr "Voltar ao driver da NVIDIA?"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Switch to the preview’s driver?"
-msgstr "Trocar para o driver da prévia?"
+msgid "Switch to PengVIn’s driver?"
+msgstr "Trocar para o driver do PengVIn?"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Your programs close and you are logged out."
-msgstr "Seus programas fecham e sua sessão é encerrada."
+msgid "Save your work. Your programs close and you are logged out."
+msgstr "Salve seu trabalho. Seus programas fecham e sua sessão é encerrada."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Log in again within 3 minutes to keep it until you restart. If the screen stays dark, wait: NVIDIA’s driver comes back by itself."
@@ -943,8 +907,8 @@ msgid "The graphics driver the title runs on. Required on NVIDIA cards."
 msgstr "O driver de vídeo em que o jogo roda. Obrigatório em placas NVIDIA."
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "The kernel side of the NVIDIA preview."
-msgstr "A parte do kernel da prévia da NVIDIA."
+msgid "The kernel side of the NVIDIA driver."
+msgstr "A parte do kernel do driver para NVIDIA."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "AMD's upscaler: a sharper picture from a lower render resolution."
@@ -1278,6 +1242,9 @@ msgstr "Origem das atualizações"
 msgid "Other players can see your IP address during downloads and uploads."
 msgstr "Outros jogadores podem ver seu endereço IP durante downloads e envios."
 
+msgid "PengVIn’s P2P network is off while Radicle is selected."
+msgstr "Com o Radicle, a rede P2P do PengVIn fica desativada."
+
 #: crates/pengvin-gui/ui/app.slint
 msgid "PengVIn can’t verify updates from this source."
 msgstr "O PengVIn não consegue verificar as atualizações dessa fonte."
@@ -1314,6 +1281,12 @@ msgstr ""
 "endereço."
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "Auto Update"
+msgstr "Atualização automática"
+
+msgid "When PengVIn opens, it installs available updates and restarts."
+msgstr "Ao abrir, o PengVIn instala as atualizações disponíveis e reinicia."
+
 msgid "Update notifications"
 msgstr "Avisos de atualização"
 
@@ -1514,6 +1487,18 @@ msgstr "Gravar Rush hour"
 #: crates/pengvin-gui/ui/app.slint
 msgid "Start Rush hour"
 msgstr "Iniciar Rush hour"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Start {benchmark}"
+msgstr "Iniciar {benchmark}"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Your saves don’t change."
+msgstr "Seus saves não mudam."
+
+#: apps/pengvin/src/gui/benchmark.rs
+msgid "Not valid"
+msgstr "Não válido"
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "10 frames per scene"
@@ -1762,14 +1747,6 @@ msgstr ""
 msgid "Choose what to share"
 msgstr "Escolher o que compartilhar"
 
-#: crates/pengvin-gui/ui/app.slint
-msgid "Keep the title smooth while shaders build or other programs run"
-msgstr "Mantenha o jogo fluido enquanto shaders compilam ou outros programas rodam"
-
-#: crates/pengvin-gui/ui/app.slint
-msgid "Turning it on asks for your password once."
-msgstr "Ligar pede sua senha uma vez."
-
 #: crates/pengvin-gui/ui/ask.slint
 msgid "OK"
 msgstr "OK"
@@ -1975,6 +1952,93 @@ msgstr "Fechar as configurações do cache"
 #: crates/pengvin-gui/ui/experiments.slint
 msgid "The next run will rebuild these files."
 msgstr "A próxima execução vai recriar estes arquivos."
+
+msgid "Run limits"
+msgstr "Limites"
+
+msgid "Close run limits"
+msgstr "Fechar limites"
+
+msgid "Stop at this GPU temperature"
+msgstr "Parar quando a GPU atingir"
+
+msgid "Keep free on disk"
+msgstr "Espaço livre mínimo"
+
+msgid "Free disk space"
+msgstr "Espaço livre em disco"
+
+msgid "Allow runs that try to reproduce crashes"
+msgstr "Permitir testes que reproduzem falhas"
+
+msgid "Use builds signed by the study author"
+msgstr "Usar versões assinadas pelo autor do teste"
+
+msgid "Save limits"
+msgstr "Salvar limites"
+
+msgid "Study result"
+msgstr "Resultado do estudo"
+
+msgid "Metric"
+msgstr "Métrica"
+
+msgid "99th percentile frame time"
+msgstr "Tempo de quadro no percentil 99"
+
+msgid "Improved"
+msgstr "Melhorou"
+
+msgid "Regressed"
+msgstr "Piorou"
+
+msgid "Within the study margin"
+msgstr "Dentro da margem do estudo"
+
+msgid "Varied with run order"
+msgstr "Variou conforme a ordem dos testes"
+
+msgid "Inconclusive"
+msgstr "Inconclusivo"
+
+msgid "Median change per PC"
+msgstr "Variação mediana por PC"
+
+msgid "95% confidence interval"
+msgstr "Intervalo de confiança de 95%"
+
+msgid "Four PCs reported the same error"
+msgstr "Quatro PCs tiveram o mesmo erro"
+
+msgid "GPU models on hold"
+msgstr "Modelos de GPU em pausa"
+
+msgid "Run type"
+msgstr "Tipo de teste"
+
+msgid "Crash investigation"
+msgstr "Investigação de falha"
+
+msgid "GPU sensors unavailable."
+msgstr "Sensores da GPU indisponíveis."
+
+msgid "GPU sensors timed out."
+msgstr "Os sensores da GPU não responderam."
+
+msgid "GPU temperature unavailable."
+msgstr "Temperatura da GPU indisponível."
+
+msgid "GPU temperature limit reached."
+msgstr "A GPU atingiu o limite de temperatura."
+
+msgid "Not enough free space for the selected limit."
+msgstr "Espaço livre abaixo do limite escolhido."
+
+msgid "Cannot check free space."
+msgstr "Não foi possível verificar o espaço livre."
+
+msgid "Crash investigations are off in Run limits."
+msgstr "Os testes de falha estão desativados em Limites."
 
 #: crates/pengvin-gui/ui/experiments.slint
 msgid "Automatic runs"
@@ -5305,10 +5369,6 @@ msgid "Keeps the picture as it is."
 msgstr "Mantém a imagem como está."
 
 #: apps/pengvin/src/graphics_ui/impact.rs
-msgid "Raises FPS where the graphics are the limit, with more heat and fan noise."
-msgstr "Aumenta o FPS quando a GPU é o limite, com mais calor e barulho."
-
-#: apps/pengvin/src/graphics_ui/impact.rs
 msgid "Prepares effects ahead of time without changing how they look."
 msgstr "Prepara os efeitos antes, sem mudar a aparência deles."
 
@@ -6770,6 +6830,10 @@ msgid "Benchmark finished"
 msgstr "Benchmark concluído"
 
 #: apps/pengvin/src/gui/mod.rs
+msgid "Benchmark failed: {error}"
+msgstr "O benchmark falhou: {error}"
+
+#: apps/pengvin/src/gui/mod.rs
 msgid "No report saved"
 msgstr "Nenhum relatório salvo"
 
@@ -6933,6 +6997,26 @@ msgstr "{mods} atualizado(s)."
 #: apps/pengvin/src/gui/mods/browser.rs
 msgid "Removed {mod}."
 msgstr "{mod} removido."
+
+#: apps/pengvin/src/gui/mods/hotkey.rs
+msgid "TV full screen on the keyboard"
+msgstr "TV em tela cheia no teclado"
+
+#: apps/pengvin/src/gui/mods/hotkey.rs
+msgid "TV full screen on a controller"
+msgstr "TV em tela cheia no controle"
+
+#: apps/pengvin/src/gui/mods/hotkey.rs
+msgid "Unbound"
+msgstr "Sem atalho"
+
+#: apps/pengvin/src/gui/mods/hotkey.rs
+msgid "Press buttons…"
+msgstr "Aperte botões…"
+
+#: apps/pengvin/src/gui/mods/hotkey.rs
+msgid "Esc cancels, Backspace or Delete clears."
+msgstr "Esc cancela; Backspace ou Delete limpa."
 
 #: apps/pengvin/src/gui/mods/library.rs
 msgid "Choose a regular file up to 256 MiB."
@@ -7412,22 +7496,6 @@ msgstr "Montando o módulo do kernel. Quando terminar, sua sessão é encerrada.
 #: apps/pengvin/src/gui/preview.rs
 msgid "The graphics card stopped in your last session."
 msgstr "A placa de vídeo parou na sua última sessão."
-
-#: apps/pengvin/src/gui/priority.rs
-msgid "CPU priority is on."
-msgstr "A prioridade de CPU está ligada."
-
-#: apps/pengvin/src/gui/priority.rs
-msgid "CPU priority is off and removed."
-msgstr "A prioridade de CPU está desligada e removida."
-
-#: apps/pengvin/src/gui/priority.rs
-msgid "Could not turn on CPU priority: {why}"
-msgstr "Não foi possível ligar a prioridade de CPU: {why}"
-
-#: apps/pengvin/src/gui/priority.rs
-msgid "Could not turn off CPU priority: {why}"
-msgstr "Não foi possível desligar a prioridade de CPU: {why}"
 
 #: apps/pengvin/src/gui/privacy.rs
 msgid "Frame rates, stutters and system details."
@@ -8682,10 +8750,6 @@ msgid "{count} files missing."
 msgstr "Faltam {count} arquivos."
 
 #: apps/pengvin/src/gui/view.rs
-msgid "NVIDIA preview: expect crashes, broken graphics and low frame rates."
-msgstr "Prévia da NVIDIA: espere quedas, imagem quebrada e taxa de quadros baixa."
-
-#: apps/pengvin/src/gui/view.rs
 msgid "Resizable BAR on"
 msgstr "Resizable BAR ligado"
 
@@ -8730,8 +8794,12 @@ msgid "Configuration error"
 msgstr "Erro de configuração"
 
 #: apps/pengvin/src/gui/view.rs
-msgid "NVIDIA preview, not ready to play"
-msgstr "Prévia da NVIDIA, ainda não dá para jogar"
+msgid "NVIDIA card not set up yet"
+msgstr "Placa NVIDIA ainda não configurada"
+
+#: apps/pengvin/src/gui/view.rs
+msgid "NVIDIA’s own driver is running"
+msgstr "O driver próprio da NVIDIA está em uso"
 
 #: apps/pengvin/src/gui/view.rs
 msgid "PCIe lanes reduced"
@@ -9649,14 +9717,6 @@ msgid ""
 msgstr ""
 "Separada mantém as threads do jogo em núcleos separados. Todos os núcleos "
 "deixa o Linux decidir."
-
-#: apps/pengvin/src/settings.rs
-msgid "Docked Power"
-msgstr "Potência na tomada"
-
-#: apps/pengvin/src/settings.rs
-msgid "Lets the Xbox Ally X use 45 W while it is plugged in. Needs CPU priority."
-msgstr "Deixa o Xbox Ally X usar 45 W enquanto está na tomada. Precisa da prioridade de CPU."
 
 #: apps/pengvin/src/settings.rs
 msgid ""
@@ -11826,8 +11886,8 @@ msgid "The Nouveau module builds on Linux 7.2, 7.3 and 7.4 only."
 msgstr "O módulo Nouveau só compila no Linux 7.2, 7.3 e 7.4."
 
 #: apps/pengvin/src/setup/nouveau.rs
-msgid "The kernel’s source on this PC was changed. Set up the preview again."
-msgstr "O código do kernel neste PC foi alterado. Prepare a prévia de novo."
+msgid "The kernel’s source on this PC was changed. Set up the driver again."
+msgstr "O código do kernel neste PC foi alterado. Prepare o driver de novo."
 
 #: apps/pengvin/src/setup/nouveau.rs
 msgid "Install the headers of the kernel you are running (linux-headers or kernel-devel), then try again."
@@ -13038,8 +13098,8 @@ msgid "Another installation is running."
 msgstr "Outra instalação já está em andamento."
 
 #: apps/pengvin-installer/setup.sh
-msgid "NVIDIA cards only run on Nightly, as a preview that is not ready to play."
-msgstr "Placas NVIDIA só funcionam no Nightly, como uma prévia que ainda não está pronta para jogar."
+msgid "NVIDIA cards only run on Nightly for now."
+msgstr "Por enquanto, placas NVIDIA só funcionam no Nightly."
 
 #: apps/pengvin-installer/setup.sh
 msgid ""
@@ -13092,8 +13152,8 @@ msgid "Get newer firmware from NVIDIA?"
 msgstr "Baixar um firmware mais novo da NVIDIA?"
 
 #: crates/pengvin-gui/ui/app.slint
-msgid "Your card didn’t start on the preview’s driver, and newer firmware may fix that (420 MB)."
-msgstr "Sua placa não iniciou com o driver da prévia, e um firmware mais novo pode resolver (420 MB)."
+msgid "Your card didn’t start on PengVIn’s driver, and newer firmware may fix that (420 MB)."
+msgstr "Sua placa não iniciou com o driver do PengVIn, e um firmware mais novo pode resolver (420 MB)."
 
 #: crates/pengvin-gui/ui/app.slint
 msgid "Read NVIDIA’s license agreement"
@@ -13302,6 +13362,99 @@ msgid "{fps} FPS limit"
 msgstr "Limite de {fps} FPS"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "No files to share"
+msgstr "Nenhum arquivo para compartilhar"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Connections"
+msgstr "Conexões"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Upload speed"
+msgstr "Velocidade de envio"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Uploaded this session"
+msgstr "Enviado nesta sessão"
+
+msgid "Release {version}"
+msgstr "Versão {version}"
+
+msgid "Size"
+msgstr "Tamanho"
+
+msgid "Uploaded"
+msgstr "Enviado"
+
+msgid "Sharing details"
+msgstr "Detalhes do compartilhamento"
+
+msgid "Upload speed over the last 5 minutes"
+msgstr "Velocidade de envio nos últimos 5 minutos"
+
+msgid "Peak: {speed}"
+msgstr "Pico: {speed}"
+
+msgid "This week"
+msgstr "Nesta semana"
+
+msgid "All time"
+msgstr "Desde o início"
+
+msgid "Last upload"
+msgstr "Último envio"
+
+msgid "Active for"
+msgstr "Tempo ativo"
+
+msgid "Upload limit"
+msgstr "Limite de envio"
+
+msgid "Unlimited"
+msgstr "Sem limite"
+
+msgid "Pause while playing"
+msgstr "Pausar ao jogar"
+
+msgid "15 minutes"
+msgstr "15 minutos"
+
+msgid "1 hour"
+msgstr "1 hora"
+
+msgid "Paused for {minutes} min"
+msgstr "Pausado por {minutes} min"
+
+msgid "Files announced to the network"
+msgstr "Arquivos anunciados na rede"
+
+msgid "Connecting to the network…"
+msgstr "Conectando à rede…"
+
+msgid "Couldn’t announce files. Retrying automatically."
+msgstr "Falha ao anunciar os arquivos. Tentando de novo…"
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Couldn’t share files"
+msgstr "Não foi possível compartilhar os arquivos"
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Uploading"
+msgstr "Enviando"
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Ready to share"
+msgstr "Pronto para compartilhar"
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Trying to reach peers…"
+msgstr "Buscando conexões…"
+
+#: apps/pengvin/src/gui/seed.rs
+msgid "Waiting for peers"
+msgstr "Aguardando conexões"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Help seed PengVIn"
 msgstr "Ajudar a distribuir o PengVIn"
 
@@ -13320,18 +13473,6 @@ msgstr "Passo {step} de 5"
 #: apps/pengvin-installer/src/main.rs
 msgid "Finding the latest release"
 msgstr "Procurando a versão mais recente"
-
-msgid "Peer-to-peer research"
-msgstr "Pesquisa P2P"
-
-msgid "Only authorized researchers can read the encrypted reports shared between PCs."
-msgstr "Só pesquisadores autorizados podem ler os relatórios criptografados compartilhados entre PCs."
-
-msgid "Your previous reports stay on the original network."
-msgstr "Seus relatórios anteriores ficam na rede original."
-
-msgid "Share with researchers"
-msgstr "Compartilhar com pesquisadores"
 
 msgid "Store encrypted reports for others"
 msgstr "Guardar relatórios criptografados de outros PCs"
@@ -13366,9 +13507,6 @@ msgstr "Este pesquisador poderá executar código nos PCs participantes e ler no
 msgid "Grant access for 30 days"
 msgstr "Conceder acesso por 30 dias"
 
-msgid "Finish the current activity before switching networks."
-msgstr "Conclua a atividade atual antes de trocar de rede."
-
 msgid "This researcher already has access."
 msgstr "Este pesquisador já tem acesso."
 
@@ -13389,3 +13527,234 @@ msgstr "O autor do experimento não confirmou uma vaga."
 
 msgid "Research network is off."
 msgstr "A rede de pesquisa está desligada."
+
+msgid "Authorized researchers receive your installation ID, hardware, driver, settings, progress and results for each run, and the IDs of shaders you’ve used. Some tests also share screenshots and memory use by category."
+msgstr "Os pesquisadores autorizados recebem o ID da instalação, hardware, driver, configurações, progresso e resultados de cada execução, além dos IDs dos shaders que você já usou. Alguns testes também compartilham capturas de tela e uso de memória por categoria."
+
+msgid "200 most recent reports"
+msgstr "200 relatórios mais recentes"
+
+msgid "99th percentile"
+msgstr "Percentil 99"
+
+msgid "A/B comparison"
+msgstr "Comparação A/B"
+
+msgid "Baseline"
+msgstr "Referência"
+
+msgid "Branch or commit"
+msgstr "Branch ou commit"
+
+msgid "CPU"
+msgstr "CPU"
+
+msgid "Candidate"
+msgstr "Candidato"
+
+msgid "Crashes"
+msgstr "Falhas"
+
+msgid "Expected result"
+msgstr "Resultado esperado"
+
+msgid "Experiment {id} published"
+msgstr "Experimento {id} publicado"
+
+msgid "Export report"
+msgstr "Exportar relatório"
+
+msgid "File saved"
+msgstr "Arquivo salvo"
+
+msgid "Filter"
+msgstr "Filtro"
+
+msgid "GPU fault"
+msgstr "Falha da GPU"
+
+msgid "Include authorized researchers in new reports"
+msgstr "Incluir pesquisadores autorizados nos novos relatórios"
+
+msgid "Last sync {time} ago"
+msgstr "Última sincronização há {time}"
+
+msgid "Median frame time"
+msgstr "Tempo mediano por quadro"
+
+msgid "New experiment"
+msgstr "Novo experimento"
+
+msgid "No experiment selected"
+msgstr "Nenhum experimento selecionado"
+
+msgid "No shared reports yet"
+msgstr "Nenhum relatório compartilhado ainda"
+
+msgid "Outcome"
+msgstr "Resultado"
+
+msgid "Participants run the candidate first."
+msgstr "Os participantes executam primeiro a versão candidata."
+
+msgid "Problems"
+msgstr "Problemas"
+
+msgid "Public experiment"
+msgstr "Experimento público"
+
+msgid "Public title"
+msgstr "Título público"
+
+msgid "Publish experiment"
+msgstr "Publicar experimento"
+
+msgid "Publishing experiment…"
+msgstr "Publicando experimento…"
+
+msgid "Reading reports…"
+msgstr "Lendo relatórios…"
+
+msgid "Report data"
+msgstr "Dados do relatório"
+
+msgid "Research"
+msgstr "Pesquisa"
+
+msgid "Research access"
+msgstr "Acesso de pesquisa"
+
+msgid "Save file"
+msgstr "Salvar arquivo"
+
+msgid "Scenario"
+msgstr "Cenário"
+
+msgid "Search reports"
+msgstr "Buscar relatórios"
+
+msgid "Select a report"
+msgstr "Selecione um relatório"
+
+msgid "Signature"
+msgstr "Assinatura"
+
+msgid "Single version"
+msgstr "Uma versão"
+
+msgid "Synced just now"
+msgstr "Sincronizado agora"
+
+msgid "Telemetry"
+msgstr "Telemetria"
+
+msgid "Test type"
+msgstr "Tipo de teste"
+
+msgid "Version"
+msgstr "Versão"
+
+msgid "Waiting for first sync"
+msgstr "Aguardando a primeira sincronização"
+
+msgid "What are you testing?"
+msgstr "O que você está testando?"
+
+msgid "Some experiments couldn’t be loaded. Retrying…"
+msgstr "Alguns experimentos não carregaram. Tentando de novo…"
+
+msgid "Experiments with conflicting IDs were hidden."
+msgstr "Experimentos com IDs conflitantes foram ocultados."
+
+msgid "Finish the current activity before changing sharing settings."
+msgstr "Conclua a atividade atual antes de alterar o compartilhamento."
+
+msgid "Enter a title of up to 140 characters."
+msgstr "Digite um título de até 140 caracteres."
+
+msgid "Choose between 1 and 500 machines."
+msgstr "Escolha entre 1 e 500 máquinas."
+
+msgid "Choose two different versions."
+msgstr "Escolha duas versões diferentes."
+
+msgid "Report no longer available."
+msgstr "Relatório indisponível."
+
+msgid "Attachment no longer available."
+msgstr "Anexo indisponível."
+
+msgid "You no longer have permission to publish experiments."
+msgstr "Você não tem mais permissão para publicar experimentos."
+
+msgid "Both versions must be in the same checkout."
+msgstr "As duas versões devem estar no mesmo repositório local."
+
+msgid "Enable sharing to send this report."
+msgstr "Ative o compartilhamento para enviar este relatório."
+
+msgid "Attachment verification failed."
+msgstr "Não foi possível verificar o anexo."
+
+msgid "Publication is no longer allowed."
+msgstr "A publicação não está mais autorizada."
+
+msgid "Enter a branch or commit."
+msgstr "Informe uma branch ou um commit."
+
+msgid "Couldn’t refresh public experiments."
+msgstr "Não foi possível atualizar os experimentos públicos."
+
+msgid "Midnight show"
+msgstr "Show da meia-noite"
+
+msgid "Starts by itself at midnight on New Year’s Eve."
+msgstr "Começa sozinho à meia-noite na véspera de Ano-Novo."
+
+msgid "Watch"
+msgstr "Assistir"
+
+msgid "Time to {year}"
+msgstr "Tempo até {year}"
+
+msgid "hours"
+msgstr "horas"
+
+msgid "minutes"
+msgstr "minutos"
+
+msgid "seconds"
+msgstr "segundos"
+
+msgid "HAPPY NEW YEAR"
+msgstr "FELIZ ANO-NOVO"
+
+msgid "DEVELOPERS"
+msgstr "DESENVOLVEDORES"
+
+msgid "SUPPORTERS"
+msgstr "APOIADORES"
+
+msgid "PLAYERS"
+msgstr "JOGADORES"
+
+msgid "Thank you"
+msgstr "Obrigado"
+
+msgid "For every line of code and every late-night fix."
+msgstr "Por cada linha de código e cada correção de madrugada."
+
+msgid "For believing in PengVIn and helping it grow."
+msgstr "Por acreditar no PengVIn e ajudá-lo a crescer."
+
+msgid "For every report and every hour you play."
+msgstr "Por cada relato e cada hora de jogo."
+
+msgid "Show sound"
+msgstr "Som do show"
+
+msgid "Music, the cannon and the fireworks of the midnight show."
+msgstr "A música, o canhão e os fogos de artifício do show da meia-noite."
+
+msgid "On the home page. The midnight show still plays."
+msgstr "Na página inicial. O show da meia-noite continua acontecendo."

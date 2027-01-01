@@ -21,6 +21,7 @@ const RECOVERY: i64 = 86400;
 const SCHEMA: &str = "
 CREATE TABLE IF NOT EXISTS cohort(id TEXT PRIMARY KEY,architecture TEXT);
 CREATE TABLE IF NOT EXISTS experiments(id INTEGER PRIMARY KEY, spec TEXT NOT NULL, state TEXT NOT NULL DEFAULT 'open', priority INTEGER NOT NULL DEFAULT 0, position INTEGER NOT NULL DEFAULT 0);
+CREATE TABLE IF NOT EXISTS findings(experiment INTEGER PRIMARY KEY REFERENCES experiments ON DELETE CASCADE,result TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS experiment_inputs(experiment INTEGER PRIMARY KEY REFERENCES experiments ON DELETE CASCADE, inputs TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS nvk_pairs(experiment INTEGER PRIMARY KEY REFERENCES experiments ON DELETE CASCADE, other INTEGER UNIQUE NOT NULL REFERENCES experiments ON DELETE CASCADE, max_ram_gb INTEGER);
 CREATE TABLE IF NOT EXISTS participants(id TEXT PRIMARY KEY, capabilities TEXT NOT NULL, seen INTEGER NOT NULL);
@@ -39,6 +40,7 @@ CREATE TABLE IF NOT EXISTS interruptions(
  attempts INTEGER NOT NULL, PRIMARY KEY(participant,experiment)
 );
 CREATE TABLE IF NOT EXISTS executions(id TEXT PRIMARY KEY, experiment INTEGER NOT NULL REFERENCES experiments, participant TEXT NOT NULL REFERENCES participants, gpu TEXT NOT NULL, outcome TEXT NOT NULL, submitted INTEGER NOT NULL, result BLOB NOT NULL);
+CREATE TABLE IF NOT EXISTS incidents(id TEXT PRIMARY KEY REFERENCES executions ON DELETE CASCADE,signature TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS execution_failures(id TEXT PRIMARY KEY REFERENCES executions ON DELETE CASCADE, kind TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS sample_versions(id TEXT PRIMARY KEY,revision TEXT NOT NULL);
 CREATE TABLE IF NOT EXISTS attempt_versions(
@@ -101,6 +103,7 @@ pub struct QueueRow {
     pub target: u32,
     pub done: u32,
     pub running: u32,
+    pub quarantined: usize,
     pub filter: model::Target,
     pub settings: model::Settings,
     pub passes: usize,
@@ -132,6 +135,25 @@ impl Host {
         )?;
         db.execute_batch(SCHEMA)?;
         Self::index_samples(&mut db)?;
+        if db.pragma_query_value(None, "user_version", |r| r.get::<_, u32>(0))? < 4 {
+            let tx = db.transaction_with_behavior(rusqlite::TransactionBehavior::Immediate)?;
+            {
+                let mut q=tx.prepare("SELECT e.id,e.result FROM executions e JOIN experiments x ON e.experiment=x.id WHERE x.state='open' AND e.outcome='failed' AND NOT EXISTS(SELECT 1 FROM incidents WHERE id=e.id)")?;
+                let mut rows = q.query([])?;
+                while let Some(r) = rows.next()? {
+                    if let Ok(record) = storage::record(r.get_ref(1)?.as_blob()?)
+                        && let Some(signature) = record.execution.incident().signature
+                    {
+                        tx.execute(
+                            "INSERT OR IGNORE INTO incidents VALUES(?1,?2)",
+                            params![r.get_ref(0)?.as_str()?, signature],
+                        )?;
+                    }
+                }
+            }
+            tx.pragma_update(None, "user_version", 4)?;
+            tx.commit()?;
+        }
         if db.table_exists(None, "trusted")? {
             Self::migrate_results(&mut db)?;
         }
@@ -334,7 +356,16 @@ impl Host {
             let priority = r.get(3)?;
             let revision = e.revision();
             let (done, running) = Self::counts(&self.db, id, &revision, at)?;
+            let guard = if state == "open" {
+                Self::guard(&self.db, id, &revision)?
+            } else {
+                Default::default()
+            };
+            if guard.paused(done > 0) {
+                state = "paused".into();
+            }
             queue.push(QueueRow {
+                quarantined: guard.unsafe_cards.len(),
                 revision,
                 min_protocol: e.min_protocol,
                 position: r.get(4)?,
@@ -415,16 +446,34 @@ impl Host {
         )?;
         Ok(n < exp.target.distribution[&arch])
     }
+    pub fn announce(&self, id: i64, result: &pengvin_mesh::guard::Finding) -> Result<()> {
+        ensure!(
+            result.valid() && self.experiment(id)?.revision() == result.revision,
+            "Experiment changed"
+        );
+        self.db.execute(
+            "INSERT OR REPLACE INTO findings VALUES(?1,?2)",
+            params![id, serde_json::to_string(result)?],
+        )?;
+        Ok(())
+    }
     fn catalog(db: &Connection, offset: u32, protocol: u16) -> Result<Response> {
+        let mut findings = Vec::new();
+        if offset == 0 && protocol >= model::RISK {
+            let mut query = db.prepare_cached(
+                "SELECT experiment,result FROM findings ORDER BY experiment DESC LIMIT 128",
+            )?;
+            let mut rows = query.query([])?;
+            while let Some(r) = rows.next()? {
+                findings.push((r.get(0)?, serde_json::from_str(&r.get::<_, String>(1)?)?));
+            }
+        }
         let mut query = db.prepare("SELECT id,spec FROM experiments WHERE state='open' AND json_extract(spec,'$.min_protocol')<=?2 ORDER BY priority DESC,position,id LIMIT 129 OFFSET ?1")?;
         let mut rows = query.query(params![offset, protocol])?;
         let mut listings = Vec::new();
         for _ in 0..128 {
             let Some(row) = rows.next()? else {
-                return Ok(Response::Catalog {
-                    listings,
-                    more: false,
-                });
+                return Ok(Response::page(listings, false, findings));
             };
             let experiment = storage::experiment(&row.get::<_, String>(1)?)?;
             if experiment.min_protocol <= protocol
@@ -433,10 +482,45 @@ impl Host {
                 listings.push(listing);
             }
         }
-        Ok(Response::Catalog {
-            listings,
-            more: rows.next()?.is_some(),
-        })
+        Ok(Response::page(listings, rows.next()?.is_some(), findings))
+    }
+    fn guard(db: &Connection, id: i64, revision: &str) -> Result<pengvin_mesh::guard::Guard> {
+        let mut guard = pengvin_mesh::guard::Guard::default();
+        let mut q = db.prepare_cached("SELECT participant,gpu,signature,coalesce(kind='Gpu',0) FROM executions e JOIN sample_versions USING(id) LEFT JOIN incidents USING(id) LEFT JOIN execution_failures USING(id) WHERE e.experiment=?1 AND e.outcome='failed' AND revision=?2 AND (signature IS NOT NULL OR kind='Gpu')")?;
+        let mut rows = q.query(params![id, revision])?;
+        while let Some(r) = rows.next()? {
+            guard.record(
+                r.get(0)?,
+                r.get(1)?,
+                pengvin_mesh::guard::Incident {
+                    signature: r.get(2)?,
+                    gpu: r.get(3)?,
+                },
+            );
+        }
+        Ok(guard)
+    }
+    fn admitting(
+        db: &Connection,
+        id: i64,
+        exp: &Experiment,
+        c: &Capabilities,
+        now: i64,
+    ) -> Result<bool> {
+        let revision = exp.revision();
+        let guard = Self::guard(db, id, &revision)?;
+        if guard.unsafe_cards.contains(&c.gpu_key()) {
+            return Ok(false);
+        }
+        let (done, running) = Self::counts(db, id, &revision, now)?;
+        if guard.paused(done > 0) {
+            return Ok(false);
+        }
+        if running == 0 {
+            return Ok(true);
+        }
+        let arch = serde_json::to_value(c.hardware.architecture)?;
+        Ok(db.prepare_cached("SELECT NOT EXISTS(SELECT 1 FROM reservations JOIN sample_versions USING(id) WHERE experiment=?1 AND revision=?2 AND expires>?3 AND json_extract(capabilities,'$.hardware.architecture') IS ?4) OR EXISTS(SELECT 1 FROM executions JOIN cohort USING(id) JOIN sample_versions USING(id) WHERE experiment=?1 AND outcome='completed' AND revision=?2 AND architecture IS ?4)")?.query_row(params![id,revision,now,arch.as_str()],|r|r.get(0))?)
     }
     fn automatic_blocked(db: &Connection, peer: &str, now: i64) -> Result<bool> {
         let failures: u32 = db.query_row(
@@ -529,6 +613,11 @@ impl Host {
                 );
             }
             let planned = Self::planned(db, id, &exp, c, now)?;
+            if renewing.is_none()
+                && ((!planned && c.until.is_some()) || !Self::admitting(db, id, &exp, c, now)?)
+            {
+                continue;
+            }
             let Some(offer) = Self::listing(db, id, exp)?.and_then(|l| c.offer(l)) else {
                 continue;
             };
@@ -558,10 +647,15 @@ impl Host {
                 |r| r.get(0),
             )?;
             if !used {
-                eligible.push((!planned, std::cmp::Reverse(priority), rank, offer));
+                let constrained = c.until.is_some() && offer.experiment.target.specialized();
+                eligible.push((
+                    !planned,
+                    std::cmp::Reverse(priority),
+                    (!constrained, rank),
+                    offer,
+                ));
             }
         }
-        // Automatic takes what still needs results first, then extra samples.
         eligible.sort_by_key(|(extra, priority, rank, _)| (*extra, *priority, *rank));
         Ok(eligible.into_iter().map(|(.., offer)| offer).collect())
     }
@@ -935,12 +1029,28 @@ impl Host {
         }
         Ok((previews, missing))
     }
+    pub fn observations(&self, id: i64) -> Result<(Experiment, Vec<serde_json::Value>)> {
+        let exp = self.experiment(id)?;
+        let mut results = Vec::new();
+        let mut stmt=self.db.prepare("SELECT participant,outcome,result,submitted FROM executions WHERE experiment=?1 ORDER BY submitted,rowid")?;
+        let mut rows = stmt.query([id])?;
+        while let Some(row) = rows.next()? {
+            let record = storage::record(row.get_ref(2)?.as_blob()?)?;
+            let mut value = record.observation();
+            value["at"] = row.get::<_, u64>(3)?.into();
+            value["participant"] = row.get::<_, String>(0)?.into();
+            value["outcome"] = row.get::<_, String>(1)?.into();
+            results.push(value);
+        }
+        Ok((exp, results))
+    }
     pub fn export_results(
         &self,
         id: Option<i64>,
         participant: Option<&str>,
         detailed: bool,
         images: Option<&std::path::Path>,
+        shaders: Option<&std::path::Path>,
     ) -> Result<()> {
         use std::io::Write;
         let mut output = std::io::BufWriter::new(std::io::stdout().lock());
@@ -955,6 +1065,13 @@ impl Host {
                 ensure!(model::hex(&record.lease.id, 32), "invalid result id");
                 row["images"] =
                     serde_json::to_value(record.execution.images(dir, &record.lease.id)?)?;
+            }
+            if let Some(lists) = &record.execution.shaders {
+                row["unshipped_shaders"] = serde_json::json!({"found": lists.found, "left_out": lists.left_out});
+                if let Some(dir) = shaders {
+                    ensure!(model::hex(&record.lease.id, 32), "invalid result id");
+                    row["shader_lists"] = serde_json::to_value(lists.export(dir, &record.lease.id)?)?;
+                }
             }
             row["participant"] = serde_json::to_value(r.get::<_, String>(0)?)?;
             row["supplemental"] = (r.get::<_, String>(2)? == "supplemental").into();
@@ -1234,7 +1351,7 @@ impl Host {
         peer: &str,
         protocol: u16,
         lease: &str,
-        execution: Execution,
+        mut execution: Execution,
         now: i64,
     ) -> Result<Response> {
         let tx = self
@@ -1264,13 +1381,23 @@ impl Host {
                 "invalid build details"
             );
         }
-        if execution.outcome == Outcome::Completed {
-            Self::account(&tx, peer, offer.id, now)?;
-            let elapsed: i64 = tx.query_row(
+        // A result counts without them.
+        if execution.outcome != Outcome::Completed
+            || protocol < model::SHADER_LISTS
+            || execution.shaders.as_ref().is_some_and(|lists| lists.decoded().is_err())
+        {
+            execution.shaders = None;
+        }
+        Self::account(&tx, peer, offer.id, now)?;
+        let active_seconds: Option<u64> = tx
+            .query_row(
                 "SELECT elapsed FROM runtime WHERE participant=?1 AND experiment=?2",
                 params![peer, offer.id],
                 |r| r.get(0),
-            )?;
+            )
+            .optional()?;
+        if execution.outcome == Outcome::Completed {
+            let elapsed = active_seconds.context("Missing run time")? as i64;
             let measured = execution.measured_ms();
             let prepared = execution.preparations.iter().map(|p| p.millis).sum::<u64>();
             if elapsed
@@ -1296,6 +1423,7 @@ impl Host {
             Outcome::Cancelled => unreachable!(),
         };
         let record = Record {
+            active_seconds,
             lease: Lease {
                 id: lease.to_owned(),
                 offer,
@@ -1317,6 +1445,12 @@ impl Host {
             ],
         )?;
         if outcome == "failed" {
+            if let Some(signature) = record.execution.incident().signature {
+                tx.execute(
+                    "INSERT INTO incidents VALUES(?1, ?2)",
+                    params![lease, signature],
+                )?;
+            }
             let kind = if record.execution.transient_download() {
                 "Download".into()
             } else if record.execution.gpu_failed() {

@@ -50,11 +50,13 @@ export component AskWindow inherits Window {
 
 // Whether the driver just switched to stays (`pengvin driver-confirm`). Enter goes back, so a key pressed at a dark
 // screen never keeps it, and so does no answer.
+// One on every monitor. The time and what Enter does are the same in all of them, so `gui::ask` keeps both.
 export component DriverConfirmWindow inherits Window {
-    in-out property <int> seconds;
-    callback shown();
+    in property <int> seconds;
+    callback front(bool);
+    callback typed();
+    callback entered();
     callback answered(bool);
-    property <bool> counting;
     title: Locale.t("Confirm driver switch");
     icon: @image-url("../assets/icon-256.png");
     preferred-width: 480px;
@@ -62,29 +64,30 @@ export component DriverConfirmWindow inherits Window {
     always-on-top: true;
     background: Ink.page;
     default-font-family: "Inter";
-    Timer {
-        interval: root.counting ? 1s : 100ms;
-        running: root.seconds > 0;
-        triggered => {
-            if !root.counting { root.counting = true; root.shown(); return; }
-            root.seconds -= 1;
-            if root.seconds <= 0 { root.answered(false); }
-        }
-    }
     forward-focus: keys;
     keys := FocusScope {
+        focus-gained(reason) => { if reason == FocusReason.window-activation { root.front(true); } }
+        focus-lost(reason) => { if reason == FocusReason.window-activation { root.front(false); } }
         key-pressed(event) => {
-            if event.text == Key.Return { root.answered(false); return accept; }
+            if event.text == Key.Return {
+                if !event.repeat { root.entered(); }
+                return accept;
+            }
+            if event.text != Key.Tab && event.text != Key.Backtab { root.typed(); }
             reject
         }
-        VerticalLayout {
-            padding: Ink.space-5; spacing: Ink.space-3; alignment: start;
-            SectionTitle { text: Locale.t("Do all your monitors have a picture?"); wrap: word-wrap; overflow: clip; }
-            BodyText { text: Locale.fill(Locale.t("Your PC restarts with its old driver in {seconds} seconds."), "seconds", root.seconds); }
-            HorizontalLayout {
-                spacing: Ink.space-2; padding-top: Ink.space-2; alignment: end;
-                Action { label: Locale.t("Keep this driver"); activate => { root.answered(true); } }
-                Action { label: Locale.t("Go back"); kind: ActionKind.primary; activate => { root.answered(false); } }
+        HorizontalLayout {
+            alignment: center;
+            VerticalLayout {
+                preferred-width: 480px; max-width: 480px;
+                padding: Ink.space-5; spacing: Ink.space-3; alignment: center;
+                SectionTitle { text: Locale.t("Do all your monitors have a picture?"); wrap: word-wrap; overflow: clip; }
+                BodyText { text: Locale.fill(Locale.t("Your PC restarts with its old driver in {seconds} seconds."), "seconds", root.seconds); }
+                HorizontalLayout {
+                    spacing: Ink.space-2; padding-top: Ink.space-2; alignment: end;
+                    Action { label: Locale.t("Keep this driver"); activate => { root.answered(true); } }
+                    Action { label: Locale.t("Go back"); kind: ActionKind.primary; activate => { root.answered(false); } }
+                }
             }
         }
     }

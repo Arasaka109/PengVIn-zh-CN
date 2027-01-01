@@ -2,6 +2,19 @@
 //! noise that changes every frame. An upscaler gets loose pixels for a cable and makes a frayed rope of them. Here a
 //! cable keeps its own width and all of its pixels.
 
+use std::sync::atomic::{AtomicBool, Ordering};
+
+static ON: AtomicBool = AtomicBool::new(false);
+
+/// Takes effect in the programs compiled from here on.
+pub fn set(on: bool) {
+    ON.store(on, Ordering::Relaxed);
+}
+
+pub(super) fn shader_key() -> [u8; 1] {
+    [u8::from(ON.load(Ordering::Relaxed))]
+}
+
 struct Program {
     id: u32,
     bytes: usize,
@@ -25,6 +38,9 @@ const PROGRAMS: [Program; 2] = [
 ];
 
 pub(super) fn keep_whole(id: u32, code: &[u8]) -> Option<Vec<u8>> {
+    if !ON.load(Ordering::Relaxed) {
+        return None;
+    }
     let program = PROGRAMS.iter().find(|p| p.id == id && p.bytes == code.len())?;
     let mut whole = code.to_vec();
     for &(at, title, ours) in program.words {

@@ -435,15 +435,15 @@ pub fn apex_installed(settings: &Settings) -> bool {
     apex::has_models(&dir) && verified(&dir.join(apex::DLL), apex::SHA)
 }
 
-const ADDON: &str =
-    "https://github.com/apex-compute/ANR/releases/download/FG-V.B20/anr-fg-V.B20-addon.zip";
-const ADDON_SHA: &str = "750885d982b0e58e815004da698999f3b85f20c84a28c33cc15ae54e555f70ae";
+const SDK_ZIP: &str =
+    "https://github.com/apex-compute/ANR/releases/download/v0.2.0/anr-sdk-windows-x64-0.2.0.zip";
+const SDK_SHA: &str = "133fb21666cba908aeea554005a0463a582e08c9dd7ca56679d7294549d30451";
 
 pub fn apex_download() -> Download {
     Download {
-        name: ADDON.rsplit('/').next().unwrap_or(ADDON).to_owned(),
-        url: ADDON.to_owned(),
-        sha256: ADDON_SHA,
+        name: SDK_ZIP.rsplit('/').next().unwrap_or(SDK_ZIP).to_owned(),
+        url: SDK_ZIP.to_owned(),
+        sha256: SDK_SHA,
     }
 }
 
@@ -464,10 +464,10 @@ pub fn apex(settings: &Settings, reporter: &Reporter) -> Result<(), Failure> {
     let parent = to.parent().unwrap();
     std::fs::create_dir_all(parent).at(parent.display())?;
     let staging = tempfile::tempdir_in(parent).at(parent.display())?;
-    let zip = staging.path().join("addon.zip");
+    let zip = staging.path().join("sdk.zip");
     let package = staging.path().join("package");
-    reporter.installing(en("Downloading Apex NR FG Beta from Apex Compute…"));
-    fetch(ADDON, ADDON_SHA, &zip, reporter)?;
+    reporter.installing(en("Downloading Apex NR 0.2.0 from Apex Compute…"));
+    fetch(SDK_ZIP, SDK_SHA, &zip, reporter)?;
     tool::shows(Command::new("unzip").arg("-q").arg(&zip).arg("-d").arg(&package), reporter).map_err(Failure::Fetch)?;
     let dir = package.join(apex::PROVIDER);
     if !apex::has_models(&dir) || !verified(&dir.join(apex::DLL), apex::SHA) {

@@ -26,6 +26,7 @@ fn build_recipe(driver: Driver, options: &str) -> String {
         Driver::Radv => "radv-1".to_owned(),
         // Parts of NVK are written in Rust, so a build from another toolchain is another driver.
         Driver::Nvk => format!("nvk-1 rust-{}", sandbox::channel().unwrap_or_default()),
+        Driver::Anv => "anv-1".to_owned(),
     };
     model::digest(format!("{name} {COMMIT} {options}").as_bytes())
 }
@@ -35,7 +36,7 @@ pub fn available(profile: &sandbox::Profile) -> Option<Driver> {
     let ready = profile.builds_mesa
         && profile.deps.join("mesa/.git/objects").is_dir()
         && profile.deps.join("venv/bin/python").is_file();
-    profile.mesa.filter(|_| ready)
+    profile.mesa.filter(|driver| ready && *driver != Driver::Anv)
 }
 
 /// What of a setup's patch the driver is built from. RADV keeps taking all of it: launchers before protocol
@@ -43,7 +44,7 @@ pub fn available(profile: &sandbox::Profile) -> Option<Driver> {
 fn own(driver: Driver, patch: Vec<u8>) -> Vec<u8> {
     match driver {
         Driver::Radv => patch,
-        Driver::Nvk => part_for(driver, &patch),
+        Driver::Nvk | Driver::Anv => part_for(driver, &patch),
     }
 }
 
@@ -78,7 +79,7 @@ impl Plan {
     pub fn protocol(&self) -> u16 {
         match self.driver {
             Driver::Radv => 1,
-            Driver::Nvk => model::NVK_BUILDS,
+            Driver::Nvk | Driver::Anv => model::NVK_BUILDS,
         }
     }
     pub fn valid(&self, variants: usize) -> bool {
