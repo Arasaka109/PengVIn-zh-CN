@@ -12136,6 +12136,72 @@ msgid "Finding the latest release"
 msgstr "正在查找最新版本"
 
 #: crates/pengvin-gui/ui/app.slint
+msgid "New Year"
+msgstr "新年"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "Moving fireworks"
+msgstr "动态烟花"
+
+#: crates/pengvin-gui/ui/app.slint
+msgid "NEW YEAR / {year}"
+msgstr "新年 / {year}"
+
+msgid "Midnight show"
+msgstr "午夜表演"
+
+msgid "Starts by itself at midnight on New Year’s Eve."
+msgstr "除夕（12 月 31 日）午夜自动开始。"
+
+msgid "Watch"
+msgstr "观看"
+
+msgid "Time to {year}"
+msgstr "距 {year} 年"
+
+msgid "hours"
+msgstr "时"
+
+msgid "minutes"
+msgstr "分"
+
+msgid "seconds"
+msgstr "秒"
+
+msgid "HAPPY NEW YEAR"
+msgstr "新年快乐"
+
+msgid "DEVELOPERS"
+msgstr "开发者"
+
+msgid "SUPPORTERS"
+msgstr "支持者"
+
+msgid "PLAYERS"
+msgstr "玩家"
+
+msgid "Thank you"
+msgstr "谢谢"
+
+msgid "For every line of code and every late-night fix."
+msgstr "感谢每一行代码和每一次深夜修复。"
+
+msgid "For believing in PengVIn and helping it grow."
+msgstr "感谢你们相信 PengVIn，助它成长。"
+
+msgid "For every report and every hour you play."
+msgstr "感谢每一份反馈和每一小时的游玩。"
+
+msgid "Show sound"
+msgstr "表演声音"
+
+msgid "Music, the cannon and the fireworks of the midnight show."
+msgstr "午夜表演中的音乐、礼炮和烟花声。"
+
+msgid "On the home page. The midnight show still plays."
+msgstr "用于主页。午夜表演仍会播放。"
+
+#: crates/pengvin-gui/ui/app.slint
 msgid "Needs a driver update."
 msgstr "需要更新驱动。"
 
@@ -14185,3 +14251,215 @@ msgstr "安装和更新期间，其他玩家可以看到你的 IP 地址。"
 #: apps/pengvin-installer
 msgid "Step {step} of 5"
 msgstr "第 {step} 步，共 5 步"
+
+#: apps/pengvin/src/main.rs
+msgid "pengvin dist: Could not check for updates. Check your connection and try again."
+msgstr "无法检查更新。请检查网络连接后重试。"
+
+#: apps/pengvin-installer/src/main.rs
+msgid "pengvin-installer dist: Could not check for updates. Check your connection and try again."
+msgstr "无法检查更新。请检查网络连接后重试。"
+
+#: crates/pengvin-dist/src/cli.rs
+msgid "0.00 MiB | Connecting…"
+msgstr "0.00 MiB | 正在连接…"
+
+#: install.sh:70
+msgid "Could not stage distribution helper for Distrobox."
+msgstr "无法为 Distrobox 准备下载辅助程序。"
+
+#: install.sh:161
+msgid "Could not prepare the installer."
+msgstr "无法准备安装程序。"
+
+#: install.sh:166
+msgid "Run the PengVIn installer or start ./install.sh from the PengVIn folder."
+msgstr "请运行 PengVIn 安装程序，或在 PengVIn 文件夹中运行 ./install.sh。"
+
+#: install.sh:262
+msgid "This release does not follow your last verified update."
+msgstr "此版本与你上次验证过的更新接不上。"
+
+#: install.sh:264
+msgid "No recent release could be verified."
+msgstr "无法验证任何近期版本。"
+
+#: install.sh:265
+msgid "Only an older version is available."
+msgstr "目前只能获取到较旧的版本。"
+
+#: install.sh:287
+msgid "Could not read the downloaded files."
+msgstr "无法读取已下载的文件。"
+
+#: install.sh:313
+msgid "The release does not follow the installed build."
+msgstr "此版本与已安装的构建版本接不上。"
+
+#: install.sh:315
+msgid "The channels have no shared history."
+msgstr "两个更新通道没有共同的历史记录。"
+
+#: install.sh:348
+msgid "Could not prepare the downloaded files."
+msgstr "无法准备已下载的文件。"
+
+#: install.sh:401
+msgid "Could not download what the build needs. Check your connection and try again."
+msgstr "无法下载构建所需的文件。请检查网络连接后重试。"
+
+#: install.sh:514
+msgid "Invalid distribution helper path."
+msgstr "下载辅助程序路径无效。"
+
+#: install.sh:554
+msgid "Another update is running."
+msgstr "另一个更新正在进行。"
+
+#: install.sh:565
+msgid "Check for updates to download PengVIn."
+msgstr "请检查更新以下载 PengVIn。"
+
+#: install.sh:43
+msgid "Install Distrobox first: on this system PengVIn builds in a box of its own."
+msgstr "请先安装 Distrobox：在此系统上，PengVIn 在独立的 Distrobox 容器中构建。"
+
+#: install.sh:60
+msgid "Could not create the pengvin Distrobox."
+msgstr "无法创建 pengvin Distrobox 容器。"
+
+#: install.sh:122
+msgid "Could not install the build tools."
+msgstr "无法安装构建工具。"
+
+#: install.sh:174
+msgid "Install GCC first: sudo pacman -S --needed gcc"
+msgstr "请先安装 GCC：sudo pacman -S --needed gcc"
+
+#: install.sh:175
+msgid "Install GCC first: sudo dnf install gcc"
+msgstr "请先安装 GCC：sudo dnf install gcc"
+
+#: install.sh:176
+msgid "Install GCC first: sudo apt install gcc"
+msgstr "请先安装 GCC：sudo apt install gcc"
+
+#: install.sh:179
+msgid "Install a C compiler first."
+msgstr "请先安装 C 编译器。"
+
+#: install.sh:185
+msgid "Install glslang: sudo pacman -S --needed glslang"
+msgstr "请安装 glslang：sudo pacman -S --needed glslang"
+
+#: install.sh:186
+msgid "Install glslang: sudo dnf install glslang"
+msgstr "请安装 glslang：sudo dnf install glslang"
+
+#: install.sh:187
+msgid "Install glslang: sudo apt install glslang-tools"
+msgstr "请安装 glslang：sudo apt install glslang-tools"
+
+#: install.sh:190
+msgid "Install glslangValidator to compile the shaders."
+msgstr "请安装 glslangValidator 以编译着色器。"
+
+#: install.sh:193
+msgid "Install Rustup first: https://rustup.rs"
+msgstr "请先安装 Rustup：https://rustup.rs"
+
+#: install.sh:210
+msgid "Install the GitHub CLI (gh) first."
+msgstr "请先安装 GitHub CLI（gh）。"
+
+#: install.sh:304
+msgid "No recent release could be verified for main."
+msgstr "无法验证稳定版的任何近期版本。"
+
+#: install.sh:304
+msgid "No recent release could be verified for unstable."
+msgstr "无法验证 Nightly 的任何近期版本。"
+
+#: install.sh:305
+msgid "The installed build is not in the main history."
+msgstr "已安装的构建版本不在稳定版的历史记录中。"
+
+#: install.sh:305
+msgid "The installed build is not in the unstable history."
+msgstr "已安装的构建版本不在 Nightly 的历史记录中。"
+
+#: install.sh:306 install.sh:321
+msgid "Cannot save the main revision."
+msgstr "无法保存稳定版的版本记录。"
+
+#: install.sh:306 install.sh:321
+msgid "Cannot save the unstable revision."
+msgstr "无法保存 Nightly 的版本记录。"
+
+#: install.sh:386
+msgid "Cannot restore the previous version."
+msgstr "无法恢复之前的版本。"
+
+#: install.sh:391
+msgid "The new version did not start."
+msgstr "新版本未能启动。"
+
+#: install.sh:494
+msgid "Run this as your own user, not as root."
+msgstr "请以你自己的用户身份运行，不要用 root。"
+
+#: install.sh:518
+msgid "Invalid update address."
+msgstr "更新地址无效。"
+
+#: install.sh:542
+msgid "Install git first."
+msgstr "请安装 git，然后重试。"
+
+#: install.sh:542
+msgid "Install timeout first."
+msgstr "请安装 timeout，然后重试。"
+
+#: install.sh:542
+msgid "Install flock first."
+msgstr "请安装 flock，然后重试。"
+
+#: install.sh:542
+msgid "Install awk first."
+msgstr "请安装 awk，然后重试。"
+
+#: install.sh:578
+msgid "Cannot read the main history."
+msgstr "无法读取稳定版的历史记录。"
+
+#: install.sh:578
+msgid "Cannot read the unstable history."
+msgstr "无法读取 Nightly 的历史记录。"
+
+#: install.sh:587
+msgid "That build is not in the main history."
+msgstr "该构建版本不在稳定版的历史记录中。"
+
+#: install.sh:587
+msgid "That build is not in the unstable history."
+msgstr "该构建版本不在 Nightly 的历史记录中。"
+
+#: install.sh:596
+msgid "Installation failed."
+msgstr "安装失败。"
+
+#: install.sh:358
+msgid "Cannot keep the installed version."
+msgstr "无法保留已安装的版本。"
+
+#: install.sh:417 install.sh:450
+msgid "Build failed."
+msgstr "构建失败。"
+
+#: install.sh:418
+msgid "The new build does not start."
+msgstr "新构建的版本无法启动。"
+
+#: apps/pengvin/src/gui/updates.rs
+msgid "Could not download the update"
+msgstr "无法下载更新"
